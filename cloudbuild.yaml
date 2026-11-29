@@ -9,7 +9,7 @@ steps:
     args: ["run", "build"]
 
 images:
-  - "gcr.io/$PROJECT_ID/mozbook-trips:$COMMIT_SHA"
+  # - "gcr.io/$PROJECT_ID/mozbook-trips:$COMMIT_SHA"
 
 options:
   logging: CLOUD_LOGGING_ONLY
