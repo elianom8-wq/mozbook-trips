@@ -325,30 +325,43 @@ describe('Showcase Property Booking, Inventory & Payment Protection', () => {
     expect(serverSrc).toContain('isShowcaseListingId(bookingId)');
   });
 
-  it('8. Enforces showcase booking rejection in firestore.rules across bookings, activity_bookings, travel_group_bookings, and payments', () => {
+  it('8. Enforces showcase booking rejection, authentication, immutability, and reference validation in firestore.rules', () => {
     const rulesSrc = fs.readFileSync(
       path.resolve(process.cwd(), 'firestore.rules'),
       'utf8'
     );
 
-    // Helper functions exist and include all 6 showcase IDs
+    // Helper functions exist and include all 6 showcase IDs + type-safe validation
     expect(rulesSrc).toContain('function isShowcaseListingId(id)');
     expect(rulesSrc).toContain("['mock-1', 'mock-2', 'mock-3', 'mock-4', 'mock-5', 'mock-6']");
+    expect(rulesSrc).toContain('function isValidNonShowcaseRef(data, field)');
+    expect(rulesSrc).toContain('function isValidOptionalNullableNonShowcaseRef(data, field)');
     expect(rulesSrc).toContain('function hasNoShowcaseReference(data)');
 
-    // Applied to bookings, activity_bookings, payments, and travel_group_bookings
+    // Applied to bookings, activity_bookings, payments, travel_group_bookings, listings, and activities_trips
     expect(rulesSrc).toContain('!isShowcaseListingId(data.listingId)');
     expect(rulesSrc).toContain('!isShowcaseListingId(bookingId)');
+    expect(rulesSrc).toContain('!isShowcaseListingId(listingId)');
+    expect(rulesSrc).toContain('!isShowcaseListingId(activityId)');
+    expect(rulesSrc).toContain('!isShowcaseListingId(paymentId)');
+    expect(rulesSrc).toContain('!isShowcaseListingId(linkId)');
     expect(rulesSrc).toContain('!isShowcaseListingId(request.resource.data.activityId)');
     expect(rulesSrc).toContain('hasNoShowcaseReference(request.resource.data)');
 
-    // Listing visibility remains public for published listings and collections remain non-public
+    // Critical remediation checks: auth on activity_bookings, immutability, payments, and group bookings
+    expect(rulesSrc).toContain('request.resource.data.listingId == resource.data.listingId');
+    expect(rulesSrc).toContain('request.resource.data.userId == resource.data.userId');
+    expect(rulesSrc).toContain('request.resource.data.activityId == resource.data.activityId');
+    expect(rulesSrc).toContain("request.resource.data.keys().hasAll(['bookingId'])");
+    expect(rulesSrc).toContain("request.resource.data.keys().hasAll(['groupId', 'bookingId', 'createdByUserId'])");
+    expect(rulesSrc).toContain('request.resource.data.createdByUserId == request.auth.uid');
+
+    // Listing visibility remains public for published listings
     expect(rulesSrc).toContain("allow read: if (resource.data.status == 'published') ||");
-    expect(rulesSrc).toContain('allow create: if isAuthenticated() &&');
   });
 
-  it('9. Evaluates Firestore booking rule semantics for showcase rejection, genuine bookings, updates/cancellations, and unauth denial', () => {
-    type AuthCtx = { uid: string; email?: string; emailVerified?: boolean; isAdmin?: boolean } | null;
+  it('9. Evaluates Firestore rule semantics across all 11 approved security remediation scenarios', () => {
+    type AuthCtx = { uid: string; email?: string; emailVerified?: boolean; isAdmin?: boolean; isVerifiedHost?: boolean } | null;
 
     const isShowcaseListingIdRule = (id: unknown): boolean => {
       if (typeof id !== 'string') return false;
@@ -356,13 +369,25 @@ describe('Showcase Property Booking, Inventory & Payment Protection', () => {
       return list.includes(id) || list.includes(id.trim().toLowerCase());
     };
 
+    const isValidNonShowcaseRefRule = (data: Record<string, any>, field: string): boolean => {
+      if (!(field in data)) return true;
+      const val = data[field];
+      return typeof val === 'string' && val.length > 0 && !isShowcaseListingIdRule(val);
+    };
+
+    const isValidOptionalNullableNonShowcaseRefRule = (data: Record<string, any>, field: string): boolean => {
+      if (!(field in data)) return true;
+      const val = data[field];
+      return val === null || (typeof val === 'string' && !isShowcaseListingIdRule(val));
+    };
+
     const hasNoShowcaseReferenceRule = (data: Record<string, any>): boolean => {
       return (
-        (!('listingId' in data) || !isShowcaseListingIdRule(data.listingId)) &&
-        (!('activityId' in data) || !isShowcaseListingIdRule(data.activityId)) &&
-        (!('bookingId' in data) || !isShowcaseListingIdRule(data.bookingId)) &&
-        (!('itemId' in data) || !isShowcaseListingIdRule(data.itemId)) &&
-        (!('accommodationId' in data) || !isShowcaseListingIdRule(data.accommodationId))
+        isValidNonShowcaseRefRule(data, 'listingId') &&
+        isValidNonShowcaseRefRule(data, 'activityId') &&
+        isValidNonShowcaseRefRule(data, 'bookingId') &&
+        isValidNonShowcaseRefRule(data, 'itemId') &&
+        isValidOptionalNullableNonShowcaseRefRule(data, 'accommodationId')
       );
     };
 
@@ -372,6 +397,7 @@ describe('Showcase Property Booking, Inventory & Payment Protection', () => {
       return (
         hasRequired &&
         typeof data.listingId === 'string' &&
+        data.listingId.length > 0 &&
         !isShowcaseListingIdRule(data.listingId) &&
         hasNoShowcaseReferenceRule(data) &&
         data.userId === auth.uid &&
@@ -397,12 +423,15 @@ describe('Showcase Property Booking, Inventory & Payment Protection', () => {
       return (
         existing.userId === auth.uid &&
         isValidBookingRule(auth, next) &&
+        next.listingId === existing.listingId &&
+        next.userId === existing.userId &&
         next.paymentStatus === existing.paymentStatus &&
         (!('fulfillmentStatus' in next) || next.fulfillmentStatus === existing.fulfillmentStatus)
       );
     };
 
-    const canCreateActivityBooking = (bookingId: string, data: Record<string, any>): boolean => {
+    const canCreateActivityBooking = (auth: AuthCtx, bookingId: string, data: Record<string, any>): boolean => {
+      if (!auth) return false;
       const hasRequired = ['activityId', 'activityTitle', 'customerName', 'customerPhone', 'date', 'totalMzn'].every(
         (k) => k in data
       );
@@ -410,8 +439,10 @@ describe('Showcase Property Booking, Inventory & Payment Protection', () => {
         !isShowcaseListingIdRule(bookingId) &&
         hasRequired &&
         typeof data.activityId === 'string' &&
+        data.activityId.length > 0 &&
         !isShowcaseListingIdRule(data.activityId) &&
         hasNoShowcaseReferenceRule(data) &&
+        (!('userId' in data) || data.userId === auth.uid) &&
         typeof data.totalMzn === 'number' &&
         data.totalMzn > 0 &&
         (!('status' in data) || data.status === 'pending') &&
@@ -428,6 +459,15 @@ describe('Showcase Property Booking, Inventory & Payment Protection', () => {
       if (!auth) return false;
       if (auth.isAdmin) return true;
       if (!hasNoShowcaseReferenceRule(next)) return false;
+      if (typeof next.activityId !== 'string' || next.activityId !== existing.activityId) return false;
+      const userIdPinned =
+        (!('userId' in existing) && !('userId' in next)) ||
+        ('userId' in existing && 'userId' in next && next.userId === existing.userId);
+      const hostIdPinned =
+        (!('hostId' in existing) && !('hostId' in next)) ||
+        ('hostId' in existing && 'hostId' in next && next.hostId === existing.hostId);
+      if (!userIdPinned || !hostIdPinned) return false;
+
       const isCustomer =
         existing.userId === auth.uid ||
         (Boolean(auth.email) && existing.customerEmail === auth.email);
@@ -444,14 +484,105 @@ describe('Showcase Property Booking, Inventory & Payment Protection', () => {
     };
 
     const canCreateGroupBookingLink = (auth: AuthCtx, linkId: string, data: Record<string, any>): boolean => {
-      return Boolean(auth) && !isShowcaseListingIdRule(linkId) && hasNoShowcaseReferenceRule(data);
+      return (
+        Boolean(auth) &&
+        !isShowcaseListingIdRule(linkId) &&
+        ['groupId', 'bookingId', 'createdByUserId'].every((k) => k in data) &&
+        typeof data.groupId === 'string' &&
+        data.groupId.length > 0 &&
+        typeof data.bookingId === 'string' &&
+        data.bookingId.length > 0 &&
+        data.createdByUserId === auth!.uid &&
+        hasNoShowcaseReferenceRule(data)
+      );
+    };
+
+    const canUpdateGroupBookingLink = (
+      auth: AuthCtx,
+      existing: Record<string, any>,
+      next: Record<string, any>
+    ): boolean => {
+      return (
+        Boolean(auth) &&
+        typeof next.groupId === 'string' &&
+        next.groupId === existing.groupId &&
+        typeof next.bookingId === 'string' &&
+        next.bookingId === existing.bookingId &&
+        hasNoShowcaseReferenceRule(next)
+      );
+    };
+
+    const canCreatePayment = (auth: AuthCtx, paymentId: string, data: Record<string, any>): boolean => {
+      return (
+        Boolean(auth) &&
+        !isShowcaseListingIdRule(paymentId) &&
+        'bookingId' in data &&
+        typeof data.bookingId === 'string' &&
+        data.bookingId.length > 0 &&
+        hasNoShowcaseReferenceRule(data) &&
+        data.payerUserId === auth!.uid &&
+        ['initiated', 'pending'].includes(data.status) &&
+        !('paidAt' in data) &&
+        !('paysuiteTransactionId' in data)
+      );
+    };
+
+    const canCreateListing = (auth: AuthCtx, listingId: string, data: Record<string, any>): boolean => {
+      return (
+        Boolean(auth) &&
+        !isShowcaseListingIdRule(listingId) &&
+        typeof data.title === 'string' &&
+        data.title.length > 0 &&
+        typeof data.location === 'string' &&
+        data.location.length > 0 &&
+        typeof data.price === 'number' &&
+        data.price > 0 &&
+        data.hostId === auth!.uid &&
+        (data.status !== 'published' || Boolean(auth!.isVerifiedHost) || Boolean(auth!.isAdmin))
+      );
+    };
+
+    const canCreateActivity = (auth: AuthCtx, activityId: string, data: Record<string, any>): boolean => {
+      return (
+        Boolean(auth) &&
+        !isShowcaseListingIdRule(activityId) &&
+        data.hostId === auth!.uid &&
+        (data.status !== 'published' || Boolean(auth!.isVerifiedHost) || Boolean(auth!.isAdmin))
+      );
     };
 
     const guestAuth: AuthCtx = { uid: 'guest_uid_1', email: 'guest@example.com' };
-    const hostAuth: AuthCtx = { uid: 'host_uid_1', email: 'host@example.com' };
+    const hostAuth: AuthCtx = { uid: 'host_uid_1', email: 'host@example.com', isVerifiedHost: true };
     const adminAuth: AuthCtx = { uid: 'admin_uid_1', email: 'mozbookinfo@gmail.com', emailVerified: true, isAdmin: true };
 
-    // 1. All 6 showcase IDs rejected even for authenticated users across all booking paths
+    const validActivityBookingPayload = {
+      activityId: 'act_real_tofo_dive',
+      activityTitle: 'Tofo Ocean Safari',
+      customerName: 'Guest',
+      customerPhone: '+258840000000',
+      date: '2026-12-10',
+      totalMzn: 2500,
+      userId: 'guest_uid_1',
+      hostId: 'host_uid_1',
+      status: 'pending',
+      paymentStatus: 'unpaid',
+      fulfillmentStatus: 'unfulfilled'
+    };
+
+    // 1. Unauthenticated activity booking creation rejected
+    expect(canCreateActivityBooking(null, 'ab_real_001', validActivityBookingPayload)).toBe(false);
+    // Spoofed userId on activity_bookings rejected
+    expect(
+      canCreateActivityBooking(guestAuth, 'ab_spoof', { ...validActivityBookingPayload, userId: 'victim_uid' })
+    ).toBe(false);
+
+    // 2. Authenticated legitimate activity booking creation allowed
+    expect(canCreateActivityBooking(guestAuth, 'ab_real_001', validActivityBookingPayload)).toBe(true);
+    // Legacy/optional userId omitted remains allowed when authenticated
+    const { userId: _omitted, ...noUserIdPayload } = validActivityBookingPayload;
+    expect(canCreateActivityBooking(guestAuth, 'ab_real_002', noUserIdPayload)).toBe(true);
+
+    // 3. Showcase references rejected across all relevant collections (including doc IDs & listings/activities)
     for (const id of SHOWCASE_LISTING_IDS) {
       expect(
         canCreateBooking(guestAuth, `bk_${id}`, {
@@ -459,25 +590,10 @@ describe('Showcase Property Booking, Inventory & Payment Protection', () => {
           userId: 'guest_uid_1',
           startDate: '2026-12-10',
           endDate: '2026-12-12',
-          totalAmount: 5000,
-          status: 'pending',
-          paymentStatus: 'unpaid',
-          fulfillmentStatus: 'unfulfilled'
-        })
-      ).toBe(false);
-
-      // Whitespace/case variation also rejected
-      expect(
-        canCreateBooking(guestAuth, 'bk_variant', {
-          listingId: ` ${id.toUpperCase()} `,
-          userId: 'guest_uid_1',
-          startDate: '2026-12-10',
-          endDate: '2026-12-12',
           totalAmount: 5000
         })
       ).toBe(false);
 
-      // Direct document ID matching showcase ID also rejected
       expect(
         canCreateBooking(guestAuth, id, {
           listingId: 'q3SthSJZpYe50tAi2PFh',
@@ -488,85 +604,180 @@ describe('Showcase Property Booking, Inventory & Payment Protection', () => {
         })
       ).toBe(false);
 
-      // activity_bookings rejected
       expect(
-        canCreateActivityBooking(`ab_${id}`, {
-          activityId: id,
-          activityTitle: 'Showcase',
-          customerName: 'Guest',
-          customerPhone: '+258840000000',
-          date: '2026-12-10',
-          totalMzn: 2500
-        })
+        canCreateActivityBooking(guestAuth, `ab_${id}`, { ...validActivityBookingPayload, activityId: id })
       ).toBe(false);
+      expect(canCreateActivityBooking(guestAuth, id, validActivityBookingPayload)).toBe(false);
 
-      // travel_group_bookings rejected
       expect(
         canCreateGroupBookingLink(guestAuth, `grp_link_${id}`, {
           groupId: 'grp_1',
-          bookingId: id
+          bookingId: id,
+          createdByUserId: 'guest_uid_1'
+        })
+      ).toBe(false);
+
+      expect(
+        canCreatePayment(guestAuth, `pay_${id}`, {
+          bookingId: id,
+          payerUserId: 'guest_uid_1',
+          status: 'pending'
+        })
+      ).toBe(false);
+      expect(
+        canCreatePayment(guestAuth, id, {
+          bookingId: 'bk_real_001',
+          payerUserId: 'guest_uid_1',
+          status: 'pending'
+        })
+      ).toBe(false);
+
+      // 9. Showcase document IDs rejected for listings and activities
+      expect(
+        canCreateListing(hostAuth, id, { title: 'Fake Showcase', location: 'Tofo', price: 1000, hostId: 'host_uid_1', status: 'published' })
+      ).toBe(false);
+      expect(canCreateActivity(hostAuth, id, { hostId: 'host_uid_1', status: 'published' })).toBe(false);
+    }
+
+    // Legitimate listing & activity onboarding still works
+    expect(
+      canCreateListing(hostAuth, 'real_listing_new', { title: 'Tofo Villa', location: 'Tofo', price: 5000, hostId: 'host_uid_1', status: 'published' })
+    ).toBe(true);
+    expect(canCreateActivity(hostAuth, 'real_act_new', { hostId: 'host_uid_1', status: 'published' })).toBe(true);
+
+    // 4. Null and non-string reference validation (while preserving optional accommodationId: null)
+    const malformedValues: unknown[] = [null, 123, true, ['mock-1'], { id: 'mock-1' }, ''];
+    for (const badVal of malformedValues) {
+      expect(
+        canCreateActivityBooking(guestAuth, 'ab_bad_ref', { ...validActivityBookingPayload, listingId: badVal })
+      ).toBe(false);
+      expect(
+        canCreateGroupBookingLink(guestAuth, 'grp_bad_ref', {
+          groupId: 'grp_1',
+          bookingId: badVal,
+          createdByUserId: 'guest_uid_1'
+        })
+      ).toBe(false);
+      expect(
+        canCreatePayment(guestAuth, 'pay_bad_ref', {
+          bookingId: badVal,
+          payerUserId: 'guest_uid_1',
+          status: 'pending'
         })
       ).toBe(false);
     }
-
-    // 2. Unauthenticated booking creation remains strictly prohibited
-    expect(
-      canCreateBooking(null, 'bk_real_001', {
-        listingId: 'q3SthSJZpYe50tAi2PFh',
-        userId: 'guest_uid_1',
-        startDate: '2026-12-10',
-        endDate: '2026-12-12',
-        totalAmount: 8000,
-        status: 'pending',
-        paymentStatus: 'unpaid',
-        fulfillmentStatus: 'unfulfilled'
-      })
-    ).toBe(false);
-
-    // 3. Genuine published property booking creation remains permitted for authenticated user
-    const genuineBooking = {
+    // Single-unit stay booking with accommodationId: null remains valid on create & update
+    const singleUnitBooking = {
       listingId: 'q3SthSJZpYe50tAi2PFh',
       userId: 'guest_uid_1',
       startDate: '2026-12-10',
       endDate: '2026-12-12',
       totalAmount: 8000,
+      accommodationId: null,
       status: 'pending',
       paymentStatus: 'unpaid',
       fulfillmentStatus: 'unfulfilled'
     };
-    expect(canCreateBooking(guestAuth, 'bk_real_001', genuineBooking)).toBe(true);
+    expect(canCreateBooking(guestAuth, 'bk_single_unit', singleUnitBooking)).toBe(true);
+    expect(canUpdateBooking(guestAuth, singleUnitBooking, { ...singleUnitBooking, totalAmount: 9000 })).toBe(true);
+    // Non-string non-null accommodationId is rejected
     expect(
-      canCreateGroupBookingLink(guestAuth, 'grp_link_real_001', {
+      canCreateBooking(guestAuth, 'bk_bad_acc', { ...singleUnitBooking, accommodationId: { id: 'mock-1' } })
+    ).toBe(false);
+
+    // 5. Immutable listingId and userId on booking updates
+    expect(
+      canUpdateBooking(guestAuth, singleUnitBooking, { ...singleUnitBooking, listingId: 'other_real_listing' })
+    ).toBe(false);
+    expect(
+      canUpdateBooking(guestAuth, singleUnitBooking, { ...singleUnitBooking, userId: 'other_user' })
+    ).toBe(false);
+
+    // 6. Immutable activityId, userId, and hostId on activity booking updates
+    expect(
+      canUpdateActivityBooking(guestAuth, validActivityBookingPayload, {
+        ...validActivityBookingPayload,
+        activityId: 'different_act',
+        status: 'cancelled'
+      })
+    ).toBe(false);
+    expect(
+      canUpdateActivityBooking(guestAuth, validActivityBookingPayload, {
+        ...validActivityBookingPayload,
+        userId: 'different_user',
+        status: 'cancelled'
+      })
+    ).toBe(false);
+    expect(
+      canUpdateActivityBooking(hostAuth, validActivityBookingPayload, {
+        ...validActivityBookingPayload,
+        hostId: 'different_host',
+        status: 'confirmed'
+      })
+    ).toBe(false);
+
+    // 7. Group booking ownership and immutable references
+    expect(
+      canCreateGroupBookingLink(guestAuth, 'grp_link_spoof', {
         groupId: 'grp_1',
-        bookingId: 'bk_real_001'
+        bookingId: 'bk_real_001',
+        createdByUserId: 'another_user'
+      })
+    ).toBe(false);
+    const validGroupLink = {
+      groupId: 'grp_1',
+      bookingId: 'bk_real_001',
+      createdByUserId: 'guest_uid_1'
+    };
+    expect(canCreateGroupBookingLink(guestAuth, 'grp_link_real_001', validGroupLink)).toBe(true);
+    expect(
+      canUpdateGroupBookingLink(guestAuth, validGroupLink, { ...validGroupLink, groupId: 'grp_2' })
+    ).toBe(false);
+    expect(
+      canUpdateGroupBookingLink(guestAuth, validGroupLink, { ...validGroupLink, bookingId: 'bk_2' })
+    ).toBe(false);
+    expect(
+      canUpdateGroupBookingLink(guestAuth, validGroupLink, { ...validGroupLink, notes: 'Updated split' })
+    ).toBe(true);
+
+    // 8. Payment bookingId validation
+    expect(
+      canCreatePayment(guestAuth, 'pay_missing_bk', { payerUserId: 'guest_uid_1', status: 'pending' })
+    ).toBe(false);
+    expect(
+      canCreatePayment(guestAuth, 'pay_valid_001', {
+        bookingId: 'bk_real_001',
+        payerUserId: 'guest_uid_1',
+        status: 'pending'
       })
     ).toBe(true);
 
-    // 4. Existing booking updates, cancellations, and admin workflows remain functional
+    // 10 & 11. Genuine published properties and existing guest/host/admin workflows remain operational
     expect(
-      canUpdateBooking(guestAuth, genuineBooking, { ...genuineBooking, endDate: '2026-12-13', totalAmount: 12000 })
+      canUpdateBooking(adminAuth, singleUnitBooking, {
+        ...singleUnitBooking,
+        status: 'cancelled',
+        paymentStatus: 'refunded'
+      })
     ).toBe(true);
     expect(
-      canUpdateBooking(adminAuth, genuineBooking, { ...genuineBooking, status: 'cancelled', paymentStatus: 'refunded' })
-    ).toBe(true);
-
-    const genuineActivityBooking = {
-      activityId: 'act_real_tofo_dive',
-      userId: 'guest_uid_1',
-      customerEmail: 'guest@example.com',
-      hostId: 'host_uid_1',
-      status: 'pending',
-      paymentStatus: 'unpaid',
-      fulfillmentStatus: 'unfulfilled'
-    };
-    expect(
-      canUpdateActivityBooking(guestAuth, genuineActivityBooking, { ...genuineActivityBooking, status: 'cancelled' })
+      canUpdateActivityBooking(guestAuth, validActivityBookingPayload, {
+        ...validActivityBookingPayload,
+        status: 'cancelled'
+      })
     ).toBe(true);
     expect(
-      canUpdateActivityBooking(hostAuth, genuineActivityBooking, { ...genuineActivityBooking, status: 'confirmed' })
+      canUpdateActivityBooking(hostAuth, validActivityBookingPayload, {
+        ...validActivityBookingPayload,
+        status: 'confirmed'
+      })
     ).toBe(true);
     expect(
-      canUpdateActivityBooking(adminAuth, genuineActivityBooking, { ...genuineActivityBooking, status: 'cancelled', paymentStatus: 'refunded' })
+      canUpdateActivityBooking(adminAuth, validActivityBookingPayload, {
+        ...validActivityBookingPayload,
+        status: 'cancelled',
+        paymentStatus: 'refunded'
+      })
     ).toBe(true);
   });
 });

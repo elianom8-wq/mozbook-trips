@@ -80,17 +80,26 @@ service cloud.firestore {
       );
     }
 
+    function isValidNonShowcaseRef(data, field) {
+      return !(field in data) || (data[field] is string && data[field].size() > 0 && !isShowcaseListingId(data[field]));
+    }
+
+    function isValidOptionalNullableNonShowcaseRef(data, field) {
+      return !(field in data) || data[field] == null || (data[field] is string && !isShowcaseListingId(data[field]));
+    }
+
     function hasNoShowcaseReference(data) {
-      return (!('listingId' in data) || !isShowcaseListingId(data.listingId)) &&
-             (!('activityId' in data) || !isShowcaseListingId(data.activityId)) &&
-             (!('bookingId' in data) || !isShowcaseListingId(data.bookingId)) &&
-             (!('itemId' in data) || !isShowcaseListingId(data.itemId)) &&
-             (!('accommodationId' in data) || !isShowcaseListingId(data.accommodationId));
+      return isValidNonShowcaseRef(data, 'listingId') &&
+             isValidNonShowcaseRef(data, 'activityId') &&
+             isValidNonShowcaseRef(data, 'bookingId') &&
+             isValidNonShowcaseRef(data, 'itemId') &&
+             isValidOptionalNullableNonShowcaseRef(data, 'accommodationId');
     }
 
     function isValidBooking(data) {
       return data.keys().hasAll(['listingId', 'userId', 'startDate', 'endDate', 'totalAmount']) &&
              data.listingId is string &&
+             data.listingId.size() > 0 &&
              !isShowcaseListingId(data.listingId) &&
              hasNoShowcaseReference(data) &&
              data.userId == request.auth.uid &&
@@ -122,7 +131,9 @@ service cloud.firestore {
     match /listings/{listingId} {
       allow read: if (resource.data.status == 'published') ||
         (isAuthenticated() && (resource.data.hostId == request.auth.uid || isAdmin()));
-      allow create: if isAuthenticated() && isValidListing(request.resource.data) &&
+      allow create: if isAuthenticated() &&
+        !isShowcaseListingId(listingId) &&
+        isValidListing(request.resource.data) &&
         (request.resource.data.status != 'published' || isVerifiedHost(request.auth.uid) || isAdmin());
       allow update, delete: if isAuthenticated() && (
         (resource.data.hostId == request.auth.uid && isValidListing(request.resource.data) &&
@@ -190,6 +201,8 @@ service cloud.firestore {
         isAdmin() ||
         (resource.data.userId == request.auth.uid && 
          isValidBooking(request.resource.data) &&
+         request.resource.data.listingId == resource.data.listingId &&
+         request.resource.data.userId == resource.data.userId &&
          request.resource.data.paymentStatus == resource.data.paymentStatus &&
          (!('fulfillmentStatus' in request.resource.data) || request.resource.data.fulfillmentStatus == resource.data.fulfillmentStatus))
       );
@@ -204,7 +217,9 @@ service cloud.firestore {
           request.auth.token.email == 'admin@mozbook.mz'
         )
       );
-      allow create: if isAuthenticated() && request.resource.data.hostId == request.auth.uid &&
+      allow create: if isAuthenticated() &&
+        !isShowcaseListingId(activityId) &&
+        request.resource.data.hostId == request.auth.uid &&
         (request.resource.data.status != 'published' || isVerifiedHost(request.auth.uid) || isAdmin());
       allow update: if isAuthenticated() && (
         isAdmin() ||
@@ -228,21 +243,28 @@ service cloud.firestore {
         (request.auth.token.email != null && resource.data.customerEmail == request.auth.token.email) ||
         resource.data.userId == request.auth.uid
       );
-      // Unauthenticated or authenticated travelers can submit an initial pending reservation
-      allow create: if !isShowcaseListingId(bookingId) &&
+      // Authenticated travelers can submit an initial pending reservation
+      allow create: if isAuthenticated() &&
+                       !isShowcaseListingId(bookingId) &&
                        request.resource.data.keys().hasAll(['activityId', 'activityTitle', 'customerName', 'customerPhone', 'date', 'totalMzn']) &&
                        request.resource.data.activityId is string &&
+                       request.resource.data.activityId.size() > 0 &&
                        !isShowcaseListingId(request.resource.data.activityId) &&
                        hasNoShowcaseReference(request.resource.data) &&
+                       (!('userId' in request.resource.data) || request.resource.data.userId == request.auth.uid) &&
                        request.resource.data.totalMzn is number && request.resource.data.totalMzn > 0 &&
                        (!('status' in request.resource.data) || request.resource.data.status == 'pending') &&
                        (!('paymentStatus' in request.resource.data) || request.resource.data.paymentStatus in ['unpaid', 'pending']) &&
                        (!('fulfillmentStatus' in request.resource.data) || request.resource.data.fulfillmentStatus == 'unfulfilled');
-      // Updates: Client cannot alter paymentStatus or fulfillmentStatus without admin
+      // Updates: Client cannot alter paymentStatus, fulfillmentStatus, or immutable identifiers without admin
       allow update: if isAuthenticated() && (
         isAdmin() ||
         (
           hasNoShowcaseReference(request.resource.data) &&
+          request.resource.data.activityId is string &&
+          request.resource.data.activityId == resource.data.activityId &&
+          ((!('userId' in resource.data) && !('userId' in request.resource.data)) || (('userId' in resource.data) && ('userId' in request.resource.data) && request.resource.data.userId == resource.data.userId)) &&
+          ((!('hostId' in resource.data) && !('hostId' in request.resource.data)) || (('hostId' in resource.data) && ('hostId' in request.resource.data) && request.resource.data.hostId == resource.data.hostId)) &&
           (
             // Customer: can cancel or update notes, cannot touch payment or fulfillment
             ((resource.data.userId == request.auth.uid || (request.auth.token.email != null && resource.data.customerEmail == request.auth.token.email)) &&
@@ -269,6 +291,9 @@ service cloud.firestore {
       // Payer can initiate a payment in pending status only
       allow create: if isAuthenticated() && 
         !isShowcaseListingId(paymentId) &&
+        request.resource.data.keys().hasAll(['bookingId']) &&
+        request.resource.data.bookingId is string &&
+        request.resource.data.bookingId.size() > 0 &&
         hasNoShowcaseReference(request.resource.data) &&
         request.resource.data.payerUserId == request.auth.uid &&
         request.resource.data.status in ['initiated', 'pending'] &&
@@ -336,8 +361,21 @@ service cloud.firestore {
       // Group bookings can only be read by authenticated active members or owners of the group
       allow read: if isAuthenticated();
       // Can be linked by authenticated group members or owners
-      allow create: if isAuthenticated() && !isShowcaseListingId(linkId) && hasNoShowcaseReference(request.resource.data);
-      allow update: if isAuthenticated() && hasNoShowcaseReference(request.resource.data);
+      allow create: if isAuthenticated() &&
+        !isShowcaseListingId(linkId) &&
+        request.resource.data.keys().hasAll(['groupId', 'bookingId', 'createdByUserId']) &&
+        request.resource.data.groupId is string &&
+        request.resource.data.groupId.size() > 0 &&
+        request.resource.data.bookingId is string &&
+        request.resource.data.bookingId.size() > 0 &&
+        request.resource.data.createdByUserId == request.auth.uid &&
+        hasNoShowcaseReference(request.resource.data);
+      allow update: if isAuthenticated() &&
+        request.resource.data.groupId is string &&
+        request.resource.data.groupId == resource.data.groupId &&
+        request.resource.data.bookingId is string &&
+        request.resource.data.bookingId == resource.data.bookingId &&
+        hasNoShowcaseReference(request.resource.data);
       allow delete: if isAuthenticated();
     }
 
