@@ -19,6 +19,7 @@ import {
   CancellationInitiator,
   CancellationReasonType 
 } from '../types/cancellationPolicy';
+import { isShowcaseListingId } from '../data/mockListings';
 
 export const HOLD_DURATION_MS = 15 * 60 * 1000; // 15 minutes
 
@@ -185,6 +186,13 @@ function reserveExperienceInventoryInMemory(
   nowIso: string,
   holdExpiresAtIso: string
 ) {
+  if (isShowcaseListingId(params.activityId)) {
+    throw new InventoryError(
+      400,
+      `Showcase Property — Reservations Unavailable. Listing '${params.activityId}' is a demonstration property and cannot be reserved.`
+    );
+  }
+
   if (params.isCustomerSuspended || (params.customerUserId && memorySuspendedUsers.has(params.customerUserId))) {
     throw new InventoryError(403, 'Booking unavailable: Customer account is currently suspended.');
   }
@@ -367,6 +375,13 @@ export interface ReserveStayParams {
  * Prevents concurrent travelers from overselling the final seat.
  */
 export async function reserveExperienceInventory(params: ReserveExperienceParams) {
+  if (isShowcaseListingId(params.activityId)) {
+    throw new InventoryError(
+      400,
+      `Showcase Property — Reservations Unavailable. Listing '${params.activityId}' is a demonstration property and cannot be reserved.`
+    );
+  }
+
   // Enforce customer suspension safeguard prior to taking any locks
   if (params.isCustomerSuspended || (params.customerUserId && memorySuspendedUsers.has(params.customerUserId))) {
     throw new InventoryError(403, 'Booking unavailable: Customer account is currently suspended.');
@@ -644,7 +659,7 @@ export async function reserveExperienceInventory(params: ReserveExperienceParams
 /**
  * Server-authoritative in-memory OCC atomic reservation engine for stays.
  */
-function reserveStayInventoryInMemory(
+export function reserveStayInventoryInMemory(
   params: ReserveStayParams,
   nightsList: string[],
   bookingId: string,
@@ -653,6 +668,13 @@ function reserveStayInventoryInMemory(
   nowIso: string,
   holdExpiresAtIso: string
 ) {
+  if (isShowcaseListingId(params.listingId)) {
+    throw new InventoryError(
+      400,
+      `Showcase Property — Reservations Unavailable. Listing '${params.listingId}' is a demonstration property and cannot be reserved.`
+    );
+  }
+
   if (params.isCustomerSuspended || (params.customerUserId && memorySuspendedUsers.has(params.customerUserId))) {
     throw new InventoryError(403, 'Booking unavailable: Customer account is currently suspended.');
   }
@@ -788,6 +810,13 @@ function reserveStayInventoryInMemory(
  * Authoritatively reserves accommodation units across dates with atomic Firestore transaction protection.
  */
 export async function reserveStayInventory(params: ReserveStayParams) {
+  if (isShowcaseListingId(params.listingId)) {
+    throw new InventoryError(
+      400,
+      `Showcase Property — Reservations Unavailable. Listing '${params.listingId}' is a demonstration property and cannot be reserved.`
+    );
+  }
+
   // Enforce customer suspension safeguard prior to taking any locks
   if (params.isCustomerSuspended || (params.customerUserId && memorySuspendedUsers.has(params.customerUserId))) {
     throw new InventoryError(403, 'Booking unavailable: Customer account is currently suspended.');
@@ -1354,6 +1383,13 @@ export interface SetInventoryAllocationParams {
  * Rejects reductions below existing active/confirmed reservations.
  */
 export async function checkAndSetInventoryAllocation(params: SetInventoryAllocationParams) {
+  if (isShowcaseListingId(params.itemId)) {
+    throw new InventoryError(
+      400,
+      `Showcase Property — Inventory Modification Unavailable. Listing '${params.itemId}' is a demonstration property.`
+    );
+  }
+
   const adminDb = getPrivilegedFirestore();
   const targetCollection = params.itemType === 'accommodation' ? 'listings' : 'activities_trips';
   const targetDocSnap = await adminDb.collection(targetCollection).doc(params.itemId).get();

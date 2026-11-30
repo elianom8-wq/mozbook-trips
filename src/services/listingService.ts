@@ -15,6 +15,7 @@ import {
   writeBatch
 } from 'firebase/firestore';
 import { db, auth } from '../firebase';
+import { MOCK_LISTINGS } from '../data/mockListings';
 import {
   CanonicalAccommodationTypeId,
   OperatingModelId,
@@ -377,6 +378,11 @@ export const getHostListings = async (hostId: string): Promise<Listing[]> => {
 };
 
 export const getListingById = async (id: string) => {
+  const showcaseListing = MOCK_LISTINGS.find((item) => item.id === id);
+  if (showcaseListing) {
+    return showcaseListing;
+  }
+
   const path = `${COLLECTION}/${id}`;
   try {
     const docRef = doc(db, COLLECTION, id);

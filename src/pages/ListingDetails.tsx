@@ -59,6 +59,7 @@ import { travelGroupService } from '../services/travelGroupService';
 import { useAuth } from '../context/AuthContext';
 import { AMENITIES_LIST } from '../data/amenities';
 import { LODGE_AMENITIES } from '../data/lodgeAccommodations';
+import { isShowcaseListingId } from '../data/mockListings';
 
 const TYPE_ICONS: Record<string, React.ComponentType<{ size?: number; className?: string }>> = {
   'normal residence': HomeIcon,
@@ -188,6 +189,8 @@ export default function ListingDetails() {
   const isUnpublished = Boolean(
     listing.status && listing.status !== 'published'
   );
+
+  const isShowcaseListing = isShowcaseListingId(listing.id);
 
   // Requirement 3: Keep listings hidden from public search, Discover, and guest-facing accommodation pages until approval
   if (isUnpublished && !isOwnerOrAdmin) {
@@ -469,7 +472,9 @@ export default function ListingDetails() {
                 Entire {residenceType} hosted by {listing.hostName || 'Mozbook Host'}
               </h2>
               <div className="flex items-center gap-2 text-gray-500 text-sm mt-1">
-                <span>4 guests · 2 bedrooms · 2 queen beds · 2 private baths</span>
+                <span>
+                  {listing.maxGuests || 4} {(listing.maxGuests || 4) === 1 ? 'guest' : 'guests'} · {listing.bedrooms || 2} {(listing.bedrooms || 2) === 1 ? 'bedroom' : 'bedrooms'} · {listing.beds || 2} {(listing.beds || 2) === 1 ? 'bed' : 'beds'} · {listing.bathrooms || 2} {(listing.bathrooms || 2) === 1 ? 'bath' : 'baths'}
+                </span>
                 {listing.isHostVerified && (
                   <>
                     <span>·</span>
@@ -886,6 +891,10 @@ export default function ListingDetails() {
               const totalAmount = (effectiveNightlyRate * stayNights) + cleaningFee + serviceFee;
 
               const handleReserveStay = async () => {
+                if (isShowcaseListing) {
+                  setBookingError('Showcase Property — Reservations Unavailable. Demonstration listings cannot be reserved.');
+                  return;
+                }
                 if (isSubmitting) return;
                 setBookingError(null);
 
@@ -1109,141 +1118,165 @@ export default function ListingDetails() {
                     </span>
                   </div>
 
-                  {/* Interactive Dates & Guests Configuration Box */}
-                  <div className="border border-gray-300 rounded-xl overflow-hidden text-xs">
-                    <div className="grid grid-cols-2 border-b border-gray-300">
-                      <div className="p-3 border-r border-gray-300 bg-gray-50/50">
-                        <label className="font-bold text-gray-500 uppercase text-[10px] block mb-1">Check-in</label>
-                        <input
-                          type="date"
-                          value={checkInDate}
-                          min={new Date().toISOString().split('T')[0]}
-                          onChange={(e) => {
-                            setCheckInDate(e.target.value);
-                            if (checkOutDate && e.target.value >= checkOutDate) {
-                              const next = new Date(e.target.value);
-                              next.setDate(next.getDate() + (listing.minNights || 1));
-                              setCheckOutDate(next.toISOString().split('T')[0]);
-                            }
-                          }}
-                          className="w-full bg-transparent font-semibold text-gray-900 focus:outline-none cursor-pointer text-xs"
-                        />
+                  {isShowcaseListing ? (
+                    <div
+                      data-testid="showcase-reservation-unavailable"
+                      className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-2.5 text-center"
+                    >
+                      <div className="flex items-center justify-center gap-1.5 text-xs font-bold text-slate-900">
+                        <Shield size={15} className="text-[#009A60]" />
+                        <span>Showcase Property — Reservations Unavailable</span>
                       </div>
-                      <div className="p-3 bg-gray-50/50">
-                        <label className="font-bold text-gray-500 uppercase text-[10px] block mb-1">Checkout</label>
-                        <input
-                          type="date"
-                          value={checkOutDate}
-                          min={checkInDate || new Date().toISOString().split('T')[0]}
-                          onChange={(e) => setCheckOutDate(e.target.value)}
-                          className="w-full bg-transparent font-semibold text-gray-900 focus:outline-none cursor-pointer text-xs"
-                        />
-                      </div>
-                    </div>
-                    <div className="p-3 bg-gray-50/30 flex items-center justify-between">
-                      <div>
-                        <span className="font-bold text-gray-500 uppercase text-[10px] block">Guests</span>
-                        <p className="text-sm font-semibold text-gray-900 mt-0.5">
-                          {adults} {adults === 1 ? 'adult' : 'adults'}{children > 0 ? `, ${children} ${children === 1 ? 'child' : 'children'}` : ''}
-                        </p>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <div className="flex items-center gap-1 bg-white border border-gray-200 rounded-lg px-2 py-1">
-                          <span className="text-[10px] text-gray-500">Adults:</span>
-                          <select 
-                            value={adults}
-                            onChange={(e) => setAdults(Number(e.target.value))}
-                            className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer"
-                          >
-                            {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(n => (
-                              <option key={n} value={n}>{n}</option>
-                            ))}
-                          </select>
-                        </div>
-                        <div className="flex items-center gap-1 bg-white border border-gray-200 rounded-lg px-2 py-1">
-                          <span className="text-[10px] text-gray-500">Kids:</span>
-                          <select 
-                            value={children}
-                            onChange={(e) => setChildren(Number(e.target.value))}
-                            className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer"
-                          >
-                            {[0, 1, 2, 3, 4, 5].map(n => (
-                              <option key={n} value={n}>{n}</option>
-                            ))}
-                          </select>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-
-                  {bookingError && (
-                    <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-700">
-                      {bookingError}
-                    </div>
-                  )}
-
-                  {isUnpublished ? (
-                    <div className="p-4 bg-amber-50 border border-amber-300 rounded-xl text-center space-y-1">
-                      <div className="flex items-center justify-center gap-1.5 text-xs font-bold text-amber-900">
-                        <Clock size={15} className="text-amber-700" />
-                        <span>Reservations Disabled (Unpublished Preview)</span>
-                      </div>
-                      <p className="text-[11px] text-amber-800">
-                        Booking is disabled while host identity verification is awaiting approval.
+                      <p className="text-xs text-slate-600 leading-relaxed">
+                        This demonstration listing is available for public discovery and preview only. Real bookings, inventory holds, and payments are disabled.
                       </p>
+                      <Link
+                        to="/discover"
+                        className="inline-flex items-center justify-center gap-1.5 w-full py-2.5 px-4 bg-[#009A60] hover:bg-[#008250] text-white text-xs font-bold rounded-xl transition-colors"
+                      >
+                        <span>Explore Bookable Stays</span>
+                        <ArrowRight size={14} />
+                      </Link>
                     </div>
                   ) : (
-                    <button 
-                      type="button"
-                      onClick={handleReserveStay}
-                      disabled={isSubmitting}
-                      className="w-full bg-[#009A60] hover:bg-[#008250] disabled:bg-gray-400 text-white font-bold py-3.5 rounded-xl shadow-md hover:shadow-lg transition-all text-base cursor-pointer flex items-center justify-center gap-2"
-                    >
-                      {isSubmitting ? (
-                        <>
-                          <div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" />
-                          <span>Submitting Reservation...</span>
-                        </>
-                      ) : (
-                        <span>{user ? 'Reserve Now' : 'Sign In to Reserve'}</span>
-                      )}
-                    </button>
-                  )}
-
-                  <p className="text-center text-xs text-gray-400">You won't be charged yet — Status: Unpaid</p>
-                  <Link
-                    to={`/messages?hostId=${listing.hostId || 'mozbook_host'}&listingId=${listing.id}&title=${encodeURIComponent(listing.title)}&hostName=${encodeURIComponent(listing.hostName || 'MozBook Host')}`}
-                    className="w-full inline-flex items-center justify-center gap-1.5 py-2.5 rounded-xl border border-gray-200 hover:border-[#009A60] text-xs font-semibold text-gray-700 hover:text-[#009A60] hover:bg-[#e6f7f0] transition-colors"
-                  >
-                    <MessageCircle size={14} className="text-[#009A60]" />
-                    <span>Have questions? Contact Host</span>
-                  </Link>
-
-
-                  <div className="space-y-3 text-sm text-gray-600 pt-2 border-t border-gray-100">
-                    <div className="flex justify-between">
-                      <span>MZN {effectiveNightlyRate.toLocaleString()} x {stayNights} nights</span>
-                      <span>MZN {(effectiveNightlyRate * stayNights).toLocaleString()}</span>
-                    </div>
-                    {activeDeal && (
-                      <div className="flex justify-between text-emerald-700 font-semibold bg-emerald-50 px-2 py-1 rounded">
-                        <span>Promotional savings:</span>
-                        <span>-MZN {((listing.price - effectiveNightlyRate) * stayNights).toLocaleString()}</span>
+                    <>
+                      {/* Interactive Dates & Guests Configuration Box */}
+                      <div className="border border-gray-300 rounded-xl overflow-hidden text-xs">
+                        <div className="grid grid-cols-2 border-b border-gray-300">
+                          <div className="p-3 border-r border-gray-300 bg-gray-50/50">
+                            <label className="font-bold text-gray-500 uppercase text-[10px] block mb-1">Check-in</label>
+                            <input
+                              type="date"
+                              value={checkInDate}
+                              min={new Date().toISOString().split('T')[0]}
+                              onChange={(e) => {
+                                setCheckInDate(e.target.value);
+                                if (checkOutDate && e.target.value >= checkOutDate) {
+                                  const next = new Date(e.target.value);
+                                  next.setDate(next.getDate() + (listing.minNights || 1));
+                                  setCheckOutDate(next.toISOString().split('T')[0]);
+                                }
+                              }}
+                              className="w-full bg-transparent font-semibold text-gray-900 focus:outline-none cursor-pointer text-xs"
+                            />
+                          </div>
+                          <div className="p-3 bg-gray-50/50">
+                            <label className="font-bold text-gray-500 uppercase text-[10px] block mb-1">Checkout</label>
+                            <input
+                              type="date"
+                              value={checkOutDate}
+                              min={checkInDate || new Date().toISOString().split('T')[0]}
+                              onChange={(e) => setCheckOutDate(e.target.value)}
+                              className="w-full bg-transparent font-semibold text-gray-900 focus:outline-none cursor-pointer text-xs"
+                            />
+                          </div>
+                        </div>
+                        <div className="p-3 bg-gray-50/30 flex items-center justify-between">
+                          <div>
+                            <span className="font-bold text-gray-500 uppercase text-[10px] block">Guests</span>
+                            <p className="text-sm font-semibold text-gray-900 mt-0.5">
+                              {adults} {adults === 1 ? 'adult' : 'adults'}{children > 0 ? `, ${children} ${children === 1 ? 'child' : 'children'}` : ''}
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <div className="flex items-center gap-1 bg-white border border-gray-200 rounded-lg px-2 py-1">
+                              <span className="text-[10px] text-gray-500">Adults:</span>
+                              <select 
+                                value={adults}
+                                onChange={(e) => setAdults(Number(e.target.value))}
+                                className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer"
+                              >
+                                {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(n => (
+                                  <option key={n} value={n}>{n}</option>
+                                ))}
+                              </select>
+                            </div>
+                            <div className="flex items-center gap-1 bg-white border border-gray-200 rounded-lg px-2 py-1">
+                              <span className="text-[10px] text-gray-500">Kids:</span>
+                              <select 
+                                value={children}
+                                onChange={(e) => setChildren(Number(e.target.value))}
+                                className="text-xs font-bold text-gray-900 bg-transparent focus:outline-none cursor-pointer"
+                              >
+                                {[0, 1, 2, 3, 4, 5].map(n => (
+                                  <option key={n} value={n}>{n}</option>
+                                ))}
+                              </select>
+                            </div>
+                          </div>
+                        </div>
                       </div>
-                    )}
-                    <div className="flex justify-between">
-                      <span>Cleaning & hospitality fee</span>
-                      <span>MZN 1,200</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span>MozBook guest service fee</span>
-                      <span>MZN 850</span>
-                    </div>
-                    <div className="pt-3 border-t border-gray-200 flex justify-between font-bold text-gray-900 text-base">
-                      <span>Total before taxes</span>
-                      <span>MZN {totalAmount.toLocaleString()}</span>
-                    </div>
-                  </div>
+
+                      {bookingError && (
+                        <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-700">
+                          {bookingError}
+                        </div>
+                      )}
+
+                      {isUnpublished ? (
+                        <div className="p-4 bg-amber-50 border border-amber-300 rounded-xl text-center space-y-1">
+                          <div className="flex items-center justify-center gap-1.5 text-xs font-bold text-amber-900">
+                            <Clock size={15} className="text-amber-700" />
+                            <span>Reservations Disabled (Unpublished Preview)</span>
+                          </div>
+                          <p className="text-[11px] text-amber-800">
+                            Booking is disabled while host identity verification is awaiting approval.
+                          </p>
+                        </div>
+                      ) : (
+                        <button 
+                          type="button"
+                          onClick={handleReserveStay}
+                          disabled={isSubmitting}
+                          className="w-full bg-[#009A60] hover:bg-[#008250] disabled:bg-gray-400 text-white font-bold py-3.5 rounded-xl shadow-md hover:shadow-lg transition-all text-base cursor-pointer flex items-center justify-center gap-2"
+                        >
+                          {isSubmitting ? (
+                            <>
+                              <div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin" />
+                              <span>Submitting Reservation...</span>
+                            </>
+                          ) : (
+                            <span>{user ? 'Reserve Now' : 'Sign In to Reserve'}</span>
+                          )}
+                        </button>
+                      )}
+
+                      <p className="text-center text-xs text-gray-400">You won't be charged yet — Status: Unpaid</p>
+                      <Link
+                        to={`/messages?hostId=${listing.hostId || 'mozbook_host'}&listingId=${listing.id}&title=${encodeURIComponent(listing.title)}&hostName=${encodeURIComponent(listing.hostName || 'MozBook Host')}`}
+                        className="w-full inline-flex items-center justify-center gap-1.5 py-2.5 rounded-xl border border-gray-200 hover:border-[#009A60] text-xs font-semibold text-gray-700 hover:text-[#009A60] hover:bg-[#e6f7f0] transition-colors"
+                      >
+                        <MessageCircle size={14} className="text-[#009A60]" />
+                        <span>Have questions? Contact Host</span>
+                      </Link>
+
+
+                      <div className="space-y-3 text-sm text-gray-600 pt-2 border-t border-gray-100">
+                        <div className="flex justify-between">
+                          <span>MZN {effectiveNightlyRate.toLocaleString()} x {stayNights} nights</span>
+                          <span>MZN {(effectiveNightlyRate * stayNights).toLocaleString()}</span>
+                        </div>
+                        {activeDeal && (
+                          <div className="flex justify-between text-emerald-700 font-semibold bg-emerald-50 px-2 py-1 rounded">
+                            <span>Promotional savings:</span>
+                            <span>-MZN {((listing.price - effectiveNightlyRate) * stayNights).toLocaleString()}</span>
+                          </div>
+                        )}
+                        <div className="flex justify-between">
+                          <span>Cleaning & hospitality fee</span>
+                          <span>MZN 1,200</span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span>MozBook guest service fee</span>
+                          <span>MZN 850</span>
+                        </div>
+                        <div className="pt-3 border-t border-gray-200 flex justify-between font-bold text-gray-900 text-base">
+                          <span>Total before taxes</span>
+                          <span>MZN {totalAmount.toLocaleString()}</span>
+                        </div>
+                      </div>
+                    </>
+                  )}
                 </>
               );
             })()}
@@ -1268,7 +1301,7 @@ export default function ListingDetails() {
         </div>
       </div>
 
-      {createdBooking && (
+      {!isShowcaseListing && createdBooking && (
         <CheckoutSummaryModal
           isOpen={showCheckoutModal}
           onClose={() => setShowCheckoutModal(false)}

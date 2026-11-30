@@ -54,6 +54,7 @@ import {
   isCanonicalAccommodationTypeId,
   isValidCanonicalCategoryTypePair
 } from "./src/data/canonicalAccommodationTaxonomy";
+import { isShowcaseListingId } from "./src/data/mockListings";
 
 dotenv.config();
 
@@ -232,6 +233,14 @@ async function startServer() {
         res.status(400).json({
           success: false,
           error: "Missing required parameter: bookingId"
+        });
+        return;
+      }
+
+      if (isShowcaseListingId(bookingId)) {
+        res.status(400).json({
+          success: false,
+          error: "Showcase Property — Payments Unavailable. Demonstration listings cannot initiate payments."
         });
         return;
       }
@@ -1720,7 +1729,15 @@ async function startServer() {
         return;
       }
 
-      const { category, ...data } = req.body;
+      const { category, ...data } = req.body || {};
+
+      if (isShowcaseListingId(data.listingId) || isShowcaseListingId(data.activityId)) {
+        res.status(400).json({
+          success: false,
+          error: "Showcase Property — Reservations Unavailable. Demonstration listings cannot be reserved or paid for."
+        });
+        return;
+      }
 
       if (category === 'stay') {
         const booking = await reserveStayInventory({

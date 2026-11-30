@@ -37,6 +37,7 @@ import {
 } from './paysuiteClient';
 import { initializeApp as initAdminApp, getApps as getAdminApps, App as AdminApp } from 'firebase-admin/app';
 import { getFirestore as getAdminFirestore, Firestore as AdminFirestore, FieldValue as AdminFieldValue } from 'firebase-admin/firestore';
+import { isShowcaseListingId } from '../data/mockListings';
 
 let adminAppInstance: AdminApp | null = null;
 let adminDbInstance: AdminFirestore | null = null;
@@ -153,6 +154,10 @@ export async function createPaymentIntent(
     throw new PaySuiteError('Invalid bookingId provided.', 400);
   }
 
+  if (isShowcaseListingId(bookingId)) {
+    throw new PaySuiteError('Showcase Property — Payments Unavailable. Demonstration listings cannot initiate payments.', 400);
+  }
+
   // 1. Fetch authoritative booking from Firestore
   let targetCollection = 'bookings';
   if (bookingCategory === 'activity' || bookingCategory === 'trip') {
@@ -177,6 +182,10 @@ export async function createPaymentIntent(
   }
 
   const booking = bookingDoc.data();
+
+  if (isShowcaseListingId(booking?.listingId) || isShowcaseListingId(booking?.activityId)) {
+    throw new PaySuiteError('Showcase Property — Payments Unavailable. Demonstration listings cannot initiate payments.', 400);
+  }
 
   // 2. Validate customer authorization (Payer must own or be party to the booking)
   const bookingUserId = booking.userId || '';

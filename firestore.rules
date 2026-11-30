@@ -73,9 +73,26 @@ service cloud.firestore {
              data.hostId == request.auth.uid;
     }
 
+    function isShowcaseListingId(id) {
+      return id is string && (
+        id in ['mock-1', 'mock-2', 'mock-3', 'mock-4', 'mock-5', 'mock-6'] ||
+        id.trim().lower() in ['mock-1', 'mock-2', 'mock-3', 'mock-4', 'mock-5', 'mock-6']
+      );
+    }
+
+    function hasNoShowcaseReference(data) {
+      return (!('listingId' in data) || !isShowcaseListingId(data.listingId)) &&
+             (!('activityId' in data) || !isShowcaseListingId(data.activityId)) &&
+             (!('bookingId' in data) || !isShowcaseListingId(data.bookingId)) &&
+             (!('itemId' in data) || !isShowcaseListingId(data.itemId)) &&
+             (!('accommodationId' in data) || !isShowcaseListingId(data.accommodationId));
+    }
+
     function isValidBooking(data) {
       return data.keys().hasAll(['listingId', 'userId', 'startDate', 'endDate', 'totalAmount']) &&
              data.listingId is string &&
+             !isShowcaseListingId(data.listingId) &&
+             hasNoShowcaseReference(data) &&
              data.userId == request.auth.uid &&
              data.totalAmount is number && data.totalAmount > 0 &&
              (!('paymentStatus' in data) || data.paymentStatus in ['unpaid', 'pending']) &&
@@ -166,7 +183,9 @@ service cloud.firestore {
         resource.data.userId == request.auth.uid || 
         get(/databases/$(database)/documents/listings/$(resource.data.listingId)).data.hostId == request.auth.uid
       );
-      allow create: if isAuthenticated() && isValidBooking(request.resource.data);
+      allow create: if isAuthenticated() &&
+        !isShowcaseListingId(bookingId) &&
+        isValidBooking(request.resource.data);
       allow update: if isAuthenticated() && (
         isAdmin() ||
         (resource.data.userId == request.auth.uid && 
@@ -210,7 +229,11 @@ service cloud.firestore {
         resource.data.userId == request.auth.uid
       );
       // Unauthenticated or authenticated travelers can submit an initial pending reservation
-      allow create: if request.resource.data.keys().hasAll(['activityId', 'activityTitle', 'customerName', 'customerPhone', 'date', 'totalMzn']) &&
+      allow create: if !isShowcaseListingId(bookingId) &&
+                       request.resource.data.keys().hasAll(['activityId', 'activityTitle', 'customerName', 'customerPhone', 'date', 'totalMzn']) &&
+                       request.resource.data.activityId is string &&
+                       !isShowcaseListingId(request.resource.data.activityId) &&
+                       hasNoShowcaseReference(request.resource.data) &&
                        request.resource.data.totalMzn is number && request.resource.data.totalMzn > 0 &&
                        (!('status' in request.resource.data) || request.resource.data.status == 'pending') &&
                        (!('paymentStatus' in request.resource.data) || request.resource.data.paymentStatus in ['unpaid', 'pending']) &&
@@ -218,15 +241,20 @@ service cloud.firestore {
       // Updates: Client cannot alter paymentStatus or fulfillmentStatus without admin
       allow update: if isAuthenticated() && (
         isAdmin() ||
-        // Customer: can cancel or update notes, cannot touch payment or fulfillment
-        ((resource.data.userId == request.auth.uid || (request.auth.token.email != null && resource.data.customerEmail == request.auth.token.email)) &&
-         request.resource.data.paymentStatus == resource.data.paymentStatus &&
-         request.resource.data.fulfillmentStatus == resource.data.fulfillmentStatus &&
-         request.resource.data.status in ['pending', 'cancelled']) ||
-        // Host: can confirm/complete/cancel service delivery, but cannot forge paymentStatus
-        (resource.data.hostId == request.auth.uid &&
-         request.resource.data.paymentStatus == resource.data.paymentStatus &&
-         request.resource.data.status in ['confirmed', 'completed', 'cancelled'])
+        (
+          hasNoShowcaseReference(request.resource.data) &&
+          (
+            // Customer: can cancel or update notes, cannot touch payment or fulfillment
+            ((resource.data.userId == request.auth.uid || (request.auth.token.email != null && resource.data.customerEmail == request.auth.token.email)) &&
+             request.resource.data.paymentStatus == resource.data.paymentStatus &&
+             request.resource.data.fulfillmentStatus == resource.data.fulfillmentStatus &&
+             request.resource.data.status in ['pending', 'cancelled']) ||
+            // Host: can confirm/complete/cancel service delivery, but cannot forge paymentStatus
+            (resource.data.hostId == request.auth.uid &&
+             request.resource.data.paymentStatus == resource.data.paymentStatus &&
+             request.resource.data.status in ['confirmed', 'completed', 'cancelled'])
+          )
+        )
       );
       allow delete: if isAuthenticated() && (isAdmin() || (resource.data.hostId == request.auth.uid && resource.data.status == 'cancelled'));
     }
@@ -240,6 +268,8 @@ service cloud.firestore {
       );
       // Payer can initiate a payment in pending status only
       allow create: if isAuthenticated() && 
+        !isShowcaseListingId(paymentId) &&
+        hasNoShowcaseReference(request.resource.data) &&
         request.resource.data.payerUserId == request.auth.uid &&
         request.resource.data.status in ['initiated', 'pending'] &&
         (!('paidAt' in request.resource.data)) &&
@@ -306,8 +336,8 @@ service cloud.firestore {
       // Group bookings can only be read by authenticated active members or owners of the group
       allow read: if isAuthenticated();
       // Can be linked by authenticated group members or owners
-      allow create: if isAuthenticated();
-      allow update: if isAuthenticated();
+      allow create: if isAuthenticated() && !isShowcaseListingId(linkId) && hasNoShowcaseReference(request.resource.data);
+      allow update: if isAuthenticated() && hasNoShowcaseReference(request.resource.data);
       allow delete: if isAuthenticated();
     }
 

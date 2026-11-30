@@ -15,6 +15,7 @@ import { db } from '../firebase';
 import { Booking } from '../types/booking';
 import { OperatorInventoryDebit } from '../types/payment';
 import { getLocalOperatorDebits, saveLocalOperatorDebits } from './activityTripService';
+import { isShowcaseListingId } from '../data/mockListings';
 
 const STORAGE_KEY_STAY_BOOKINGS = 'mozbook_stay_bookings';
 
@@ -48,6 +49,10 @@ function saveLocalStayBookings(bookings: Booking[]): void {
 export async function createStayBooking(
   bookingData: Omit<Booking, 'id' | 'createdAt' | 'bookingRef' | 'status' | 'paymentStatus' | 'fulfillmentStatus'>
 ): Promise<Booking> {
+  if (isShowcaseListingId(bookingData.listingId)) {
+    throw new Error('Showcase Property — Reservations Unavailable. Demonstration listings cannot be reserved.');
+  }
+
   // Authoritative Server-Side Concurrency Protected Reservation
   let idToken: string | undefined;
   try {

@@ -493,5 +493,27 @@ describe('MozBook — Phase 2: Listing Visibility & Host Authorization Remediati
       expect(rulesContent).toContain('request.resource.data.hostId == resource.data.hostId');
       expect(rulesContent).toContain('request.resource.data.listingId == resource.data.listingId');
     });
+
+    it('Case 28: Showcase MOCK_LISTINGS are explicitly published and publicly resolvable via getListingById without auth', async () => {
+      const { getListingById } = await import('../../src/services/listingService');
+      for (const m of MOCK_LISTINGS) {
+        expect(m.status).toBe('published');
+        const resolved = await getListingById(m.id!);
+        expect(resolved).not.toBeNull();
+        expect(resolved?.id).toBe(m.id);
+        expect(resolved?.title).toBe(m.title);
+      }
+    });
+
+    it('Case 29: cloudbuild.yaml does not push an unbuilt container image when no Dockerfile/docker build step exists', () => {
+      const cloudBuildPath = path.resolve(process.cwd(), 'cloudbuild.yaml');
+      const cloudBuildContent = fs.readFileSync(cloudBuildPath, 'utf8');
+      const dockerfileExists = fs.existsSync(path.resolve(process.cwd(), 'Dockerfile'));
+
+      if (!dockerfileExists) {
+        expect(cloudBuildContent).not.toMatch(/^\s*images:/m);
+        expect(cloudBuildContent).not.toContain('gcr.io/$PROJECT_ID/mozbook-trips');
+      }
+    });
   });
 });
