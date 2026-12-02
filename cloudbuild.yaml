@@ -1,15 +1,27 @@
 
 steps:
+  # Install dependencies
   - name: node:24
     entrypoint: npm
     args: ["ci", "--no-audit", "--no-fund"]
 
+  # Build frontend and backend
   - name: node:24
     entrypoint: npm
     args: ["run", "build"]
 
-images:
-  # - "gcr.io/$PROJECT_ID/mozbook-trips:$COMMIT_SHA"
+  # Deploy the application to Cloud Run
+  - name: gcr.io/google.com/cloudsdktool/google-cloud-cli:stable
+    entrypoint: gcloud
+    args:
+      - run
+      - deploy
+      - mozbookings
+      - --source=.
+      - --region=africa-south1
+      - --project=$PROJECT_ID
+      - --allow-unauthenticated
+      - --quiet
 
 options:
   logging: CLOUD_LOGGING_ONLY
