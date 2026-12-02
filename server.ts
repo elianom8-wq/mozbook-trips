@@ -114,13 +114,17 @@ async function startServer() {
     app.set('trust proxy', tp === 'true' ? true : (!isNaN(Number(tp)) ? Number(tp) : tp));
   }
 
-  // Support --port <val> CLI argument or default to port 3000.
-  // Port 8080 is reserved for the Nginx ingress reverse proxy, so Node MUST listen on port 3000.
+  // Support --port CLI argument, Cloud Run process.env.PORT (skipping Nginx ingress port if active), or fallback to 3000.
   const portArgIdx = process.argv.indexOf('--port');
   const cliPort = portArgIdx !== -1 && process.argv[portArgIdx + 1] ? parseInt(process.argv[portArgIdx + 1], 10) : null;
-  const PORT = (cliPort && !isNaN(cliPort) && cliPort > 0 && cliPort !== 8080)
+  const parsedEnvPort = process.env.PORT ? parseInt(process.env.PORT, 10) : null;
+  const nginxPort = process.env.NGINX_PORT ? parseInt(process.env.NGINX_PORT, 10) : null;
+  const envPort = (parsedEnvPort && !isNaN(parsedEnvPort) && parsedEnvPort > 0 && parsedEnvPort !== nginxPort)
+    ? parsedEnvPort
+    : null;
+  const PORT = (cliPort && !isNaN(cliPort) && cliPort > 0)
     ? cliPort
-    : 3000;
+    : (envPort || Number(process.env.DEFAULT_APP_PORT) || 3000);
   const httpServer = http.createServer(app);
 
   // Phase 2C: Dedicated OCR middleware pipeline for /api/verify/extract-document
