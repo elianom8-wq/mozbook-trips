@@ -27,6 +27,7 @@ import {
   Upload
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import PartnerAuthGate from '../components/PartnerAuthGate';
 import CameraCaptureModal from '../components/CameraCaptureModal';
 import { 
   ActivityTrip, 
@@ -66,7 +67,7 @@ export default function CreateActivityTrip() {
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
   const location = useLocation();
-  const { user } = useAuth();
+  const { user, loading: authLoading } = useAuth();
 
   // Partner Flow Detection (Stages 3F & 3G - Controlled Integration)
   const isPartnerFlow = Boolean(
@@ -482,6 +483,16 @@ export default function CreateActivityTrip() {
       setIsSubmitting(false);
     }
   };
+
+  if (authLoading || !user) {
+    return (
+      <PartnerAuthGate
+        targetPath="/host/activities/create"
+        title="Partner Authentication Required"
+        description="Please create an account or log in to publish or manage activities, trips, and tours on MozBook."
+      />
+    );
+  }
 
   return (
     <div className="min-h-screen bg-gray-50 pb-36 pt-6 px-4 md:px-8">

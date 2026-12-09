@@ -25,6 +25,7 @@ import {
   AlertTriangle
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import PartnerAuthGate from '../components/PartnerAuthGate';
 import {
   DmcProfile,
   MOZAMBIQUE_REGIONS,
@@ -111,7 +112,7 @@ function getDocumentStatusBadge(
 }
 
 export default function DmcOnboarding() {
-  const { user } = useAuth();
+  const { user, loading: authLoading } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
 
@@ -377,6 +378,16 @@ export default function DmcOnboarding() {
       setSubmitting(false);
     }
   };
+
+  if (authLoading || !user) {
+    return (
+      <PartnerAuthGate
+        targetPath="/partner/dmc/onboard"
+        title="DMC Partner Authentication Required"
+        description="Please create an account or log in to register your travel agency or Destination Management Company (DMC) on MozBook."
+      />
+    );
+  }
 
   return (
     <div className="min-h-screen bg-gradient-to-b from-gray-50 via-white to-gray-50 pb-28 pt-8 px-4 md:px-8">

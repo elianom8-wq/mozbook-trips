@@ -1,4 +1,3 @@
-
 steps:
   # Install dependencies
   - name: node:24

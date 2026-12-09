@@ -24,11 +24,18 @@ import {
   Clock,
   AlertCircle,
   Building,
-  DollarSign
+  DollarSign,
+  Save,
+  Edit3
 } from 'lucide-react';
 import AdminLayout from '../../components/admin/AdminLayout';
 import { adminService } from '../../services/adminService';
 import { AdminProperty } from '../../types/admin';
+import {
+  getConfiguredMinNights,
+  getEffectiveListingAvailabilityWindow,
+  getTodayInMaputoIso,
+} from '../../utils/minimumStay';
 
 export default function AdminProperties() {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -49,6 +56,31 @@ export default function AdminProperties() {
   // Detail Modal / Drawer state
   const [selectedProperty, setSelectedProperty] = useState<AdminProperty | null>(null);
   const [copiedId, setCopiedId] = useState(false);
+
+  // Admin Property Edit Form State (exclusively executed via /api/admin/listings/:id)
+  const [editTitle, setEditTitle] = useState('');
+  const [editPrice, setEditPrice] = useState('');
+  const [editMinNights, setEditMinNights] = useState('');
+  const [editStatus, setEditStatus] = useState('published');
+  const [editAvailableFrom, setEditAvailableFrom] = useState('');
+  const [editAvailableTo, setEditAvailableTo] = useState('');
+  const [savingEdit, setSavingEdit] = useState(false);
+  const [editError, setEditError] = useState('');
+  const [editSuccess, setEditSuccess] = useState('');
+
+  useEffect(() => {
+    if (!selectedProperty) return;
+    setEditTitle(selectedProperty.title || '');
+    setEditPrice(selectedProperty.price ? String(selectedProperty.price) : '');
+    const cfgMin = getConfiguredMinNights(selectedProperty.minNights);
+    setEditMinNights(cfgMin !== null ? String(cfgMin) : '');
+    setEditStatus((selectedProperty.status || 'published').toLowerCase());
+    const effectiveWindow = getEffectiveListingAvailabilityWindow(selectedProperty);
+    setEditAvailableFrom(effectiveWindow?.start || '');
+    setEditAvailableTo(effectiveWindow?.end || '');
+    setEditError('');
+    setEditSuccess('');
+  }, [selectedProperty?.id]);
 
   // Sync state with URL params
   useEffect(() => {
@@ -113,6 +145,81 @@ export default function AdminProperties() {
     navigator.clipboard.writeText(id);
     setCopiedId(true);
     setTimeout(() => setCopiedId(false), 2000);
+  };
+
+  const handleSaveAdminPropertyEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedProperty) return;
+
+    setEditError('');
+    setEditSuccess('');
+
+    const trimmedTitle = editTitle.trim();
+    const numericPrice = Number(editPrice);
+    if (!trimmedTitle) {
+      setEditError('Property title cannot be empty.');
+      return;
+    }
+    if (!Number.isFinite(numericPrice) || numericPrice <= 0) {
+      setEditError('Nightly rate must be greater than 0 MZN.');
+      return;
+    }
+
+    let nextMinNights: number | null = null;
+    if (editMinNights.trim() !== '') {
+      const parsedMin = getConfiguredMinNights(Number(editMinNights));
+      if (parsedMin === null) {
+        setEditError('Minimum stay must be blank (not set) or at least 1 night.');
+        return;
+      }
+      nextMinNights = parsedMin;
+    }
+
+    const fromVal = editAvailableFrom.trim();
+    const toVal = editAvailableTo.trim();
+    if ((fromVal && !toVal) || (!fromVal && toVal)) {
+      setEditError('Provide both booking window start and end dates, or leave both blank.');
+      return;
+    }
+    if (fromVal && toVal && toVal <= fromVal) {
+      setEditError('Booking window end date must be after start date.');
+      return;
+    }
+
+    setSavingEdit(true);
+    try {
+      const payload = {
+        title: trimmedTitle,
+        price: numericPrice,
+        minNights: nextMinNights,
+        status: editStatus,
+        availableFrom: fromVal || null,
+        availableTo: toVal || null,
+        hasConfiguredBookingWindow: Boolean(fromVal && toVal),
+      };
+
+      await adminService.updateListingAsAdmin(selectedProperty.id, payload);
+
+      const updatedFields: Partial<AdminProperty> = {
+        title: trimmedTitle,
+        price: Math.round(numericPrice),
+        minNights: nextMinNights,
+        status: editStatus,
+        availableFrom: fromVal || null,
+        availableTo: toVal || null,
+        hasConfiguredBookingWindow: Boolean(fromVal && toVal),
+      };
+
+      setProperties((prev) =>
+        prev.map((item) => (item.id === selectedProperty.id ? { ...item, ...updatedFields } : item))
+      );
+      setSelectedProperty((prev) => (prev ? { ...prev, ...updatedFields } : null));
+      setEditSuccess('Property updated via Admin Operations Console.');
+    } catch (err: any) {
+      setEditError(err?.message || 'Failed to update property.');
+    } finally {
+      setSavingEdit(false);
+    }
   };
 
   // Safe date formatter
@@ -889,7 +996,9 @@ export default function AdminProperties() {
                       <div>
                         <span className="text-slate-500 text-[10px] uppercase block">Minimum Stay</span>
                         <p className="text-slate-300 mt-0.5 font-bold">
-                          {selectedProperty.minNights || 1} nights
+                          {typeof selectedProperty.minNights === 'number' && selectedProperty.minNights >= 1
+                            ? `${Math.floor(selectedProperty.minNights)} ${Math.floor(selectedProperty.minNights) === 1 ? 'night' : 'nights'}`
+                            : 'Not set'}
                         </p>
                       </div>
 
@@ -1005,13 +1114,142 @@ export default function AdminProperties() {
                   </div>
                 </div>
 
-                {/* Security Note on Actions */}
-                <div className="p-3.5 bg-slate-950/60 border border-slate-800/80 rounded-xl text-[11px] text-slate-500 font-mono">
-                  <Shield size={14} className="text-slate-400 inline mr-1.5" />
-                  <span>
-                    Administrative READ view. Property modification, pricing changes, and approval workflows are locked in Phase 2C.
-                  </span>
-                </div>
+                {/* Dedicated Admin Console Property Management Form */}
+                <form
+                  onSubmit={handleSaveAdminPropertyEdit}
+                  className="bg-slate-950 border border-slate-800/80 rounded-2xl p-5 space-y-4 text-xs"
+                >
+                  <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+                    <div className="flex items-center gap-2">
+                      <Edit3 size={15} className="text-emerald-400" />
+                      <div>
+                        <h4 className="font-mono font-bold uppercase tracking-wider text-white">
+                          Admin Operations Management
+                        </h4>
+                        <p className="text-[11px] text-slate-400">
+                          Authoritative administrative overrides executed via Admin API with audit logging.
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+
+                  {editError && (
+                    <div className="p-3 bg-rose-500/10 border border-rose-500/30 rounded-xl text-rose-300 font-medium">
+                      {editError}
+                    </div>
+                  )}
+                  {editSuccess && (
+                    <div className="p-3 bg-emerald-500/10 border border-emerald-500/30 rounded-xl text-emerald-300 font-medium">
+                      {editSuccess}
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div className="sm:col-span-2">
+                      <label className="block text-[10px] font-mono uppercase text-slate-400 mb-1">
+                        Listing Title
+                      </label>
+                      <input
+                        type="text"
+                        value={editTitle}
+                        onChange={(e) => setEditTitle(e.target.value)}
+                        className="w-full bg-slate-900 border border-slate-800 focus:border-emerald-500 rounded-xl px-3 py-2 text-white outline-none"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-[10px] font-mono uppercase text-slate-400 mb-1">
+                        Base Nightly Rate (MZN)
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        value={editPrice}
+                        onChange={(e) => setEditPrice(e.target.value)}
+                        className="w-full bg-slate-900 border border-slate-800 focus:border-emerald-500 rounded-xl px-3 py-2 text-white outline-none font-mono"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-[10px] font-mono uppercase text-slate-400 mb-1">
+                        Minimum Stay (nights — blank = {'Not set'})
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        placeholder="Not set"
+                        value={editMinNights}
+                        onChange={(e) => setEditMinNights(e.target.value)}
+                        className="w-full bg-slate-900 border border-slate-800 focus:border-emerald-500 rounded-xl px-3 py-2 text-white placeholder:text-slate-500 outline-none font-mono"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-[10px] font-mono uppercase text-slate-400 mb-1">
+                        Publication Status
+                      </label>
+                      <select
+                        value={editStatus}
+                        onChange={(e) => setEditStatus(e.target.value)}
+                        className="w-full bg-slate-900 border border-slate-800 focus:border-emerald-500 rounded-xl px-3 py-2 text-white outline-none"
+                      >
+                        <option value="published">Published / Active</option>
+                        <option value="pending">Pending Approval</option>
+                        <option value="draft">Draft</option>
+                        <option value="suspended">Suspended / Offline</option>
+                      </select>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className="block text-[10px] font-mono uppercase text-slate-400 mb-1">
+                          Window From
+                        </label>
+                        <input
+                          type="date"
+                          min={getTodayInMaputoIso()}
+                          value={editAvailableFrom}
+                          onChange={(e) => setEditAvailableFrom(e.target.value)}
+                          className="w-full bg-slate-900 border border-slate-800 focus:border-emerald-500 rounded-xl px-2.5 py-2 text-white outline-none font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-mono uppercase text-slate-400 mb-1">
+                          Window To
+                        </label>
+                        <input
+                          type="date"
+                          min={editAvailableFrom || getTodayInMaputoIso()}
+                          value={editAvailableTo}
+                          onChange={(e) => setEditAvailableTo(e.target.value)}
+                          className="w-full bg-slate-900 border border-slate-800 focus:border-emerald-500 rounded-xl px-2.5 py-2 text-white outline-none font-mono"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditAvailableFrom('');
+                        setEditAvailableTo('');
+                      }}
+                      className="text-[11px] font-mono text-slate-400 hover:text-white underline cursor-pointer"
+                    >
+                      Clear Booking Window
+                    </button>
+
+                    <button
+                      type="submit"
+                      disabled={savingEdit}
+                      className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-slate-950 font-bold transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      <Save size={14} />
+                      <span>{savingEdit ? 'Saving...' : 'Save Admin Changes'}</span>
+                    </button>
+                  </div>
+                </form>
               </div>
 
               {/* Modal Bottom Footer */}

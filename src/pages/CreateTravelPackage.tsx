@@ -37,6 +37,7 @@ import {
   RotateCcw
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import PartnerAuthGate from '../components/PartnerAuthGate';
 import {
   TravelPackage,
   DayItinerary,
@@ -97,7 +98,7 @@ export interface GalleryItemUI {
 }
 
 export default function CreateTravelPackage() {
-  const { user } = useAuth();
+  const { user, loading: authLoading } = useAuth();
   const navigate = useNavigate();
   const { id: editPackageId } = useParams<{ id: string }>();
   const [searchParams] = useSearchParams();
@@ -1000,6 +1001,16 @@ export default function CreateTravelPackage() {
       setSaving(false);
     }
   };
+
+  if (authLoading || !user) {
+    return (
+      <PartnerAuthGate
+        targetPath="/partner/dmc/packages/create"
+        title="DMC Partner Authentication Required"
+        description="Please create an account or log in to create or edit travel packages on MozBook."
+      />
+    );
+  }
 
   return (
     <div className="min-h-screen bg-gradient-to-b from-gray-50 via-white to-gray-50 pb-28 pt-8 px-4 md:px-8">

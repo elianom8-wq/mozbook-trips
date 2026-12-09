@@ -46,6 +46,7 @@ import {
   Upload
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import PartnerAuthGate from '../components/PartnerAuthGate';
 import { 
   saveUserScopedDraft, 
   getUserScopedDraft, 
@@ -65,6 +66,7 @@ import {
   PhysicalAddress,
   formatPhysicalAddress
 } from '../services/listingService';
+import { getConfiguredMinNights, getTodayInMaputoIso } from '../utils/minimumStay';
 import { RESIDENCE_TYPES } from '../data/residenceTypes';
 import { AMENITIES_LIST } from '../data/amenities';
 import GpsLocationPicker from '../components/GpsLocationPicker';
@@ -91,6 +93,7 @@ import {
   isMultiUnitCapable
 } from '../data/canonicalAccommodationTaxonomy';
 import { calculateCommission, MOZBOOK_COMMISSION_PERCENT, PARTNER_SHARE_PERCENT } from '../config/platformCommission';
+import { validateHostFeeInput } from '../utils/listingFees';
 
 // Icon resolver for amenities
 const getAmenityIcon = (iconName: string) => {
@@ -129,7 +132,7 @@ const COMMON_ROOM_LABELS = [
 ];
 
 export default function CreateListing() {
-  const { user, login } = useAuth();
+  const { user, login, loading: authLoading } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
 
@@ -154,10 +157,13 @@ export default function CreateListing() {
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   
-  // 3. Pricing & Minimum Nights (15% Mozbook Host Service Fee)
+  // 3. Pricing, Optional Host Fees & Minimum Nights
   const [price, setPrice] = useState<number>(2000);
   const [currency, setCurrency] = useState<string>('MZN');
-  const [minNights, setMinNights] = useState<number>(2);
+  const [minNights, setMinNights] = useState<number | undefined>(undefined);
+  const [cleaningFeeInput, setCleaningFeeInput] = useState<string>('');
+  const [serviceFeeInput, setServiceFeeInput] = useState<string>('');
+  const [bedAndBreakfastFeeInput, setBedAndBreakfastFeeInput] = useState<string>('');
 
   // Special Offers & Seasonal Pricing
   const [specialOffer, setSpecialOffer] = useState<SpecialOffer | null>(null);
@@ -170,16 +176,9 @@ export default function CreateListing() {
   const isLodge = isLodgeAccommodationType(canonicalType, residenceType);
   const isMultiUnitActive = Boolean(isLodge || isMultiUnit || accommodations.length > 0);
 
-  // 4. Dates Available
-  const [availableFrom, setAvailableFrom] = useState(() => {
-    const today = new Date();
-    return today.toISOString().split('T')[0];
-  });
-  const [availableTo, setAvailableTo] = useState(() => {
-    const nextMonth = new Date();
-    nextMonth.setDate(nextMonth.getDate() + 90);
-    return nextMonth.toISOString().split('T')[0];
-  });
+  // 4. Optional Host Availability Window (never prefilled with stale/synthetic defaults)
+  const [availableFrom, setAvailableFrom] = useState('');
+  const [availableTo, setAvailableTo] = useState('');
 
   // 5. GPS & Physical Address
   const [coordinates, setCoordinates] = useState({
@@ -272,6 +271,9 @@ export default function CreateListing() {
     price,
     currency,
     minNights,
+    cleaningFeeInput,
+    serviceFeeInput,
+    bedAndBreakfastFeeInput,
     specialOffer,
     accommodations,
     isMultiUnit: isMultiUnitActive,
@@ -319,6 +321,10 @@ export default function CreateListing() {
       payload.title?.trim() || 
       payload.description?.trim() || 
       payload.price !== 2000 || 
+      payload.minNights !== undefined ||
+      Boolean(payload.cleaningFeeInput?.trim()) ||
+      Boolean(payload.serviceFeeInput?.trim()) ||
+      Boolean(payload.bedAndBreakfastFeeInput?.trim()) ||
       (payload.accommodations && payload.accommodations.length > 0) ||
       payload.isMultiUnit ||
       (payload.photos && payload.photos.length !== 3) ||
@@ -370,12 +376,28 @@ export default function CreateListing() {
       if (typeof existing.description === 'string') setDescription(existing.description);
       if (typeof existing.price === 'number') setPrice(existing.price);
       if (existing.currency) setCurrency(existing.currency);
-      if (typeof existing.minNights === 'number') setMinNights(existing.minNights);
+      if (typeof existing.minNights === 'number') {
+        setMinNights(getConfiguredMinNights(existing.minNights) ?? undefined);
+      }
+      if (typeof existing.cleaningFeeInput === 'string') {
+        setCleaningFeeInput(existing.cleaningFeeInput);
+      }
+      if (typeof existing.serviceFeeInput === 'string') {
+        setServiceFeeInput(existing.serviceFeeInput);
+      }
+      if (typeof existing.bedAndBreakfastFeeInput === 'string') {
+        setBedAndBreakfastFeeInput(existing.bedAndBreakfastFeeInput);
+      }
       if (existing.specialOffer !== undefined) setSpecialOffer(existing.specialOffer);
       if (Array.isArray(existing.accommodations)) setAccommodations(existing.accommodations);
       if (typeof existing.isMultiUnit === 'boolean') setIsMultiUnit(existing.isMultiUnit);
-      if (existing.availableFrom) setAvailableFrom(existing.availableFrom);
-      if (existing.availableTo) setAvailableTo(existing.availableTo);
+      if (typeof existing.availableFrom === 'string' && typeof existing.availableTo === 'string') {
+        const todayIso = getTodayInMaputoIso();
+        if (existing.availableFrom >= todayIso && existing.availableTo > existing.availableFrom) {
+          setAvailableFrom(existing.availableFrom);
+          setAvailableTo(existing.availableTo);
+        }
+      }
       if (existing.coordinates) setCoordinates(existing.coordinates);
       if (existing.city) setCity(existing.city);
       if (existing.province) setProvince(existing.province);
@@ -422,6 +444,10 @@ export default function CreateListing() {
       title.trim() || 
       description.trim() || 
       price !== 2000 || 
+      minNights !== undefined ||
+      Boolean(cleaningFeeInput.trim()) ||
+      Boolean(serviceFeeInput.trim()) ||
+      Boolean(bedAndBreakfastFeeInput.trim()) ||
       accommodations.length > 0 ||
       isMultiUnit ||
       photos.length !== 3 ||
@@ -459,6 +485,9 @@ export default function CreateListing() {
     price,
     currency,
     minNights,
+    cleaningFeeInput,
+    serviceFeeInput,
+    bedAndBreakfastFeeInput,
     specialOffer,
     accommodations,
     isMultiUnit,
@@ -508,7 +537,10 @@ export default function CreateListing() {
     setDescription('');
     setPrice(2000);
     setCurrency('MZN');
-    setMinNights(2);
+    setMinNights(undefined);
+    setCleaningFeeInput('');
+    setServiceFeeInput('');
+    setBedAndBreakfastFeeInput('');
     setSpecialOffer(null);
     setAccommodations([]);
     setIsMultiUnit(false);
@@ -808,6 +840,37 @@ export default function CreateListing() {
       return;
     }
 
+    if (minNights !== undefined && (getConfiguredMinNights(minNights) === null || !Number.isInteger(minNights) || minNights < 1)) {
+      setSubmitError('Minimum booking nights must be a whole number of at least 1 night, or left blank.');
+      return;
+    }
+
+    const cleaningFeeCheck = validateHostFeeInput(cleaningFeeInput, 'Cleaning & Hospitality Fee');
+    if (cleaningFeeCheck.ok === false) {
+      setSubmitError(cleaningFeeCheck.error);
+      return;
+    }
+    const serviceFeeCheck = validateHostFeeInput(serviceFeeInput, 'Partner Service Fee');
+    if (serviceFeeCheck.ok === false) {
+      setSubmitError(serviceFeeCheck.error);
+      return;
+    }
+    const bbFeeCheck = validateHostFeeInput(bedAndBreakfastFeeInput, 'Bed & Breakfast Charge');
+    if (bbFeeCheck.ok === false) {
+      setSubmitError(bbFeeCheck.error);
+      return;
+    }
+
+    if ((availableFrom && !availableTo) || (!availableFrom && availableTo)) {
+      setSubmitError('Please provide both Available From and Available To dates, or leave both blank for flexible dates.');
+      return;
+    }
+
+    if (availableFrom && availableTo && availableTo <= availableFrom) {
+      setSubmitError('Available To date must be after Available From date.');
+      return;
+    }
+
     setIsSubmitting(true);
     setSubmitError(null);
 
@@ -843,7 +906,10 @@ export default function CreateListing() {
         settings: selectedSettings.length > 0 ? selectedSettings : undefined,
         classificationStatus,
         price,
-        minNights,
+        cleaningFee: cleaningFeeCheck.value ?? undefined,
+        serviceFee: serviceFeeCheck.value ?? undefined,
+        bedAndBreakfastFee: bbFeeCheck.value ?? undefined,
+        minNights: getConfiguredMinNights(minNights) ?? undefined,
         rating: 4.95,
         images: photos.map((p) => p.url),
         labeledImages: photos,
@@ -867,9 +933,10 @@ export default function CreateListing() {
         hasGpsLocation: Boolean(useGps && hasCoordinates),
         hasPhysicalAddress: Boolean(usePhysicalAddress && city.trim()),
         pinSource,
-        availableFrom,
-        availableTo,
-        dates: `${availableFrom} to ${availableTo}`,
+        availableFrom: availableFrom || undefined,
+        availableTo: availableTo || undefined,
+        dates: availableFrom && availableTo ? `${availableFrom} to ${availableTo}` : undefined,
+        hasConfiguredBookingWindow: Boolean(availableFrom && availableTo),
         coordinates,
         nearbyPlaces,
         specialOffer: specialOffer && specialOffer.enabled ? specialOffer : null,
@@ -916,6 +983,16 @@ export default function CreateListing() {
       setIsSubmitting(false);
     }
   };
+
+  if (authLoading || !user) {
+    return (
+      <PartnerAuthGate
+        targetPath="/host/create"
+        title="Partner Authentication Required"
+        description="Please create an account or log in to create and manage an accommodation listing on MozBook."
+      />
+    );
+  }
 
   return (
     <div className="min-h-screen bg-gray-50/60 pb-20">
@@ -1468,11 +1545,10 @@ export default function CreateListing() {
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
                     <label className="block text-xs font-semibold text-gray-600 mb-1">
-                      Available From *
+                      Available From (Optional)
                     </label>
                     <input
                       type="date"
-                      required
                       value={availableFrom}
                       onChange={(e) => setAvailableFrom(e.target.value)}
                       className="w-full px-3 py-2 bg-white border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-[#009A60] focus:outline-none"
@@ -1481,12 +1557,12 @@ export default function CreateListing() {
 
                   <div>
                     <label className="block text-xs font-semibold text-gray-600 mb-1">
-                      Available To *
+                      Available To (Optional)
                     </label>
                     <input
                       type="date"
-                      required
                       value={availableTo}
+                      min={availableFrom || undefined}
                       onChange={(e) => setAvailableTo(e.target.value)}
                       className="w-full px-3 py-2 bg-white border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-[#009A60] focus:outline-none"
                     />
@@ -1495,14 +1571,27 @@ export default function CreateListing() {
 
                 {/* Minimum Booking Nights Option */}
                 <div className="pt-2 border-t border-gray-200 space-y-2">
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-2">
                     <label className="block text-xs font-semibold text-gray-700 uppercase flex items-center gap-1.5">
                       <Moon size={14} className="text-indigo-600" />
-                      <span>Minimum Booking Nights *</span>
+                      <span>Minimum Booking Nights (Optional)</span>
                     </label>
-                    <span className="text-xs font-bold text-gray-900 bg-white px-2 py-0.5 rounded border border-gray-200">
-                      {minNights} {minNights === 1 ? 'night' : 'nights'} minimum
-                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-xs font-bold text-gray-900 bg-white px-2 py-0.5 rounded border border-gray-200">
+                        {minNights !== undefined
+                          ? `${minNights} ${minNights === 1 ? 'night' : 'nights'} minimum`
+                          : 'No host minimum stay set'}
+                      </span>
+                      {minNights !== undefined && (
+                        <button
+                          type="button"
+                          onClick={() => setMinNights(undefined)}
+                          className="text-[11px] font-semibold text-gray-600 hover:text-rose-600 px-1.5 py-0.5 rounded border border-gray-200 bg-white"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   {/* Preset quick buttons */}
@@ -1511,7 +1600,7 @@ export default function CreateListing() {
                       <button
                         key={n}
                         type="button"
-                        onClick={() => setMinNights(n)}
+                        onClick={() => setMinNights(minNights === n ? undefined : n)}
                         className={`px-3 py-1 text-xs font-semibold rounded-lg border transition-all ${
                           minNights === n
                             ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
@@ -1526,11 +1615,24 @@ export default function CreateListing() {
                   <input
                     type="number"
                     min={1}
-                    max={60}
-                    value={minNights}
-                    onChange={(e) => setMinNights(Math.max(1, Number(e.target.value)))}
+                    max={365}
+                    step={1}
+                    value={minNights ?? ''}
+                    onChange={(e) => {
+                      const raw = e.target.value.trim();
+                      if (!raw) {
+                        setMinNights(undefined);
+                        return;
+                      }
+                      const parsed = Math.floor(Number(raw));
+                      if (Number.isFinite(parsed) && parsed >= 1) {
+                        setMinNights(parsed);
+                      } else {
+                        setMinNights(undefined);
+                      }
+                    }}
                     className="w-full px-3 py-1.5 bg-white border border-gray-300 rounded-lg text-xs font-medium text-gray-800"
-                    placeholder="Or enter custom minimum nights"
+                    placeholder="Leave blank for no minimum, or enter nights (e.g. 2)"
                   />
                 </div>
               </div>
@@ -1578,26 +1680,131 @@ export default function CreateListing() {
                   <span className="text-sm font-medium text-gray-600">/ night</span>
                 </div>
 
-                {/* 15% Host Service Fee Breakdown */}
-                <div className="p-3 bg-white rounded-xl border border-gray-200 space-y-2 text-xs">
-                  <div className="flex justify-between text-gray-600">
-                    <span>Nightly Rate (Guests Pay):</span>
-                    <span className="font-semibold text-gray-900">{currency} {price.toLocaleString()}</span>
+                {/* Optional Host-Configured Fees */}
+                <div className="p-3.5 bg-white rounded-xl border border-gray-200 space-y-3">
+                  <div>
+                    <span className="text-xs font-bold text-gray-800 block">
+                      Host-Configured Additional Fees (Optional)
+                    </span>
+                    <p className="text-[11px] text-gray-500 mt-0.5">
+                      Only fees you configure here will be shown to guests and included in checkout. Leave blank if not applicable.
+                    </p>
                   </div>
 
-                  <div className="flex justify-between text-[#009A60] bg-[#e6f7f0] px-2 py-1 rounded">
-                    <span className="font-medium">MozBook Host Service Fee (15%):</span>
-                    <span className="font-bold">-{currency} {hostServiceFee.toLocaleString()}</span>
-                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                    <div>
+                      <label htmlFor="create-cleaning-fee" className="block text-[11px] font-semibold text-gray-700 mb-1">
+                        Cleaning & Hospitality Fee (per stay)
+                      </label>
+                      <div className="relative">
+                        <span className="absolute left-3 top-1/2 -translate-y-1/2 text-[11px] font-bold text-gray-400">
+                          {currency}
+                        </span>
+                        <input
+                          id="create-cleaning-fee"
+                          type="number"
+                          min={0}
+                          step={1}
+                          value={cleaningFeeInput}
+                          onChange={(e) => setCleaningFeeInput(e.target.value)}
+                          placeholder="0 (Not configured)"
+                          className="w-full pl-12 pr-3 py-2 bg-gray-50 border border-gray-300 rounded-lg text-xs font-semibold text-gray-900 focus:bg-white focus:ring-2 focus:ring-[#009A60] focus:outline-none"
+                        />
+                      </div>
+                    </div>
 
-                  <div className="flex justify-between pt-1 border-t border-gray-100 font-bold text-sm text-gray-900">
-                    <span className="text-emerald-700">Your Net Host Earnings:</span>
-                    <span className="text-emerald-700">{currency} {netHostEarnings.toLocaleString()} / night</span>
+                    <div>
+                      <label htmlFor="create-service-fee" className="block text-[11px] font-semibold text-gray-700 mb-1">
+                        Partner Service Fee (per stay)
+                      </label>
+                      <div className="relative">
+                        <span className="absolute left-3 top-1/2 -translate-y-1/2 text-[11px] font-bold text-gray-400">
+                          {currency}
+                        </span>
+                        <input
+                          id="create-service-fee"
+                          type="number"
+                          min={0}
+                          step={1}
+                          value={serviceFeeInput}
+                          onChange={(e) => setServiceFeeInput(e.target.value)}
+                          placeholder="0 (Not configured)"
+                          className="w-full pl-12 pr-3 py-2 bg-gray-50 border border-gray-300 rounded-lg text-xs font-semibold text-gray-900 focus:bg-white focus:ring-2 focus:ring-[#009A60] focus:outline-none"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label htmlFor="create-bb-fee" className="block text-[11px] font-semibold text-gray-700 mb-1">
+                        Bed & Breakfast Charge (per night)
+                      </label>
+                      <div className="relative">
+                        <span className="absolute left-3 top-1/2 -translate-y-1/2 text-[11px] font-bold text-gray-400">
+                          {currency}
+                        </span>
+                        <input
+                          id="create-bb-fee"
+                          type="number"
+                          min={0}
+                          step={1}
+                          value={bedAndBreakfastFeeInput}
+                          onChange={(e) => setBedAndBreakfastFeeInput(e.target.value)}
+                          placeholder="0 (Not configured)"
+                          className="w-full pl-12 pr-3 py-2 bg-gray-50 border border-gray-300 rounded-lg text-xs font-semibold text-gray-900 focus:bg-white focus:ring-2 focus:ring-[#009A60] focus:outline-none"
+                        />
+                      </div>
+                    </div>
                   </div>
-                  <p className="text-[11px] text-gray-400">
-                    The 15% MozBook host service fee covers platform 24/7 emergency support, secure escrow processing, and insurance protection.
-                  </p>
                 </div>
+
+                {/* Host-Only 15% Commission / 85% Partner Earnings Breakdown */}
+                {(() => {
+                  const cfgCleaning = validateHostFeeInput(cleaningFeeInput, 'Cleaning');
+                  const cfgService = validateHostFeeInput(serviceFeeInput, 'Service');
+                  const cfgBb = validateHostFeeInput(bedAndBreakfastFeeInput, 'B&B');
+                  const sampleExtraFees =
+                    (cfgCleaning.ok && cfgCleaning.value ? cfgCleaning.value : 0) +
+                    (cfgService.ok && cfgService.value ? cfgService.value : 0) +
+                    (cfgBb.ok && cfgBb.value ? cfgBb.value : 0);
+                  const sampleOneNightGross = price + sampleExtraFees;
+                  const sampleSplit = calculateCommission(sampleOneNightGross);
+
+                  return (
+                    <div className="p-3 bg-white rounded-xl border border-gray-200 space-y-2 text-xs">
+                      <div className="flex justify-between text-gray-600">
+                        <span>Nightly Rate (Guests Pay):</span>
+                        <span className="font-semibold text-gray-900">{currency} {price.toLocaleString()}</span>
+                      </div>
+
+                      <div className="flex justify-between text-[#009A60] bg-[#e6f7f0] px-2 py-1 rounded">
+                        <span className="font-medium">MozBookings Platform Commission ({MOZBOOK_COMMISSION_PERCENT}%):</span>
+                        <span className="font-bold">-{currency} {hostServiceFee.toLocaleString()}</span>
+                      </div>
+
+                      <div className="flex justify-between pt-1 border-t border-gray-100 font-bold text-sm text-gray-900">
+                        <span className="text-emerald-700">Your Net Partner Earnings ({PARTNER_SHARE_PERCENT}%):</span>
+                        <span className="text-emerald-700">{currency} {netHostEarnings.toLocaleString()} / night</span>
+                      </div>
+
+                      {sampleExtraFees > 0 && (
+                        <div className="pt-2 border-t border-dashed border-gray-200 space-y-1 text-[11px] text-gray-600">
+                          <div className="flex justify-between">
+                            <span>Sample 1-Night Selling Total (with configured fees):</span>
+                            <span className="font-semibold text-gray-900">{currency} {sampleOneNightGross.toLocaleString()}</span>
+                          </div>
+                          <div className="flex justify-between text-emerald-700 font-semibold">
+                            <span>Est. Net Partner Share ({PARTNER_SHARE_PERCENT}% after {MOZBOOK_COMMISSION_PERCENT}% commission):</span>
+                            <span>{currency} {sampleSplit.partnerShare.toLocaleString()}</span>
+                          </div>
+                        </div>
+                      )}
+
+                      <p className="text-[11px] text-gray-400">
+                        Host view only — customers see only your selling price and configured fees, never MozBookings commission or your net split.
+                      </p>
+                    </div>
+                  );
+                })()}
               </div>
             </div>
           </div>

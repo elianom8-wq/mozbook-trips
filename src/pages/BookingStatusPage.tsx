@@ -217,6 +217,11 @@ export default function BookingStatusPage() {
     startDate: bookingStatusData.startDate,
     endDate: bookingStatusData.endDate,
     nights: bookingStatusData.nights,
+    nightlyRate: bookingStatusData.nightlyRate,
+    cleaningFee: bookingStatusData.cleaningFee,
+    serviceFee: bookingStatusData.serviceFee,
+    bedAndBreakfastPerNight: bookingStatusData.bedAndBreakfastPerNight,
+    bedAndBreakfastFee: bookingStatusData.bedAndBreakfastFee,
     totalGuests: bookingStatusData.totalGuests,
     adults: bookingStatusData.adults || 1,
     children: bookingStatusData.children || 0,
@@ -471,18 +476,60 @@ export default function BookingStatusPage() {
           </div>
 
           {/* Financial Summary */}
-          <div className="bg-gray-50 rounded-2xl p-4 flex items-center justify-between text-xs">
-            <div>
-              <span className="text-gray-500 block">Total Authoritative Price</span>
-              <span className="font-bold text-gray-900">Currency: {bookingStatusData.currency}</span>
-            </div>
-            <div className="text-right">
-              <span className="text-xl font-extrabold text-[#009A60]">
-                {bookingStatusData.currency} {bookingStatusData.totalAmount.toLocaleString()}
-              </span>
-              <span className="text-[10px] text-gray-400 block">
-                {isPaid ? '✓ Settled via PaySuite' : 'Awaiting Settlement'}
-              </span>
+          <div className="bg-gray-50 rounded-2xl p-4 space-y-2.5 text-xs">
+            {((bookingStatusData.cleaningFee ?? 0) > 0 ||
+              (bookingStatusData.serviceFee ?? 0) > 0 ||
+              (bookingStatusData.bedAndBreakfastFee ?? 0) > 0) && (
+              <div className="space-y-1 pb-2.5 border-b border-gray-200/80 text-gray-600">
+                {(bookingStatusData.nightlyRate ?? 0) > 0 && (bookingStatusData.nights ?? 0) > 0 && (
+                  <div className="flex justify-between">
+                    <span>
+                      {bookingStatusData.currency} {(bookingStatusData.nightlyRate ?? 0).toLocaleString()} × {bookingStatusData.nights} {bookingStatusData.nights === 1 ? 'night' : 'nights'}
+                    </span>
+                    <span className="font-semibold text-gray-900">
+                      {bookingStatusData.currency} {((bookingStatusData.nightlyRate ?? 0) * (bookingStatusData.nights ?? 0)).toLocaleString()}
+                    </span>
+                  </div>
+                )}
+                {(bookingStatusData.cleaningFee ?? 0) > 0 && (
+                  <div className="flex justify-between">
+                    <span>Cleaning & hospitality fee</span>
+                    <span className="font-semibold text-gray-900">
+                      {bookingStatusData.currency} {(bookingStatusData.cleaningFee ?? 0).toLocaleString()}
+                    </span>
+                  </div>
+                )}
+                {(bookingStatusData.serviceFee ?? 0) > 0 && (
+                  <div className="flex justify-between">
+                    <span>Service fee</span>
+                    <span className="font-semibold text-gray-900">
+                      {bookingStatusData.currency} {(bookingStatusData.serviceFee ?? 0).toLocaleString()}
+                    </span>
+                  </div>
+                )}
+                {(bookingStatusData.bedAndBreakfastFee ?? 0) > 0 && (
+                  <div className="flex justify-between">
+                    <span>Bed & breakfast</span>
+                    <span className="font-semibold text-gray-900">
+                      {bookingStatusData.currency} {(bookingStatusData.bedAndBreakfastFee ?? 0).toLocaleString()}
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
+            <div className="flex items-center justify-between">
+              <div>
+                <span className="text-gray-500 block">Total Authoritative Price</span>
+                <span className="font-bold text-gray-900">Currency: {bookingStatusData.currency}</span>
+              </div>
+              <div className="text-right">
+                <span className="text-xl font-extrabold text-[#009A60]">
+                  {bookingStatusData.currency} {bookingStatusData.totalAmount.toLocaleString()}
+                </span>
+                <span className="text-[10px] text-gray-400 block">
+                  {isPaid ? '✓ Settled via PaySuite' : 'Awaiting Settlement'}
+                </span>
+              </div>
             </div>
           </div>
 
@@ -507,7 +554,7 @@ export default function BookingStatusPage() {
                 Go to My Bookings
               </Link>
               <Link
-                to={`/messages?bookingId=${bookingStatusData.id}&bookingRef=${encodeURIComponent(bookingStatusData.bookingRef)}&title=${encodeURIComponent(bookingStatusData.listingTitle || 'MozBook Reservation')}${bookingStatusData.hostId ? `&hostId=${bookingStatusData.hostId}` : ''}`}
+                to={`/messages?bookingId=${bookingStatusData.id}&bookingRef=${encodeURIComponent(bookingStatusData.bookingRef)}&title=${encodeURIComponent(bookingStatusData.title || 'MozBook Reservation')}${bookingStatusData.hostId ? `&hostId=${bookingStatusData.hostId}` : ''}`}
                 className="w-full sm:w-auto px-5 py-2.5 bg-emerald-50 hover:bg-emerald-100 text-[#009A60] font-bold rounded-xl text-xs text-center flex items-center justify-center gap-1.5 transition-colors border border-emerald-200"
               >
                 <MessageCircle size={14} />

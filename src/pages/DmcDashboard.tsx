@@ -39,6 +39,7 @@ import {
   HelpCircle
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import PartnerAuthGate from '../components/PartnerAuthGate';
 import {
   TravelPackage,
   DmcProfile,
@@ -71,7 +72,7 @@ type DmcTab =
   | 'profile';
 
 export default function DmcDashboard() {
-  const { user } = useAuth();
+  const { user, loading: authLoading } = useAuth();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const tabFromUrl = searchParams.get('tab') as DmcTab | null;
@@ -234,6 +235,16 @@ export default function DmcDashboard() {
       return matchSearch && matchStatus;
     });
   }, [packages, searchQuery, selectedStatusFilter]);
+
+  if (authLoading || !user) {
+    return (
+      <PartnerAuthGate
+        targetPath="/partner/dmc/dashboard"
+        title="DMC Partner Authentication Required"
+        description="Please create an account or log in to access your Travel / DMC Dashboard, itineraries, and supplier tools."
+      />
+    );
+  }
 
   return (
     <div className="min-h-screen bg-gray-50 pb-28 pt-8 px-4 md:px-8">

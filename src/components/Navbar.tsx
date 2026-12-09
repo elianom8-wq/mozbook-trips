@@ -7,6 +7,7 @@ import { useSearch } from '../context/SearchContext';
 import MozBookLogo from './MozBookLogo';
 import AppSettingsModal from './AppSettingsModal';
 import AuthModal from './AuthModal';
+import { setPostAuthRedirectPath } from '../services/authSessionManager';
 
 export default function Navbar() {
   const { user, isAdmin, login, logout, openAuthModal } = useAuth();
@@ -186,10 +187,16 @@ export default function Navbar() {
         {/* User Menu */}
         <div className="flex items-center gap-1.5 sm:gap-4 shrink-0">
           <Link
-            to="/host/create"
-            className="hidden lg:block text-sm font-semibold hover:bg-[#e6f7f0] px-4 py-2.5 rounded-full cursor-pointer transition-colors text-gray-800 hover:text-[#009A60]"
+            to="/partner"
+            onClick={() => {
+              if (!user) {
+                setPostAuthRedirectPath('/partner');
+              }
+            }}
+            className="hidden lg:inline-flex items-center gap-1.5 text-sm font-bold bg-[#e6f7f0] hover:bg-[#d3f2e4] px-4 py-2 rounded-full cursor-pointer transition-colors text-[#009A60] border border-[#a4e4c7]"
           >
-            Mozbook your home
+            <ShieldCheck size={15} className="text-[#009A60]" />
+            <span>Become a Partner</span>
           </Link>
           <Link 
             to="/discover"
@@ -410,36 +417,17 @@ export default function Navbar() {
                     </div>
                     <Link 
                       to="/partner" 
-                      onClick={() => setIsMenuOpen(false)}
+                      onClick={() => {
+                        setPostAuthRedirectPath('/partner');
+                        setIsMenuOpen(false);
+                      }}
                       className="w-full block text-left px-4 py-2 text-sm hover:bg-[#e6f7f0] font-bold text-[#009A60] flex items-center justify-between"
                     >
                       <span className="flex items-center gap-1.5">
-                        <Sparkles size={14} />
+                        <ShieldCheck size={15} className="text-[#009A60]" />
                         <span>Become a Partner</span>
                       </span>
-                      <span className="text-[10px] bg-[#009A60] text-white font-bold px-2 py-0.5 rounded-full">New</span>
-                    </Link>
-                    <Link 
-                      to="/host/create" 
-                      onClick={() => setIsMenuOpen(false)}
-                      className="w-full block text-left px-4 py-2 text-sm hover:bg-gray-100 font-medium text-gray-800"
-                    >
-                      🏡 Mozbook your home (Properties)
-                    </Link>
-                    <Link 
-                      to="/partner/dashboard?tab=activities" 
-                      onClick={() => setIsMenuOpen(false)}
-                      className="w-full block text-left px-4 py-2 text-sm hover:bg-emerald-50 font-medium text-[#009A60] flex items-center justify-between"
-                    >
-                      <span>🌴 Host Activities & Trips</span>
-                      <span className="text-[10px] bg-[#e6f7f0] text-[#009A60] font-bold px-2 py-0.5 rounded-full">Partner</span>
-                    </Link>
-                    <Link 
-                      to="/host" 
-                      onClick={() => setIsMenuOpen(false)}
-                      className="w-full block text-left px-4 py-2 text-sm hover:bg-gray-100 font-medium text-gray-700"
-                    >
-                      Host Portal Hub
+                      <span className="text-[10px] bg-[#009A60] text-white font-bold px-2 py-0.5 rounded-full">Partner</span>
                     </Link>
                     <button 
                       onClick={() => { setShowSettingsModal(true); setIsMenuOpen(false); }}

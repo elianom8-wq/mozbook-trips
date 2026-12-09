@@ -28,6 +28,7 @@ import {
   ArrowRight
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import PartnerAuthGate from '../components/PartnerAuthGate';
 import { getUserScopedDraft } from '../services/authSessionManager';
 import { 
   DocType, 
@@ -71,7 +72,7 @@ const DOC_TYPES: { id: DocType; label: string; description: string; example: str
 ];
 
 export default function HostVerificationPage() {
-  const { user, login, isAdmin } = useAuth();
+  const { user, login, isAdmin, loading: authLoading } = useAuth();
   const navigate = useNavigate();
 
   const [existingVerification, setExistingVerification] = useState<HostVerification | null>(null);
@@ -437,6 +438,16 @@ export default function HostVerificationPage() {
   };
 
   const isPassport = docType === 'passport';
+
+  if (authLoading || !user) {
+    return (
+      <PartnerAuthGate
+        targetPath="/host/verify"
+        title="Partner Authentication Required"
+        description="Please create an account or log in to submit and track your host identity verification documents."
+      />
+    );
+  }
 
   return (
     <div className="min-h-screen bg-gray-50/60 pb-20">

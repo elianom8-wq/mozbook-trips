@@ -21,7 +21,8 @@ import {
 } from '../types/activityTrip';
 import { calculateCommission } from '../config/platformCommission';
 import { OperatorInventoryDebit } from '../types/payment';
-import { checkHostVerificationStatus } from './listingService';
+import { checkHostVerificationStatus, sanitizeFirestorePayload } from './listingService';
+import { stripInternalFinancialFields } from '../utils/listingFees';
 
 const STORAGE_KEY_ACTIVITIES = 'mozbook_activities_trips';
 const STORAGE_KEY_BOOKINGS = 'mozbook_activity_bookings';
@@ -644,14 +645,17 @@ export async function createActivityTrip(
   }
 
   const coll = collection(db, 'activities_trips');
-  const docRef = await addDoc(coll, {
-    ...data,
-    hostId,
-    status: targetStatus,
-    isHostVerified: verifStatus.isVerified,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp()
-  });
+  const firestorePayload = sanitizeFirestorePayload(
+    stripInternalFinancialFields({
+      ...data,
+      hostId,
+      status: targetStatus,
+      isHostVerified: verifStatus.isVerified,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp()
+    })
+  );
+  const docRef = await addDoc(coll, firestorePayload);
 
   const now = new Date().toISOString();
   const newRecord: ActivityTrip = {
@@ -686,10 +690,13 @@ export async function updateActivityTrip(
 
   const now = new Date().toISOString();
   const docRef = doc(db, 'activities_trips', id);
-  await updateDoc(docRef, {
-    ...updates,
-    updatedAt: serverTimestamp()
-  });
+  const sanitizedUpdates = sanitizeFirestorePayload(
+    stripInternalFinancialFields({
+      ...updates,
+      updatedAt: serverTimestamp()
+    })
+  );
+  await updateDoc(docRef, sanitizedUpdates);
 
   const local = getLocalActivities();
   const idx = local.findIndex(i => i.id === id);
@@ -764,6 +771,8 @@ export async function createActivityBooking(
       pricingType: bookingData.pricingType,
       pickupRequested: (bookingData as any).pickupRequested,
       pickupNotes: (bookingData as any).pickupNotes,
+      includeSingleSupplement: (bookingData as any).includeSingleSupplement,
+      days: (bookingData as any).days,
       travelGroupId: bookingData.travelGroupId
     })
   });

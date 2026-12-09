@@ -1,3 +1,5 @@
+import { PartnerServiceFeeBasis } from '../utils/listingFees';
+
 export type DmcVerificationStatus = 
   | 'draft' 
   | 'pending_review' 
@@ -108,6 +110,8 @@ export interface TravelPackage {
   singleSupplementMzn?: number;
   childPriceMzn?: number;
   depositPercent?: number;
+  partnerServiceFee?: number | null;
+  partnerServiceFeeBasis?: PartnerServiceFeeBasis | null;
   currency: 'MZN';
   
   // Package Deliverables

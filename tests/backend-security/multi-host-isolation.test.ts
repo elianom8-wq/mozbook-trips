@@ -15,6 +15,7 @@ import {
   calculateDocumentExpiry, 
   GRACE_PERIOD_DAYS 
 } from '../../src/services/listingService';
+import { addDaysToIsoDate, getTodayInMaputoIso } from '../../src/utils/minimumStay';
 
 describe('Multi-Host Isolation & Platform-Wide Suspension Tests', () => {
   // Define two completely distinct hosts and their properties
@@ -83,12 +84,14 @@ describe('Multi-Host Isolation & Platform-Wide Suspension Tests', () => {
 
       let errorThrown: any = null;
       try {
+        const startDate = addDaysToIsoDate(getTodayInMaputoIso(), 10);
+        const endDate = addDaysToIsoDate(startDate, 3);
         await reserveStayInventory({
           listingId: HOST_A.listingStayId,
           listingTitle: 'Maputo Seaside Villa',
           hostId: HOST_A.id,
-          startDate: '2026-11-10',
-          endDate: '2026-11-13',
+          startDate,
+          endDate,
           nights: 3,
           adults: 2,
           children: 0,
@@ -186,12 +189,14 @@ describe('Multi-Host Isolation & Platform-Wide Suspension Tests', () => {
 
       let errorThrown: any = null;
       try {
+        const startDate = addDaysToIsoDate(getTodayInMaputoIso(), 15);
+        const endDate = addDaysToIsoDate(startDate, 2);
         await reserveStayInventory({
           listingId: HOST_B.listingStayId,
           listingTitle: 'Bazaruto Island Eco-Lodge',
           hostId: HOST_B.id,
-          startDate: '2026-11-20',
-          endDate: '2026-11-22',
+          startDate,
+          endDate,
           nights: 2,
           adults: 1,
           children: 0,

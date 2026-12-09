@@ -36,6 +36,7 @@ import { getActivitiesTrips, isActivityOfferActive } from '../services/activityT
 import { useSearch } from '../context/SearchContext';
 import ListingCard from '../components/ListingCard';
 import MozambiqueInteractiveMap from '../components/MozambiqueInteractiveMap';
+import { getDisplayAvailabilityText } from '../utils/minimumStay';
 
 // ----------------------------------------------------------------------
 // Mozambique Provinces (Official 11 first-order divisions)
@@ -613,9 +614,9 @@ export default function Discover() {
       .length;
   }, [listings, matchesProvince]);
 
-  // Helper to navigate preserving Search / Travel Companion context
+  // Helper to navigate preserving Search / Travel Companion context while clearing stale dates
   const handleDestinationSelect = (destinationName: string) => {
-    updateFilters({ destination: destinationName });
+    updateFilters({ destination: destinationName, checkIn: '', checkOut: '', datePreset: '' });
     navigate(`/?destination=${encodeURIComponent(destinationName)}`);
   };
 
@@ -835,7 +836,7 @@ export default function Discover() {
                   price={listing.price}
                   rating={listing.rating}
                   image={listing.images[0] || 'https://images.unsplash.com/photo-1499793983690-e29da59ef1c2?auto=format&fit=crop&w=1200&q=80'}
-                  dates={listing.dates}
+                  dates={getDisplayAvailabilityText(listing)}
                   residenceType={listing.residenceType}
                   specialOffer={listing.specialOffer}
                 />

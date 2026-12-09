@@ -43,6 +43,7 @@ import {
 import { doc, updateDoc, collection, query, where, getDocs } from 'firebase/firestore';
 import { db } from '../firebase';
 import { useAuth } from '../context/AuthContext';
+import PartnerAuthGate from '../components/PartnerAuthGate';
 import { Listing, getHostListings, getUserVerification, HostVerification, SpecialOffer, calculateDocumentExpiry } from '../services/listingService';
 import { 
   calculateNextSeasonalReview, 
@@ -147,6 +148,23 @@ export default function PartnerDashboard() {
   const [dmcProfile, setDmcProfile] = useState<DmcProfile | null>(null);
   const [dmcPackagesCount, setDmcPackagesCount] = useState<number>(0);
   const [operatorDebitsList, setOperatorDebitsList] = useState<OperatorInventoryDebit[]>([]);
+  const [partnerBookingsBreakdown, setPartnerBookingsBreakdown] = useState<Array<{
+    bookingId: string;
+    bookingRef: string;
+    bookingCategory: string;
+    title: string;
+    startDate: string;
+    status: string;
+    paymentStatus: string;
+    cleaningFee: number;
+    serviceFee: number;
+    bedAndBreakfastFee: number;
+    partnerServiceFee?: number;
+    partnerServiceFeeBasis?: string;
+    grossAmountMzn: number;
+    commissionMzn: number;
+    netPartnerEarningsMzn: number;
+  }>>([]);
   const [inventoryConflictError, setInventoryConflictError] = useState<string | null>(null);
 
   const [cancelModalBooking, setCancelModalBooking] = useState<{
@@ -323,28 +341,64 @@ export default function PartnerDashboard() {
         console.warn('Could not load disputes:', dErr);
       }
 
-      const totalGross = userEarnings.totalEarnedMzn + stayEarnedMzn;
-      const commissionBreakdown = calculateCommission(totalGross);
-      const partnerShare = commissionBreakdown.partnerShare;
-      const totalDeductions = totalDebits + completedPayoutsMzn + disputedPartnerShareMzn;
-      const netPayout = Math.max(0, partnerShare - totalDeductions);
-      const outstandingLiability = totalDeductions > partnerShare ? totalDeductions - partnerShare : 0;
+      let loadedFromBackend = false;
+      try {
+        const token = await user.getIdToken();
+        const apiRes = await fetch('/api/partner/financials/overview', {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (apiRes.ok) {
+          const payload = await apiRes.json();
+          if (payload?.success && payload?.summary) {
+            const s = payload.summary;
+            setEarnings({
+              totalBookingsCount: s.totalBookingsCount,
+              completedCount: s.completedCount,
+              pendingCount: s.pendingCount,
+              totalEarnedMzn: s.totalEarnedMzn,
+              pendingMzn: s.pendingMzn,
+              totalDebitsMzn: s.totalDebitsMzn,
+              operatorDebitsCount: s.operatorDebitsCount,
+              availableForPayoutMzn: s.availableForPayoutMzn,
+              partnerShareGross: s.partnerShareGross,
+              platformFeeMzn: s.platformFeeMzn,
+              completedPayoutsMzn: s.completedPayoutsMzn,
+              completedRefundsMzn: s.completedRefundsMzn,
+              outstandingLiabilityMzn: s.outstandingLiabilityMzn,
+            });
+            setPartnerBookingsBreakdown(Array.isArray(payload.bookingsBreakdown) ? payload.bookingsBreakdown : []);
+            loadedFromBackend = true;
+          }
+        }
+      } catch (apiErr) {
+        console.warn('[PartnerDashboard] Backend partner financials unavailable, falling back to host-scoped query:', apiErr);
+      }
 
-      setEarnings({
-        totalBookingsCount: userEarnings.totalBookingsCount + userStayBookings.length,
-        completedCount: userEarnings.completedCount + validStayBookings.length,
-        pendingCount: userEarnings.pendingCount + pendingStayBookings.length,
-        totalEarnedMzn: totalGross,
-        pendingMzn: userEarnings.pendingMzn + pendingStayMzn,
-        totalDebitsMzn: totalDebits,
-        operatorDebitsCount: debits.length,
-        availableForPayoutMzn: netPayout,
-        partnerShareGross: partnerShare,
-        platformFeeMzn: commissionBreakdown.commissionAmount,
-        completedPayoutsMzn,
-        completedRefundsMzn,
-        outstandingLiabilityMzn: outstandingLiability
-      });
+      if (!loadedFromBackend) {
+        const totalGross = userEarnings.totalEarnedMzn + stayEarnedMzn;
+        const commissionBreakdown = calculateCommission(totalGross);
+        const partnerShare = commissionBreakdown.partnerShare;
+        const totalDeductions = totalDebits + completedPayoutsMzn + disputedPartnerShareMzn;
+        const netPayout = Math.max(0, partnerShare - totalDeductions);
+        const outstandingLiability = totalDeductions > partnerShare ? totalDeductions - partnerShare : 0;
+
+        setEarnings({
+          totalBookingsCount: userEarnings.totalBookingsCount + userStayBookings.length,
+          completedCount: userEarnings.completedCount + validStayBookings.length,
+          pendingCount: userEarnings.pendingCount + pendingStayBookings.length,
+          totalEarnedMzn: totalGross,
+          pendingMzn: userEarnings.pendingMzn + pendingStayMzn,
+          totalDebitsMzn: totalDebits,
+          operatorDebitsCount: debits.length,
+          availableForPayoutMzn: netPayout,
+          partnerShareGross: partnerShare,
+          platformFeeMzn: commissionBreakdown.commissionAmount,
+          completedPayoutsMzn,
+          completedRefundsMzn,
+          outstandingLiabilityMzn: outstandingLiability
+        });
+      }
 
       // 8. Fetch Verification Status
       const userVerif = await getUserVerification(user.uid);
@@ -769,24 +823,11 @@ export default function PartnerDashboard() {
 
   if (!user) {
     return (
-      <div className="min-h-screen bg-gray-50 flex items-center justify-center p-4">
-        <div className="bg-white rounded-3xl border border-gray-200 p-8 max-w-md w-full text-center space-y-4 shadow-sm">
-          <div className="w-14 h-14 rounded-2xl bg-emerald-100 text-[#009A60] flex items-center justify-center mx-auto">
-            <Building2 size={28} />
-          </div>
-          <h2 className="text-xl font-bold text-gray-900">Partner Authentication Required</h2>
-          <p className="text-xs text-gray-500 leading-relaxed">
-            Please log in with your MozBook Partner account to access your business management area, listings, reservations, and earnings.
-          </p>
-          <Link
-            to="/partner"
-            className="w-full inline-flex items-center justify-center gap-2 py-3 px-4 bg-[#009A60] hover:bg-[#008250] text-white font-bold text-xs rounded-xl shadow-xs transition-colors"
-          >
-            <span>Go to Partner Portal</span>
-            <ArrowRight size={14} />
-          </Link>
-        </div>
-      </div>
+      <PartnerAuthGate
+        targetPath="/partner/dashboard"
+        title="Partner Authentication Required"
+        description="Please create an account or log in with your MozBook Partner account to access your business management area, listings, reservations, and earnings."
+      />
     );
   }
 
@@ -2615,6 +2656,58 @@ export default function PartnerDashboard() {
                 </span>
               </div>
             </div>
+
+            {/* Per-Booking Partner Revenue & Commission Breakdown (Partner-Private) */}
+            {partnerBookingsBreakdown.length > 0 && (
+              <div className="bg-white rounded-3xl border border-gray-200 p-6 space-y-4 shadow-xs">
+                <div>
+                  <h3 className="text-lg font-bold text-gray-900">Your Booking Financial Breakdown</h3>
+                  <p className="text-xs text-gray-500">
+                    Booking-level gross amount, configured fees, {MOZBOOK_COMMISSION_PERCENT}% platform commission, and {PARTNER_SHARE_PERCENT}% net partner earnings
+                  </p>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-gray-200 text-gray-400 font-bold uppercase tracking-wider text-[10px]">
+                        <th className="py-2.5 px-2">Booking</th>
+                        <th className="py-2.5 px-2">Configured Fees</th>
+                        <th className="py-2.5 px-2 text-right">Gross (MZN)</th>
+                        <th className="py-2.5 px-2 text-right">Commission ({MOZBOOK_COMMISSION_PERCENT}%)</th>
+                        <th className="py-2.5 px-2 text-right">Your Share ({PARTNER_SHARE_PERCENT}%)</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-gray-100">
+                      {partnerBookingsBreakdown.slice(0, 20).map((row) => (
+                        <tr key={row.bookingId} className="hover:bg-gray-50/70">
+                          <td className="py-2.5 px-2">
+                            <span className="font-mono font-bold text-gray-900 block">{row.bookingRef || row.bookingId}</span>
+                            <span className="text-[11px] text-gray-500">{row.title} · {row.startDate}</span>
+                          </td>
+                          <td className="py-2.5 px-2 text-gray-600 text-[11px]">
+                            {[
+                              row.cleaningFee > 0 ? `Cleaning: MZN ${row.cleaningFee.toLocaleString()}` : null,
+                              row.serviceFee > 0 ? `Service: MZN ${row.serviceFee.toLocaleString()}` : null,
+                              row.bedAndBreakfastFee > 0 ? `B&B: MZN ${row.bedAndBreakfastFee.toLocaleString()}` : null,
+                              (row.partnerServiceFee ?? 0) > 0 ? `Partner fee: MZN ${(row.partnerServiceFee ?? 0).toLocaleString()}` : null,
+                            ].filter(Boolean).join(' · ') || 'None configured'}
+                          </td>
+                          <td className="py-2.5 px-2 text-right font-semibold text-gray-900">
+                            {row.grossAmountMzn.toLocaleString()}
+                          </td>
+                          <td className="py-2.5 px-2 text-right text-gray-600">
+                            -{row.commissionMzn.toLocaleString()}
+                          </td>
+                          <td className="py-2.5 px-2 text-right font-bold text-[#009A60]">
+                            {row.netPartnerEarningsMzn.toLocaleString()}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
 
             {/* Operator Accountability & Deduction Ledger (Prompt 28) */}
             <div className="bg-white rounded-3xl border border-gray-200 p-6 space-y-5 shadow-xs">

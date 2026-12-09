@@ -55,6 +55,17 @@ import {
   isValidCanonicalCategoryTypePair
 } from "./src/data/canonicalAccommodationTaxonomy";
 import { isShowcaseListingId } from "./src/data/mockListings";
+import {
+  handleHostListingPatch,
+  handleAdminListingPatch,
+} from "./src/server/listingAuthorization";
+import {
+  validateHostFeeInput,
+  validateBedAndBreakfastGuestBasis,
+  stripInternalFinancialFields,
+  sanitizeRefundForCustomer,
+} from "./src/utils/listingFees";
+import { getPartnerFinancialOverview } from "./src/server/partnerFinancialsService";
 
 dotenv.config();
 
@@ -956,9 +967,33 @@ async function startServer() {
         return;
       }
 
-      const listingData = req.body || {};
+      const listingData = stripInternalFinancialFields(req.body || {});
       const hostId = user.uid;
       const adminDb = getPrivilegedFirestore();
+
+      for (const [feeKey, feeLabel] of [
+        ['cleaningFee', 'Cleaning & Hospitality Fee'],
+        ['serviceFee', 'Additional Accommodation Service Fee'],
+        ['bedAndBreakfastFee', 'Bed & Breakfast Charge'],
+      ] as const) {
+        if (Object.prototype.hasOwnProperty.call(listingData, feeKey)) {
+          const check = validateHostFeeInput(listingData[feeKey], feeLabel);
+          if (check.ok === false) {
+            res.status(400).json({ success: false, error: check.error });
+            return;
+          }
+          listingData[feeKey] = check.value;
+        }
+      }
+
+      if (Object.prototype.hasOwnProperty.call(listingData, 'bedAndBreakfastGuestBasis')) {
+        const basisCheck = validateBedAndBreakfastGuestBasis(listingData.bedAndBreakfastGuestBasis);
+        if (basisCheck.ok === false) {
+          res.status(400).json({ success: false, error: basisCheck.error });
+          return;
+        }
+        listingData.bedAndBreakfastGuestBasis = basisCheck.value;
+      }
 
       // Check host verification
       const userDoc = await adminDb.collection('users').doc(hostId).get();
@@ -1027,74 +1062,73 @@ async function startServer() {
 
   /**
    * PATCH /api/listings/:id
-   * Authoritative server-side update of a listing.
-   * Enforces ownership, prevents unverified hosts from publishing, and preserves draft states.
+   * Authoritative server-side update of a listing via the Host Management interface.
+   * Enforces STRICT ownership (hostId === user.uid). Platform admins cannot mutate another host's
+   * listing here and must use PATCH /api/admin/listings/:id inside /admin/properties.
    */
   app.patch("/api/listings/:id", async (req, res) => {
     try {
       const user = await authenticateRequest(req);
-      if (!user) {
-        res.status(401).json({ success: false, error: "Unauthorized: Sign-in required." });
-        return;
-      }
-
-      const { id } = req.params;
-      const updates = req.body || {};
       const adminDb = getPrivilegedFirestore();
-      const listingRef = adminDb.collection('listings').doc(id);
-      const snap = await listingRef.get();
-
-      if (!snap.exists) {
-        res.status(404).json({ success: false, error: "Listing not found." });
-        return;
-      }
-
-      const current = snap.data() || {};
-      const isOwner = current.hostId === user.uid;
-      const adminCheck = isUserAdmin(user);
-
-      if (!isOwner && !adminCheck) {
-        res.status(403).json({ success: false, error: "Forbidden: You can only edit your own listings." });
-        return;
-      }
-
-      // Backward-compatible canonical taxonomy validation on update
-      if (updates.canonicalType) {
-        if (!isCanonicalAccommodationTypeId(updates.canonicalType)) {
-          res.status(400).json({
-            success: false,
-            error: `Invalid canonicalType: "${updates.canonicalType}". Must be a valid MozBook canonical accommodation type.`
-          });
-          return;
-        }
-
-        const canonicalCategory = updates.canonicalCategory || updates.parentCategory;
-        if (canonicalCategory && !isValidCanonicalCategoryTypePair(canonicalCategory, updates.canonicalType)) {
-          res.status(400).json({
-            success: false,
-            error: `Invalid taxonomy combination: canonicalType "${updates.canonicalType}" does not belong to category "${canonicalCategory}".`
-          });
-          return;
-        }
-      }
-
-      // If updating status to published, verify host is approved
-      if (updates.status === 'published' && !adminCheck) {
-        const userDoc = await adminDb.collection('users').doc(user.uid).get();
-        const udata = userDoc.exists ? userDoc.data() : {};
-        const isVerified = udata?.verificationStatus === 'verified' || udata?.isHostVerified === true;
-        if (!isVerified) {
-          updates.status = 'pending';
-        }
-      }
-
-      updates.updatedAt = new Date().toISOString();
-      await listingRef.update(updates);
-
-      res.status(200).json({ success: true, id, status: updates.status || current.status });
+      const result = await handleHostListingPatch({
+        listingId: req.params.id,
+        updates: req.body || {},
+        user,
+        adminDb,
+      });
+      res.status(result.statusCode).json(result.body);
     } catch (err: any) {
       console.error("[API] update listing error:", err);
       res.status(500).json({ success: false, error: err.message || "Failed to update listing." });
+    }
+  });
+
+  /**
+   * PATCH /api/admin/listings/:id
+   * Dedicated Admin Operations Console endpoint for modifying property metadata, pricing,
+   * minimum stay, availability window, or publication status with full admin audit logging.
+   */
+  app.patch("/api/admin/listings/:id", async (req, res) => {
+    try {
+      const user = await authenticateRequest(req);
+      const adminDb = getPrivilegedFirestore();
+      const ipAddress = req.ip || (req.headers['x-forwarded-for'] as string) || 'internal';
+      const result = await handleAdminListingPatch({
+        listingId: req.params.id,
+        updates: req.body || {},
+        user,
+        adminDb,
+        ipAddress,
+      });
+      res.status(result.statusCode).json(result.body);
+    } catch (err: any) {
+      console.error("[API] admin update listing error:", err);
+      res.status(500).json({ success: false, error: err.message || "Failed to update listing as administrator." });
+    }
+  });
+
+  /**
+   * GET /api/partner/financials/overview
+   * Authoritative host/partner financial overview & per-booking 15% commission / 85% earnings ledger.
+   * Strictly scoped to the authenticated partner's own hostId (never exposes other partners' data).
+   */
+  app.get("/api/partner/financials/overview", async (req, res) => {
+    try {
+      const user = await authenticateRequest(req);
+      const adminDb = getPrivilegedFirestore();
+      const requestedHostId = typeof req.query.hostId === 'string' ? req.query.hostId : undefined;
+      const result = await getPartnerFinancialOverview({
+        user,
+        requestedHostId,
+        adminDb,
+      });
+      res.status(result.statusCode).json(result.body);
+    } catch (err: any) {
+      console.error("[API] /api/partner/financials/overview error:", err);
+      res.status(500).json({
+        success: false,
+        error: err.message || "Failed to load partner financial overview.",
+      });
     }
   });
 
@@ -1149,10 +1183,18 @@ async function startServer() {
       let unpaidBookingsValue = 0;
       let unpaidBookingsCount = 0;
 
-      const processBookingDoc = (data: any) => {
+      const categoryBreakdown = {
+        stays: { bookingsCount: 0, bookingValue: 0, paidCount: 0, grossCollectedMzn: 0, commissionMzn: 0, partnerShareMzn: 0 },
+        experiences: { bookingsCount: 0, bookingValue: 0, paidCount: 0, grossCollectedMzn: 0, commissionMzn: 0, partnerShareMzn: 0 },
+      };
+
+      const processBookingDoc = (data: any, catKey: 'stays' | 'experiences') => {
         const amt = Number(data.totalMzn || data.totalAmount || 0);
         const status = (data.status || 'pending').toLowerCase();
         const payStatus = (data.paymentStatus || 'unpaid').toLowerCase();
+
+        categoryBreakdown[catKey].bookingsCount += 1;
+        categoryBreakdown[catKey].bookingValue += amt;
 
         totalBookingValue += amt;
         totalBookingsCount++;
@@ -1178,8 +1220,8 @@ async function startServer() {
         }
       };
 
-      bookingsSnap.docs.forEach((d: any) => processBookingDoc(d.data()));
-      actBookingsSnap.docs.forEach((d: any) => processBookingDoc(d.data()));
+      bookingsSnap.docs.forEach((d: any) => processBookingDoc(d.data(), 'stays'));
+      actBookingsSnap.docs.forEach((d: any) => processBookingDoc(d.data(), 'experiences'));
 
       // 2. Collections: Confirmed Payments (with Deduplication)
       let duplicateTransactionsDetected = 0;
@@ -1221,10 +1263,17 @@ async function startServer() {
 
         const amt = Number(d.amount || 0);
         const status = (d.status || 'pending').toLowerCase();
+        const comm = Math.round(amt * 0.15);
+        const part = amt - comm;
+        const catBucket = (d.bookingCategory === 'activity' || d.bookingCategory === 'trip') ? 'experiences' : 'stays';
 
         if (status === 'paid') {
           grossCollectedAmount += amt;
           paidPaymentsCount++;
+          categoryBreakdown[catBucket].paidCount += 1;
+          categoryBreakdown[catBucket].grossCollectedMzn += amt;
+          categoryBreakdown[catBucket].commissionMzn += comm;
+          categoryBreakdown[catBucket].partnerShareMzn += part;
         } else if (status === 'pending' || status === 'initiated') {
           pendingPaymentsAmount += amt;
           pendingPaymentsCount++;
@@ -1232,9 +1281,6 @@ async function startServer() {
           failedPaymentsAmount += amt;
           failedPaymentsCount++;
         }
-
-        const comm = Math.round(amt * 0.15);
-        const part = amt - comm;
 
         const isDisputed = Boolean(d.isDisputed && d.disputeStatus !== 'resolved');
         if (isDisputed && status === 'paid') {
@@ -1485,7 +1531,8 @@ async function startServer() {
           currency: 'MZN',
           lastReconciledAt: new Date().toISOString(),
           isDataAvailable: true,
-        }
+        },
+        categoryBreakdown,
       };
 
       res.status(200).json({
@@ -1631,6 +1678,7 @@ async function startServer() {
           id: booking.id,
           bookingRef: booking.bookingRef,
           bookingCategory: category,
+          hostId: booking.hostId || '',
           status: booking.status || 'pending',
           paymentStatus: booking.paymentStatus || 'unpaid',
           fulfillmentStatus: booking.fulfillmentStatus || 'unfulfilled',
@@ -1641,6 +1689,15 @@ async function startServer() {
           startDate: booking.checkInDate || booking.startDate || booking.date || '',
           endDate: booking.checkOutDate || booking.endDate || booking.date || '',
           nights: booking.nights || 1,
+          ...(booking.nightlyRate !== undefined ? { nightlyRate: Number(booking.nightlyRate) } : {}),
+          ...(Number(booking.cleaningFee || 0) > 0 ? { cleaningFee: Number(booking.cleaningFee) } : {}),
+          ...(Number(booking.serviceFee || 0) > 0 ? { serviceFee: Number(booking.serviceFee) } : {}),
+          ...(Number(booking.bedAndBreakfastPerNight || 0) > 0 ? { bedAndBreakfastPerNight: Number(booking.bedAndBreakfastPerNight) } : {}),
+          ...(booking.bedAndBreakfastGuestBasis ? { bedAndBreakfastGuestBasis: booking.bedAndBreakfastGuestBasis } : {}),
+          ...(Number(booking.bedAndBreakfastEligibleGuests || 0) > 0 ? { bedAndBreakfastEligibleGuests: Number(booking.bedAndBreakfastEligibleGuests) } : {}),
+          ...(Number(booking.bedAndBreakfastFee || 0) > 0 ? { bedAndBreakfastFee: Number(booking.bedAndBreakfastFee) } : {}),
+          ...(Number(booking.partnerServiceFee || 0) > 0 ? { partnerServiceFee: Number(booking.partnerServiceFee) } : {}),
+          ...(booking.partnerServiceFeeBasis ? { partnerServiceFeeBasis: booking.partnerServiceFeeBasis } : {}),
           totalGuests: booking.totalGuests || ((booking.adults || 1) + (booking.children || 0)),
           adults: booking.adults || 1,
           children: booking.children || 0,
@@ -1935,17 +1992,18 @@ async function startServer() {
       }
 
       // Authorization guard
-      const isAuthorized = 
+      const isPartnerOrAdmin = refund.hostId === user.uid || isUserAdmin(user);
+      const isAuthorized =
         refund.requestedByUserId === user.uid ||
-        refund.hostId === user.uid ||
-        isUserAdmin(user);
+        isPartnerOrAdmin;
 
       if (!isAuthorized) {
         res.status(403).json({ success: false, error: "Access denied." });
         return;
       }
 
-      res.status(200).json({ success: true, refund });
+      const responseRefund = isPartnerOrAdmin ? refund : sanitizeRefundForCustomer(refund);
+      res.status(200).json({ success: true, refund: responseRefund });
     } catch (err: any) {
       console.error("[API] /api/refunds/:refundId error:", err);
       res.status(500).json({ success: false, error: err.message || "Failed to retrieve refund." });
@@ -1972,11 +2030,11 @@ async function startServer() {
       }
 
       const b = bookingData.data;
+      const isPartnerOrAdmin = b.hostId === user.uid || isUserAdmin(user);
       const isAuthorized =
         b.userId === user.uid ||
         (user.email && b.customerEmail && user.email.toLowerCase() === b.customerEmail.toLowerCase()) ||
-        b.hostId === user.uid ||
-        isUserAdmin(user);
+        isPartnerOrAdmin;
 
       if (!isAuthorized) {
         res.status(403).json({ success: false, error: "Access denied: You are not authorized to view refunds for this booking." });
@@ -1984,8 +2042,11 @@ async function startServer() {
       }
 
       const refunds = await getRefundsForBooking(bookingId);
+      const responseRefunds = isPartnerOrAdmin
+        ? refunds
+        : refunds.map((r: any) => sanitizeRefundForCustomer(r));
 
-      res.status(200).json({ success: true, refunds });
+      res.status(200).json({ success: true, refunds: responseRefunds });
     } catch (err: any) {
       console.error("[API] /api/bookings/:bookingId/refunds error:", err);
       res.status(500).json({ success: false, error: err.message || "Failed to retrieve booking refunds." });
@@ -2011,10 +2072,10 @@ async function startServer() {
         return;
       }
 
+      const isPartnerOrAdmin = refund.hostId === user.uid || isUserAdmin(user);
       const isAuthorized =
         refund.requestedByUserId === user.uid ||
-        refund.hostId === user.uid ||
-        isUserAdmin(user);
+        isPartnerOrAdmin;
 
       if (!isAuthorized) {
         res.status(403).json({ success: false, error: "Access denied: You are not authorized to sync this refund." });
@@ -2022,8 +2083,9 @@ async function startServer() {
       }
 
       const updatedRefund = await syncPaySuiteRefundStatus(refundId);
+      const responseRefund = isPartnerOrAdmin ? updatedRefund : sanitizeRefundForCustomer(updatedRefund);
 
-      res.status(200).json({ success: true, refund: updatedRefund });
+      res.status(200).json({ success: true, refund: responseRefund });
     } catch (err: any) {
       console.error("[API] /api/refunds/:refundId/sync error:", err);
       const statusCode = err instanceof PaySuiteError ? err.statusCode : 500;

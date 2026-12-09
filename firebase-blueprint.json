@@ -33,6 +33,22 @@
         "price": {
           "type": "number"
         },
+        "cleaningFee": {
+          "type": "number"
+        },
+        "serviceFee": {
+          "type": "number"
+        },
+        "bedAndBreakfastFee": {
+          "type": "number"
+        },
+        "bedAndBreakfastGuestBasis": {
+          "type": "string",
+          "enum": [
+            "adults_only",
+            "adults_and_children"
+          ]
+        },
         "minNights": {
           "type": "number"
         },
@@ -556,6 +572,22 @@
         "serviceFee": {
           "type": "number"
         },
+        "bedAndBreakfastPerNight": {
+          "type": "number"
+        },
+        "bedAndBreakfastGuestBasis": {
+          "type": "string",
+          "enum": [
+            "adults_only",
+            "adults_and_children"
+          ]
+        },
+        "bedAndBreakfastEligibleGuests": {
+          "type": "number"
+        },
+        "bedAndBreakfastFee": {
+          "type": "number"
+        },
         "totalAmount": {
           "type": "number"
         },
@@ -765,6 +797,20 @@
         "pricePerBooking": {
           "type": "number"
         },
+        "partnerServiceFee": {
+          "type": "number"
+        },
+        "partnerServiceFeeBasis": {
+          "type": "string",
+          "enum": [
+            "per_person",
+            "per_group",
+            "per_booking",
+            "per_vehicle",
+            "per_day",
+            "per_trip"
+          ]
+        },
         "currency": {
           "type": "string"
         },
@@ -920,6 +966,12 @@
           "type": "number"
         },
         "pricingType": {
+          "type": "string"
+        },
+        "partnerServiceFee": {
+          "type": "number"
+        },
+        "partnerServiceFeeBasis": {
           "type": "string"
         },
         "totalMzn": {

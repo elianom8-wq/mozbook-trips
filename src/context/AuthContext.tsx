@@ -16,7 +16,8 @@ import {
   evaluateSessionTransition,
   commitActiveSessionUid,
   setFreshAuthNavigationPending,
-  purgeAllUserSessionData
+  purgeAllUserSessionData,
+  clearPostAuthRedirectPath
 } from '../services/authSessionManager';
 
 import { 
@@ -346,6 +347,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     
     // Platform-wide rule: purge all cached data and set transition
     purgeAllUserSessionData();
+    clearPostAuthRedirectPath();
     commitActiveSessionUid(null);
     setFreshAuthNavigationPending();
 

@@ -12,6 +12,8 @@
 
 export const ACTIVE_SESSION_UID_KEY = 'mozbook_active_session_uid';
 export const FRESH_AUTH_EVENT_KEY = 'mozbook_fresh_auth_transition';
+export const POST_AUTH_REDIRECT_KEY = 'mozbook_post_auth_redirect';
+const POST_AUTH_REDIRECT_TTL_MS = 15 * 60 * 1000;
 
 export type SessionTransitionType = 
   | 'same_session'      // Same user refreshing/continuing legitimate active session
@@ -191,6 +193,70 @@ export function consumeFreshAuthNavigationPending(): boolean {
     }
   } catch {}
   return false;
+}
+
+/**
+ * Checks whether a path belongs to Partner Onboarding or Hosting management routes.
+ */
+export function isPartnerOnboardingOrHostingPath(pathWithQuery: string): boolean {
+  const pathname = (pathWithQuery || '').split('?')[0];
+  return (
+    pathname.startsWith('/partner') ||
+    pathname.startsWith('/host') ||
+    pathname === '/become-a-host' ||
+    /^\/listing\/[^/]+\/edit(\/.*)?$/.test(pathname)
+  );
+}
+
+/**
+ * Stores an explicit post-authentication destination for Partner Onboarding / Hosting flows
+ * so users signing in from "Become a Partner" return directly to partner onboarding.
+ */
+export function setPostAuthRedirectPath(targetPath: string): void {
+  if (!isPartnerOnboardingOrHostingPath(targetPath)) return;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(
+        POST_AUTH_REDIRECT_KEY,
+        JSON.stringify({ path: targetPath, createdAt: Date.now() })
+      );
+    }
+  } catch {}
+}
+
+/**
+ * Consumes and clears any valid pending Partner post-authentication redirect path.
+ */
+export function consumePostAuthRedirectPath(): string | null {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem(POST_AUTH_REDIRECT_KEY);
+      localStorage.removeItem(POST_AUTH_REDIRECT_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (
+        parsed &&
+        typeof parsed.path === 'string' &&
+        typeof parsed.createdAt === 'number' &&
+        Date.now() - parsed.createdAt <= POST_AUTH_REDIRECT_TTL_MS &&
+        isPartnerOnboardingOrHostingPath(parsed.path)
+      ) {
+        return parsed.path;
+      }
+    }
+  } catch {}
+  return null;
+}
+
+/**
+ * Clears any pending post-authentication redirect path (e.g. on logout or leaving the partner gate).
+ */
+export function clearPostAuthRedirectPath(): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(POST_AUTH_REDIRECT_KEY);
+    }
+  } catch {}
 }
 
 // -------------------------------------------------------------

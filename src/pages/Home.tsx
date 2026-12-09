@@ -6,7 +6,6 @@ import {
   Home as HomeIcon, 
   Tent, 
   Compass, 
-  Plus, 
   Sparkles,
   MapPin,
   Building,
@@ -24,6 +23,7 @@ import { useSearch } from '../context/SearchContext';
 import { permissionService } from '../services/permissionService';
 import PermissionPromptModal from '../components/PermissionPromptModal';
 import { Navigation, AlertCircle, RefreshCw } from 'lucide-react';
+import { getDisplayAvailabilityText } from '../utils/minimumStay';
 
 // Approximate coordinates for regional centers when listing coords are absent
 const CITY_COORDS: Record<string, { lat: number; lng: number }> = {
@@ -207,17 +207,6 @@ export default function Home() {
             );
           })}
         </div>
-
-        {/* Action Controls: Mozbook your home */}
-        <div className="flex items-center gap-2 shrink-0">
-          <Link
-            to="/host/create"
-            className="hidden sm:inline-flex items-center gap-1.5 px-4 py-2 bg-[#e6f7f0] text-[#009A60] hover:bg-[#d4f2e4] border border-[#a4e4c7] rounded-full text-xs font-semibold whitespace-nowrap transition-colors"
-          >
-            <Plus size={14} />
-            <span>MozBook your home</span>
-          </Link>
-        </div>
       </div>
 
       {/* Location Access Denied or Error Notification (Non-blocking) */}
@@ -379,10 +368,10 @@ export default function Home() {
               </button>
             )}
             <Link
-              to="/host/create"
+              to="/partner"
               className="inline-block px-5 py-2.5 bg-[#009A60] text-white text-sm font-semibold rounded-xl hover:bg-[#008250] shadow-sm transition-colors"
             >
-              MozBook your home
+              Become a Partner
             </Link>
           </div>
         </div>
@@ -397,11 +386,7 @@ export default function Home() {
               price={listing.price}
               rating={listing.rating}
               image={listing.images?.[0] || (listing as any).image}
-              dates={
-                listing.availableFrom && listing.availableTo 
-                  ? `${listing.availableFrom} – ${listing.availableTo}`
-                  : (listing.dates || 'Flexible dates')
-              }
+              dates={getDisplayAvailabilityText(listing)}
               residenceType={listing.residenceType}
               specialOffer={listing.specialOffer}
             />

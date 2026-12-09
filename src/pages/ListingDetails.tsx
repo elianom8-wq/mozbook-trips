@@ -58,8 +58,18 @@ import { getListingById, Listing, NearbyPlace, isOfferActive, formatOfferDateRan
 import { travelGroupService } from '../services/travelGroupService';
 import { useAuth } from '../context/AuthContext';
 import { AMENITIES_LIST } from '../data/amenities';
+import { calculateCustomerStayPriceBreakdown } from '../utils/listingFees';
 import { LODGE_AMENITIES } from '../data/lodgeAccommodations';
 import { isShowcaseListingId } from '../data/mockListings';
+import {
+  getConfiguredMinNights,
+  addDaysToIsoDate,
+  getTodayInMaputoIso,
+  sanitizeSearchDateRange,
+  getEffectiveListingAvailabilityWindow,
+  validateBookingDateRange,
+  validateStayMinimumDuration,
+} from '../utils/minimumStay';
 
 const TYPE_ICONS: Record<string, React.ComponentType<{ size?: number; className?: string }>> = {
   'normal residence': HomeIcon,
@@ -124,31 +134,24 @@ export default function ListingDetails() {
   const [showCheckoutModal, setShowCheckoutModal] = useState<boolean>(false);
 
   useEffect(() => {
+    // Only pre-populate booking dates when explicit, valid, non-past search dates are present in URL params.
+    // Direct property visits, reloads without query dates, and searches without dates always start blank.
+    const carriedDates = sanitizeSearchDateRange({
+      checkIn: searchParams.get('checkIn'),
+      checkOut: searchParams.get('checkOut'),
+    });
+    setCheckInDate(carriedDates.isExplicitValid ? carriedDates.checkIn : '');
+    setCheckOutDate(carriedDates.isExplicitValid ? carriedDates.checkOut : '');
+    setBookingError(null);
+  }, [id, searchParams]);
+
+  useEffect(() => {
     if (id) {
+      setLoading(true);
       getListingById(id)
         .then(data => {
           setListing(data);
           setLoading(false);
-
-          if (data) {
-            // Default initial dates based on listing availability or next-day window
-            const today = new Date();
-            const start = new Date(today);
-            start.setDate(today.getDate() + 1);
-            const defaultIn = (data.availableFrom && data.availableFrom.length >= 10)
-              ? data.availableFrom
-              : start.toISOString().split('T')[0];
-
-            const nights = Math.max(data.minNights || 1, 3);
-            const end = new Date(defaultIn);
-            end.setDate(end.getDate() + nights);
-            const defaultOut = (data.availableTo && data.availableTo.length >= 10)
-              ? data.availableTo
-              : end.toISOString().split('T')[0];
-
-            setCheckInDate(defaultIn);
-            setCheckOutDate(defaultOut);
-          }
         })
         .catch(err => {
           console.warn('Could not load listing details:', err);
@@ -181,9 +184,12 @@ export default function ListingDetails() {
     </div>
   );
 
-  const isOwnerOrAdmin = Boolean(
-    (user && listing.hostId && user.uid === listing.hostId) ||
-    isAdmin
+  const isListingOwner = Boolean(
+    user && listing.hostId && user.uid === listing.hostId
+  );
+
+  const canPreviewUnpublished = Boolean(
+    isListingOwner || isAdmin
   );
 
   const isUnpublished = Boolean(
@@ -191,9 +197,11 @@ export default function ListingDetails() {
   );
 
   const isShowcaseListing = isShowcaseListingId(listing.id);
+  const configuredMinNights = getConfiguredMinNights(listing.minNights);
+  const effectiveAvailabilityWindow = getEffectiveListingAvailabilityWindow(listing);
 
   // Requirement 3: Keep listings hidden from public search, Discover, and guest-facing accommodation pages until approval
-  if (isUnpublished && !isOwnerOrAdmin) {
+  if (isUnpublished && !canPreviewUnpublished) {
     return (
       <div className="max-w-xl mx-auto px-4 py-24 text-center space-y-6">
         <div className="w-16 h-16 rounded-2xl bg-amber-100 text-amber-800 flex items-center justify-center mx-auto border-2 border-amber-300">
@@ -277,12 +285,21 @@ export default function ListingDetails() {
               </p>
             </div>
           </div>
-          <Link
-            to={`/host/edit/${listing.id}`}
-            className="shrink-0 px-4 py-2 bg-amber-200 hover:bg-amber-300 text-amber-950 text-xs font-bold rounded-xl transition-colors border border-amber-400/50 shadow-2xs"
-          >
-            Edit Property
-          </Link>
+          {isListingOwner ? (
+            <Link
+              to={`/host/edit/${listing.id}`}
+              className="shrink-0 px-4 py-2 bg-amber-200 hover:bg-amber-300 text-amber-950 text-xs font-bold rounded-xl transition-colors border border-amber-400/50 shadow-2xs"
+            >
+              Edit Property
+            </Link>
+          ) : isAdmin ? (
+            <Link
+              to="/admin/properties"
+              className="shrink-0 px-4 py-2 bg-slate-900 hover:bg-black text-white text-xs font-bold rounded-xl transition-colors shadow-2xs"
+            >
+              Open Admin Console
+            </Link>
+          ) : null}
         </div>
       )}
 
@@ -351,13 +368,22 @@ export default function ListingDetails() {
           </div>
 
           <div className="flex items-center gap-3">
-            {isOwnerOrAdmin && (
+            {isListingOwner && (
               <Link
                 to={`/host/edit/${listing.id}`}
                 className="flex items-center gap-1.5 text-xs sm:text-sm font-semibold bg-gray-900 hover:bg-black text-white px-3 py-1.5 rounded-lg transition-colors shadow-2xs"
               >
                 <Edit3 size={14} />
                 <span>Edit Listing & Offers</span>
+              </Link>
+            )}
+            {!isListingOwner && isAdmin && (
+              <Link
+                to="/admin/properties"
+                className="flex items-center gap-1.5 text-xs sm:text-sm font-semibold bg-emerald-50 hover:bg-emerald-100 text-emerald-900 border border-emerald-200 px-3 py-1.5 rounded-lg transition-colors shadow-2xs"
+              >
+                <ShieldCheck size={14} />
+                <span>Manage in Admin Console</span>
               </Link>
             )}
             <button 
@@ -528,9 +554,9 @@ export default function ListingDetails() {
               <div>
                 <h3 className="font-bold text-gray-900 text-base">Available Booking Window</h3>
                 <p className="text-gray-500 text-sm mt-0.5">
-                  {listing.availableFrom && listing.availableTo 
-                    ? `Open for reservations from ${listing.availableFrom} to ${listing.availableTo}`
-                    : (listing.dates || 'Flexible dates available year-round')}
+                  {effectiveAvailabilityWindow
+                    ? `Open for reservations from ${effectiveAvailabilityWindow.start} to ${effectiveAvailabilityWindow.end}`
+                    : 'Flexible dates available year-round'}
                 </p>
               </div>
             </div>
@@ -542,7 +568,17 @@ export default function ListingDetails() {
               <div>
                 <h3 className="font-bold text-gray-900 text-base">Minimum Stay Policy</h3>
                 <p className="text-gray-500 text-sm mt-0.5">
-                  This host requires a minimum of <span className="font-semibold text-gray-900">{listing.minNights || 1} {listing.minNights === 1 ? 'night' : 'nights'}</span> per reservation.
+                  {configuredMinNights !== null ? (
+                    <>
+                      This host requires a minimum of{' '}
+                      <span className="font-semibold text-gray-900">
+                        {configuredMinNights} {configuredMinNights === 1 ? 'night' : 'nights'}
+                      </span>{' '}
+                      per reservation.
+                    </>
+                  ) : (
+                    'No minimum stay requirement specified by the host.'
+                  )}
                 </p>
               </div>
             </div>
@@ -876,23 +912,47 @@ export default function ListingDetails() {
               const activeDeal = hasDeal ? listing.specialOffer : null;
               const effectiveNightlyRate = activeDeal && activeDeal.specialPrice > 0 ? activeDeal.specialPrice : listing.price;
               
-              const calculatedNights = (() => {
-                if (checkInDate && checkOutDate) {
-                  const d1 = new Date(checkInDate).getTime();
-                  const d2 = new Date(checkOutDate).getTime();
-                  const diff = Math.round((d2 - d1) / (1000 * 60 * 60 * 24));
-                  if (diff > 0) return diff;
-                }
-                return Math.max(listing.minNights || 1, 3);
-              })();
-              const stayNights = calculatedNights;
-              const cleaningFee = 1200;
-              const serviceFee = 850;
-              const totalAmount = (effectiveNightlyRate * stayNights) + cleaningFee + serviceFee;
+              const todayMaputo = getTodayInMaputoIso();
+              const dateRangeValidation = validateBookingDateRange({
+                checkInDate,
+                checkOutDate,
+                minNights: listing.minNights,
+                availableFrom: listing.availableFrom,
+                availableTo: listing.availableTo,
+                hasConfiguredBookingWindow: listing.hasConfiguredBookingWindow,
+              });
+              const stayValidation = (dateRangeValidation.valid && checkInDate && checkOutDate)
+                ? validateStayMinimumDuration({
+                    checkInDate,
+                    checkOutDate,
+                    minNights: listing.minNights,
+                  })
+                : dateRangeValidation;
+              const stayNights = stayValidation.nights;
+              const hasActiveConfiguredWindow = Boolean(listing.hasConfiguredBookingWindow === true && effectiveAvailabilityWindow);
+              const baseStartForMinCheckout = checkInDate || (hasActiveConfiguredWindow && effectiveAvailabilityWindow ? effectiveAvailabilityWindow.start : todayMaputo);
+              const minCheckoutDate = addDaysToIsoDate(
+                baseStartForMinCheckout,
+                configuredMinNights ?? 1
+              );
+              const stayPriceBreakdown = calculateCustomerStayPriceBreakdown({
+                nightlyRate: effectiveNightlyRate,
+                nights: stayNights,
+                listing,
+              });
+              const cleaningFee = stayPriceBreakdown.cleaningFee;
+              const serviceFee = stayPriceBreakdown.serviceFee;
+              const bedAndBreakfastPerNight = stayPriceBreakdown.bedAndBreakfastPerNight;
+              const bedAndBreakfastFee = stayPriceBreakdown.bedAndBreakfastFee;
+              const totalAmount = stayPriceBreakdown.totalPayable;
 
               const handleReserveStay = async () => {
                 if (isShowcaseListing) {
                   setBookingError('Showcase Property — Reservations Unavailable. Demonstration listings cannot be reserved.');
+                  return;
+                }
+                if (!stayValidation.valid) {
+                  setBookingError(stayValidation.error || 'Please select valid check-in and checkout dates.');
                   return;
                 }
                 if (isSubmitting) return;
@@ -935,6 +995,8 @@ export default function ListingDetails() {
                     totalGuests: adults + children,
                     cleaningFee,
                     serviceFee,
+                    bedAndBreakfastPerNight,
+                    bedAndBreakfastFee,
                     totalAmount,
                     currency: 'MZN',
                     travelGroupId: searchParams.get('groupId') || searchParams.get('travelGroupId') || undefined
@@ -1014,6 +1076,24 @@ export default function ListingDetails() {
                           <span>Guests:</span>
                           <span className="font-semibold text-gray-900">{createdBooking.totalGuests} ({createdBooking.adults} Adults{createdBooking.children > 0 ? `, ${createdBooking.children} Children` : ''})</span>
                         </div>
+                        {(createdBooking.cleaningFee ?? 0) > 0 && (
+                          <div className="flex justify-between text-gray-600">
+                            <span>Cleaning & hospitality fee:</span>
+                            <span className="font-semibold text-gray-900">MZN {(createdBooking.cleaningFee ?? 0).toLocaleString()}</span>
+                          </div>
+                        )}
+                        {(createdBooking.serviceFee ?? 0) > 0 && (
+                          <div className="flex justify-between text-gray-600">
+                            <span>Service fee:</span>
+                            <span className="font-semibold text-gray-900">MZN {(createdBooking.serviceFee ?? 0).toLocaleString()}</span>
+                          </div>
+                        )}
+                        {(createdBooking.bedAndBreakfastFee ?? 0) > 0 && (
+                          <div className="flex justify-between text-gray-600">
+                            <span>Bed & breakfast:</span>
+                            <span className="font-semibold text-gray-900">MZN {(createdBooking.bedAndBreakfastFee ?? 0).toLocaleString()}</span>
+                          </div>
+                        )}
                         <div className="flex justify-between text-gray-600 pt-1 border-t border-gray-200 font-bold">
                           <span className="text-gray-900">Total Amount:</span>
                           <span className="text-[#008250]">MZN {createdBooking.totalAmount.toLocaleString()}</span>
@@ -1108,13 +1188,18 @@ export default function ListingDetails() {
                   </div>
 
                   {/* Minimum Stay Notice */}
-                  <div className="px-3 py-2 bg-emerald-50/80 border border-emerald-100 rounded-xl flex items-center justify-between text-xs">
+                  <div
+                    data-testid="property-minimum-stay-notice"
+                    className="px-3 py-2 bg-emerald-50/80 border border-emerald-100 rounded-xl flex items-center justify-between text-xs"
+                  >
                     <span className="font-medium text-emerald-900 flex items-center gap-1.5">
                       <Moon size={14} className="text-[#009A60]" />
                       Minimum Stay:
                     </span>
                     <span className="font-bold text-emerald-900">
-                      {listing.minNights || 1} {(listing.minNights || 1) === 1 ? 'night' : 'nights'}
+                      {configuredMinNights !== null
+                        ? `${configuredMinNights} ${configuredMinNights === 1 ? 'night' : 'nights'}`
+                        : 'No host minimum stay'}
                     </span>
                   </div>
 
@@ -1144,29 +1229,54 @@ export default function ListingDetails() {
                       <div className="border border-gray-300 rounded-xl overflow-hidden text-xs">
                         <div className="grid grid-cols-2 border-b border-gray-300">
                           <div className="p-3 border-r border-gray-300 bg-gray-50/50">
-                            <label className="font-bold text-gray-500 uppercase text-[10px] block mb-1">Check-in</label>
+                            <label htmlFor="booking-checkin-date" className="font-bold text-gray-500 uppercase text-[10px] block mb-1">Check-in</label>
                             <input
+                              id="booking-checkin-date"
                               type="date"
                               value={checkInDate}
-                              min={new Date().toISOString().split('T')[0]}
+                              min={hasActiveConfiguredWindow && effectiveAvailabilityWindow ? effectiveAvailabilityWindow.start : todayMaputo}
+                              max={hasActiveConfiguredWindow && effectiveAvailabilityWindow ? effectiveAvailabilityWindow.end : undefined}
                               onChange={(e) => {
-                                setCheckInDate(e.target.value);
-                                if (checkOutDate && e.target.value >= checkOutDate) {
-                                  const next = new Date(e.target.value);
-                                  next.setDate(next.getDate() + (listing.minNights || 1));
-                                  setCheckOutDate(next.toISOString().split('T')[0]);
+                                const nextIn = e.target.value;
+                                setCheckInDate(nextIn);
+                                setBookingError(null);
+                                if (!nextIn) {
+                                  return;
+                                }
+                                if (checkOutDate && checkOutDate <= nextIn) {
+                                  setCheckOutDate('');
                                 }
                               }}
                               className="w-full bg-transparent font-semibold text-gray-900 focus:outline-none cursor-pointer text-xs"
                             />
                           </div>
                           <div className="p-3 bg-gray-50/50">
-                            <label className="font-bold text-gray-500 uppercase text-[10px] block mb-1">Checkout</label>
+                            <div className="flex items-center justify-between mb-1">
+                              <label htmlFor="booking-checkout-date" className="font-bold text-gray-500 uppercase text-[10px] block">Checkout</label>
+                              {(checkInDate || checkOutDate) && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setCheckInDate('');
+                                    setCheckOutDate('');
+                                    setBookingError(null);
+                                  }}
+                                  className="text-[10px] font-semibold text-gray-500 hover:text-gray-800 cursor-pointer"
+                                >
+                                  Clear
+                                </button>
+                              )}
+                            </div>
                             <input
+                              id="booking-checkout-date"
                               type="date"
                               value={checkOutDate}
-                              min={checkInDate || new Date().toISOString().split('T')[0]}
-                              onChange={(e) => setCheckOutDate(e.target.value)}
+                              min={minCheckoutDate}
+                              max={hasActiveConfiguredWindow && effectiveAvailabilityWindow ? effectiveAvailabilityWindow.end : undefined}
+                              onChange={(e) => {
+                                setCheckOutDate(e.target.value);
+                                setBookingError(null);
+                              }}
                               className="w-full bg-transparent font-semibold text-gray-900 focus:outline-none cursor-pointer text-xs"
                             />
                           </div>
@@ -1207,6 +1317,15 @@ export default function ListingDetails() {
                         </div>
                       </div>
 
+                      {(checkInDate || checkOutDate) && !stayValidation.valid && (
+                        <div
+                          data-testid="minimum-stay-validation-error"
+                          className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs font-medium text-amber-900"
+                        >
+                          {stayValidation.error}
+                        </div>
+                      )}
+
                       {bookingError && (
                         <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-700">
                           {bookingError}
@@ -1227,7 +1346,7 @@ export default function ListingDetails() {
                         <button 
                           type="button"
                           onClick={handleReserveStay}
-                          disabled={isSubmitting}
+                          disabled={isSubmitting || !stayValidation.valid}
                           className="w-full bg-[#009A60] hover:bg-[#008250] disabled:bg-gray-400 text-white font-bold py-3.5 rounded-xl shadow-md hover:shadow-lg transition-all text-base cursor-pointer flex items-center justify-center gap-2"
                         >
                           {isSubmitting ? (
@@ -1251,29 +1370,73 @@ export default function ListingDetails() {
                       </Link>
 
 
-                      <div className="space-y-3 text-sm text-gray-600 pt-2 border-t border-gray-100">
-                        <div className="flex justify-between">
-                          <span>MZN {effectiveNightlyRate.toLocaleString()} x {stayNights} nights</span>
-                          <span>MZN {(effectiveNightlyRate * stayNights).toLocaleString()}</span>
-                        </div>
-                        {activeDeal && (
-                          <div className="flex justify-between text-emerald-700 font-semibold bg-emerald-50 px-2 py-1 rounded">
-                            <span>Promotional savings:</span>
-                            <span>-MZN {((listing.price - effectiveNightlyRate) * stayNights).toLocaleString()}</span>
+                      <div className="space-y-3 text-sm text-gray-600 pt-2 border-t border-gray-100" data-testid="listing-price-breakdown">
+                        {stayNights > 0 ? (
+                          <>
+                            <div className="flex justify-between">
+                              <span>MZN {effectiveNightlyRate.toLocaleString()} x {stayNights} {stayNights === 1 ? 'night' : 'nights'}</span>
+                              <span>MZN {(effectiveNightlyRate * stayNights).toLocaleString()}</span>
+                            </div>
+                            {activeDeal && (
+                              <div className="flex justify-between text-emerald-700 font-semibold bg-emerald-50 px-2 py-1 rounded">
+                                <span>Promotional savings:</span>
+                                <span>-MZN {((listing.price - effectiveNightlyRate) * stayNights).toLocaleString()}</span>
+                              </div>
+                            )}
+                            {cleaningFee > 0 && (
+                              <div className="flex justify-between" data-testid="fee-line-cleaning">
+                                <span>Cleaning & hospitality fee</span>
+                                <span>MZN {cleaningFee.toLocaleString()}</span>
+                              </div>
+                            )}
+                            {serviceFee > 0 && (
+                              <div className="flex justify-between" data-testid="fee-line-service">
+                                <span>Service fee</span>
+                                <span>MZN {serviceFee.toLocaleString()}</span>
+                              </div>
+                            )}
+                            {bedAndBreakfastFee > 0 && (
+                              <div className="flex justify-between" data-testid="fee-line-bb">
+                                <span>
+                                  Bed & breakfast (MZN {bedAndBreakfastPerNight.toLocaleString()} x {stayNights} {stayNights === 1 ? 'night' : 'nights'})
+                                </span>
+                                <span>MZN {bedAndBreakfastFee.toLocaleString()}</span>
+                              </div>
+                            )}
+                            <div className="pt-3 border-t border-gray-200 flex justify-between font-bold text-gray-900 text-base">
+                              <span>Total payable</span>
+                              <span>MZN {totalAmount.toLocaleString()}</span>
+                            </div>
+                          </>
+                        ) : (
+                          <div className="space-y-2 py-1">
+                            <div className="text-xs text-gray-500 text-center">
+                              Select valid check-in and checkout dates to calculate your stay total.
+                            </div>
+                            {(cleaningFee > 0 || serviceFee > 0 || bedAndBreakfastPerNight > 0) && (
+                              <div className="pt-2 border-t border-gray-100 space-y-1 text-xs text-gray-600">
+                                {cleaningFee > 0 && (
+                                  <div className="flex justify-between">
+                                    <span>Cleaning & hospitality fee</span>
+                                    <span>MZN {cleaningFee.toLocaleString()}</span>
+                                  </div>
+                                )}
+                                {serviceFee > 0 && (
+                                  <div className="flex justify-between">
+                                    <span>Service fee</span>
+                                    <span>MZN {serviceFee.toLocaleString()}</span>
+                                  </div>
+                                )}
+                                {bedAndBreakfastPerNight > 0 && (
+                                  <div className="flex justify-between">
+                                    <span>Bed & breakfast</span>
+                                    <span>MZN {bedAndBreakfastPerNight.toLocaleString()} / night</span>
+                                  </div>
+                                )}
+                              </div>
+                            )}
                           </div>
                         )}
-                        <div className="flex justify-between">
-                          <span>Cleaning & hospitality fee</span>
-                          <span>MZN 1,200</span>
-                        </div>
-                        <div className="flex justify-between">
-                          <span>MozBook guest service fee</span>
-                          <span>MZN 850</span>
-                        </div>
-                        <div className="pt-3 border-t border-gray-200 flex justify-between font-bold text-gray-900 text-base">
-                          <span>Total before taxes</span>
-                          <span>MZN {totalAmount.toLocaleString()}</span>
-                        </div>
                       </div>
                     </>
                   )}
@@ -1316,6 +1479,11 @@ export default function ListingDetails() {
             startDate: createdBooking.checkInDate,
             endDate: createdBooking.checkOutDate,
             nights: createdBooking.nights,
+            nightlyRate: createdBooking.nightlyRate,
+            cleaningFee: createdBooking.cleaningFee,
+            serviceFee: createdBooking.serviceFee,
+            bedAndBreakfastPerNight: createdBooking.bedAndBreakfastPerNight,
+            bedAndBreakfastFee: createdBooking.bedAndBreakfastFee,
             totalGuests: createdBooking.totalGuests,
             adults: createdBooking.adults,
             children: createdBooking.children,

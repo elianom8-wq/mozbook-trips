@@ -623,6 +623,10 @@ export const adminService = {
           labeledImages: Array.isArray(data.labeledImages) ? data.labeledImages : [],
           coordinates: data.coordinates || undefined,
           minNights: data.minNights,
+          availableFrom: data.availableFrom || null,
+          availableTo: data.availableTo || null,
+          dates: data.dates || null,
+          hasConfiguredBookingWindow: data.hasConfiguredBookingWindow === true,
           maxGuests: data.maxGuests,
           bedrooms: data.bedrooms,
           beds: data.beds,
@@ -643,6 +647,54 @@ export const adminService = {
       console.error('Failed to load properties from Firestore:', err);
       return [];
     }
+  },
+
+  /**
+   * Dedicated Admin Operations Console property update.
+   * Calls authoritative backend PATCH /api/admin/listings/:id instead of host-side routes.
+   */
+  async updateListingAsAdmin(
+    listingId: string,
+    updates: {
+      title?: string;
+      price?: number;
+      minNights?: number | null;
+      status?: string;
+      availableFrom?: string | null;
+      availableTo?: string | null;
+      hasConfiguredBookingWindow?: boolean;
+    }
+  ): Promise<{ success: boolean; listing?: Partial<AdminProperty>; error?: string }> {
+    if (!listingId) {
+      throw new Error('Listing ID is required.');
+    }
+
+    const idToken = auth.currentUser && typeof (auth.currentUser as any).getIdToken === 'function'
+      ? await auth.currentUser.getIdToken().catch(() => '')
+      : '';
+
+    if (!idToken) {
+      throw new Error('Administrator authentication token is required.');
+    }
+
+    const res = await fetch(`/api/admin/listings/${listingId}`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${idToken}`,
+      },
+      body: JSON.stringify(updates),
+    });
+
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data?.success) {
+      throw new Error(data?.error || `Failed to update property as administrator (HTTP ${res.status})`);
+    }
+
+    return {
+      success: true,
+      listing: data.listing,
+    };
   },
 
   /**
@@ -780,16 +832,20 @@ export const adminService = {
    */
   async getAllBookings(): Promise<AdminUnifiedBooking[]> {
     try {
-      const [staySnap, actSnap, listingsSnap, actsSnap, usersSnap, verifsSnap] = await Promise.all([
+      const [staySnap, actSnap, listingsSnap, actsSnap, usersSnap, verifsSnap, settlementsSnap] = await Promise.all([
         getDocs(collection(db, 'bookings')).catch(() => ({ docs: [], forEach: () => {} })),
         getDocs(collection(db, 'activity_bookings')).catch(() => ({ docs: [], forEach: () => {} })),
         getDocs(collection(db, 'listings')).catch(() => ({ docs: [], forEach: () => {} })),
         getDocs(collection(db, 'activities_trips')).catch(() => ({ docs: [], forEach: () => {} })),
         getDocs(collection(db, 'users')).catch(() => ({ docs: [], forEach: () => {} })),
-        getDocs(collection(db, 'verifications')).catch(() => ({ docs: [], forEach: () => {} }))
+        getDocs(collection(db, 'verifications')).catch(() => ({ docs: [], forEach: () => {} })),
+        getDocs(collection(db, 'booking_financial_settlements')).catch(() => ({ docs: [], forEach: () => {} }))
       ]);
 
       // Maps for fast lookups
+      const settlementsMap = new Map<string, any>();
+      settlementsSnap.forEach((d: any) => settlementsMap.set(d.id, d.data()));
+
       const listingsMap = new Map<string, any>();
       listingsSnap.forEach((d: any) => listingsMap.set(d.id, { id: d.id, ...d.data() }));
 
@@ -871,9 +927,11 @@ export const adminService = {
           cancellationReason: data.cancellationReason,
           operatorFailureNotes: data.operatorFailureNotes,
           customerProtectionRefundMzn: data.customerProtectionRefundMzn ? Number(data.customerProtectionRefundMzn) : undefined,
-          inventoryFailureDebitMzn: data.inventoryFailureDebitMzn ? Number(data.inventoryFailureDebitMzn) : undefined,
+          inventoryFailureDebitMzn: (settlementsMap.get(id)?.inventoryFailureDebitMzn ?? data.inventoryFailureDebitMzn)
+            ? Number(settlementsMap.get(id)?.inventoryFailureDebitMzn ?? data.inventoryFailureDebitMzn)
+            : undefined,
           cancellationSnapshot: data.cancellationSnapshot,
-          cancellationSettlement: data.cancellationSettlement,
+          cancellationSettlement: settlementsMap.get(id)?.cancellationSettlement ?? data.cancellationSettlement,
           isDisputed: Boolean(data.isDisputed),
           disputeStatus: data.disputeStatus,
           disputeReason: data.disputeReason,
@@ -944,9 +1002,11 @@ export const adminService = {
           cancellationReason: data.cancellationReason,
           operatorFailureNotes: data.operatorFailureNotes,
           customerProtectionRefundMzn: data.customerProtectionRefundMzn ? Number(data.customerProtectionRefundMzn) : undefined,
-          inventoryFailureDebitMzn: data.inventoryFailureDebitMzn ? Number(data.inventoryFailureDebitMzn) : undefined,
+          inventoryFailureDebitMzn: (settlementsMap.get(id)?.inventoryFailureDebitMzn ?? data.inventoryFailureDebitMzn)
+            ? Number(settlementsMap.get(id)?.inventoryFailureDebitMzn ?? data.inventoryFailureDebitMzn)
+            : undefined,
           cancellationSnapshot: data.cancellationSnapshot,
-          cancellationSettlement: data.cancellationSettlement,
+          cancellationSettlement: settlementsMap.get(id)?.cancellationSettlement ?? data.cancellationSettlement,
           isDisputed: Boolean(data.isDisputed),
           disputeStatus: data.disputeStatus,
           disputeReason: data.disputeReason,

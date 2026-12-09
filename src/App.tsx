@@ -46,26 +46,49 @@ import { SearchProvider } from './context/SearchContext';
 import AppSettingsModal from './components/AppSettingsModal';
 import SearchModal from './components/SearchModal';
 import { useAuth } from './context/AuthContext';
-import { consumeFreshAuthNavigationPending } from './services/authSessionManager';
+import {
+  consumeFreshAuthNavigationPending,
+  consumePostAuthRedirectPath,
+  clearPostAuthRedirectPath,
+  isPartnerOnboardingOrHostingPath
+} from './services/authSessionManager';
 
 function AppLayout() {
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const location = useLocation();
   const navigate = useNavigate();
-  const { user, loading: authLoading, isAdmin } = useAuth();
+  const { user, loading: authLoading, isAdmin, isAuthModalOpen } = useAuth();
+
+  // Clear stale partner auth intent if visitor leaves partner routes while logged out
+  React.useEffect(() => {
+    if (authLoading) return;
+    if (!user && !isAuthModalOpen && !isPartnerOnboardingOrHostingPath(location.pathname)) {
+      clearPostAuthRedirectPath();
+    }
+  }, [user, authLoading, isAuthModalOpen, location.pathname]);
 
   // Enforce MozBook Universal Navigation Policy (Requirement 1 & 5):
-  // New login or account switch: Always start at /discover.
+  // New login or account switch: Always start at /discover, UNLESS explicitly authenticating
+  // from Become a Partner / Partner Onboarding (in which case continue to Partner Onboarding).
   // Never carry over the previous user's active page or unfinished workflow.
   React.useEffect(() => {
     if (authLoading) return;
 
     if (consumeFreshAuthNavigationPending()) {
+      const partnerRedirect = consumePostAuthRedirectPath();
+      if (user && partnerRedirect && isPartnerOnboardingOrHostingPath(partnerRedirect)) {
+        const currentFull = `${location.pathname}${location.search}`;
+        if (currentFull !== partnerRedirect) {
+          navigate(partnerRedirect, { replace: true });
+        }
+        return;
+      }
+
       if (location.pathname !== '/discover') {
         navigate('/discover', { replace: true });
       }
     }
-  }, [user?.uid, authLoading, location.pathname, navigate]);
+  }, [user?.uid, authLoading, location.pathname, location.search, navigate]);
 
   // Pure Admin Operations Console routes have their own internal layout
   const isPureAdminConsole = location.pathname.startsWith('/admin');

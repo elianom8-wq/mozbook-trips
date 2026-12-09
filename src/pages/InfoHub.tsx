@@ -12,12 +12,8 @@ import {
   CheckCircle2,
   AlertCircle,
   Tag,
-  FileText,
-  Shield,
   CheckSquare,
-  Users,
-  Building2,
-  FileCheck
+  Users
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { VEHICLE_FACTS, MINORS_AND_OWNERSHIP_FACTS, InfoHubFact } from '../data/infoHubData';
@@ -335,14 +331,9 @@ export default function InfoHub() {
                   <Users size={20} />
                 </div>
                 <div>
-                  <div className="flex items-center gap-2">
-                    <h2 className="text-xl md:text-2xl font-black text-gray-900 tracking-tight">
-                      Travel Documents & Minors Checklist
-                    </h2>
-                    <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200">
-                      FactType: Travel Document
-                    </span>
-                  </div>
+                  <h2 className="text-xl md:text-2xl font-black text-gray-900 tracking-tight">
+                    Travel Documents & Minors Checklist
+                  </h2>
                   <p className="text-xs text-gray-600 mt-0.5">
                     Passport validity, unabridged birth certificates & parental consent affidavits (Annexure A, C & D) for minors.
                   </p>
@@ -367,16 +358,6 @@ export default function InfoHub() {
                     className="bg-white rounded-3xl p-6 border border-indigo-100 shadow-xs hover:shadow-md transition-all flex flex-col justify-between relative group"
                   >
                     <div>
-                      {/* Fact Header: FactType & Priority Badge */}
-                      <div className="flex items-center justify-between gap-2 mb-3">
-                        <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-700 text-[11px] font-bold border border-indigo-200">
-                          <FileText size={13} />
-                          <span>{fact.factType}</span>
-                        </div>
-                        <div className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-indigo-950 text-white text-[11px] font-extrabold shadow-2xs">
-                          <span>Priority {fact.priority}</span>
-                        </div>
-                      </div>
 
                       {/* Fact Title */}
                       <h3 className="text-base font-bold text-gray-900 leading-snug mb-3 group-hover:text-indigo-600 transition-colors">
@@ -450,23 +431,13 @@ export default function InfoHub() {
                   <Car size={20} />
                 </div>
                 <div>
-                  <div className="flex items-center gap-2">
-                    <h2 className="text-xl md:text-2xl font-black text-gray-900 tracking-tight">
-                      Vehicle & Ownership Protocols
-                    </h2>
-                    <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-[#e6f7f0] text-[#006b42] border border-[#a4e4c7]">
-                      FactType: Vehicle
-                    </span>
-                  </div>
+                  <h2 className="text-xl md:text-2xl font-black text-gray-900 tracking-tight">
+                    Vehicle & Ownership Protocols
+                  </h2>
                   <p className="text-xs text-gray-600 mt-0.5">
                     Official cross-border requirements, SORCA insurance, TIP permits, safety gear & ownership authorizations.
                   </p>
                 </div>
-              </div>
-              <div className="flex items-center gap-2 self-start sm:self-auto">
-                <span className="text-xs font-semibold px-3 py-1.5 rounded-xl bg-gray-100 text-gray-700">
-                  {filteredVehicleFacts.length} Verified Facts • Priority Ordered
-                </span>
               </div>
             </div>
 
@@ -490,16 +461,6 @@ export default function InfoHub() {
                     } shadow-xs hover:shadow-md transition-all flex flex-col justify-between relative group`}
                   >
                     <div>
-                      {/* Fact Header: FactType & Priority Badge */}
-                      <div className="flex items-center justify-between gap-2 mb-3">
-                        <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-50 text-[#006b42] text-[11px] font-bold border border-emerald-200/80">
-                          {isOwnership ? <Building2 size={13} /> : <Car size={13} />}
-                          <span>{fact.factType}</span>
-                        </div>
-                        <div className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-slate-900 text-white text-[11px] font-extrabold shadow-2xs">
-                          <span>Priority {fact.priority}</span>
-                        </div>
-                      </div>
 
                       {/* Fact Title */}
                       <h3 className="text-base font-bold text-gray-900 leading-snug mb-3 group-hover:text-[#009A60] transition-colors">

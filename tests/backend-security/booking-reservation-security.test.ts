@@ -7,6 +7,8 @@ import {
   memoryBookings,
   InventoryError 
 } from '../../src/server/inventoryService';
+import { addDaysToIsoDate, getTodayInMaputoIso } from '../../src/utils/minimumStay';
+import { calculateCustomerStayPriceBreakdown } from '../../src/utils/listingFees';
 
 describe('Booking Reservation Security & Integrity Tests (Prompt 30)', () => {
   beforeEach(() => {
@@ -134,36 +136,35 @@ describe('Booking Reservation Security & Integrity Tests (Prompt 30)', () => {
       expect(authoritativeTotal).not.toBe(1);
     });
 
-    it('recalculates accommodation total strictly from database listing nightly rate and fees, ignoring tampered totalAmount', () => {
-      const calculateStayAuthoritativeTotal = (
-        listing: {
-          price: number;
-          cleaningFee?: number;
-          serviceFee?: number;
-          specialOffer?: { enabled: boolean; specialPrice?: number };
-        },
-        stayNights: number,
-        _tamperedClientTotal: number
-      ) => {
-        const hasDeal = Boolean(listing.specialOffer?.enabled && listing.specialOffer.specialPrice && Number(listing.specialOffer.specialPrice) > 0);
-        const effectiveNightlyRate = hasDeal ? Number(listing.specialOffer.specialPrice) : Number(listing.price || 0);
-        const cleaningFee = Number(listing.cleaningFee !== undefined ? listing.cleaningFee : 1200);
-        const serviceFee = Number(listing.serviceFee !== undefined ? listing.serviceFee : 850);
-        return Math.max(1, Math.round((effectiveNightlyRate * stayNights) + cleaningFee + serviceFee));
-      };
-
+    it('recalculates accommodation total strictly from database listing nightly rate and host-configured fees, ignoring tampered totalAmount', () => {
       const listingData = {
         price: 4500,
         cleaningFee: 1500,
-        serviceFee: 850
+        serviceFee: 850,
+        bedAndBreakfastFee: 600,
       };
 
       // Attacker attempts to book 3 nights for 100 MZN
-      const authoritativeStayTotal = calculateStayAuthoritativeTotal(listingData, 3, 100);
+      const breakdown = calculateCustomerStayPriceBreakdown({
+        nightlyRate: listingData.price,
+        nights: 3,
+        listing: listingData,
+      });
 
-      // Expected: (4500 * 3) + 1500 + 850 = 13500 + 1500 + 850 = 15850 MZN
-      expect(authoritativeStayTotal).toBe(15850);
-      expect(authoritativeStayTotal).not.toBe(100);
+      // Expected: (4500 * 3) + 1500 + 850 + (600 * 3) = 13500 + 1500 + 850 + 1800 = 17650 MZN
+      expect(breakdown.totalPayable).toBe(17650);
+      expect(breakdown.totalPayable).not.toBe(100);
+
+      // When host configures zero optional fees, no hardcoded 1200 or 850 fees are added
+      const noFeeBreakdown = calculateCustomerStayPriceBreakdown({
+        nightlyRate: 4500,
+        nights: 3,
+        listing: {},
+      });
+      expect(noFeeBreakdown.cleaningFee).toBe(0);
+      expect(noFeeBreakdown.serviceFee).toBe(0);
+      expect(noFeeBreakdown.bedAndBreakfastFee).toBe(0);
+      expect(noFeeBreakdown.totalPayable).toBe(13500);
     });
   });
 
@@ -233,12 +234,14 @@ describe('Booking Reservation Security & Integrity Tests (Prompt 30)', () => {
       let errorThrown: any = null;
 
       try {
+        const startDate = addDaysToIsoDate(getTodayInMaputoIso(), 10);
+        const endDate = addDaysToIsoDate(startDate, 2);
         await reserveStayInventory({
           listingId: 'list_villa_inhambane',
           listingTitle: 'Ocean Villa Inhambane',
           hostId: 'host_villa_owner',
-          startDate: '2026-11-20',
-          endDate: '2026-11-22',
+          startDate,
+          endDate,
           nights: 2,
           adults: 2,
           children: 0,

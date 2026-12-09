@@ -20,6 +20,17 @@ import {
   CancellationReasonType 
 } from '../types/cancellationPolicy';
 import { isShowcaseListingId } from '../data/mockListings';
+import {
+  getConfiguredMinNights,
+  parseIsoDateToUtcMs,
+  validateStayMinimumDuration,
+  validateBookingDateRange,
+} from '../utils/minimumStay';
+import {
+  calculateCustomerExperiencePriceBreakdown,
+  calculateCustomerStayPriceBreakdown,
+  sanitizeCancellationSettlementForCustomer,
+} from '../utils/listingFees';
 
 export const HOLD_DURATION_MS = 15 * 60 * 1000; // 15 minutes
 
@@ -342,6 +353,8 @@ export interface ReserveExperienceParams {
   idempotencyKey?: string;
   pickupRequested?: boolean;
   pickupNotes?: string;
+  includeSingleSupplement?: boolean;
+  days?: number;
   status?: string;
   isHostSuspended?: boolean;
   isCustomerSuspended?: boolean;
@@ -368,6 +381,12 @@ export interface ReserveStayParams {
   status?: string;
   isHostSuspended?: boolean;
   isCustomerSuspended?: boolean;
+  /** Test-only minimum stay override for reserveStayInventoryInMemory; Firestore reservations always read listing.minNights. */
+  minNights?: number | null;
+  /** Test-only availability window overrides for reserveStayInventoryInMemory; Firestore reservations always read listing fields. */
+  availableFrom?: string | null;
+  availableTo?: string | null;
+  hasConfiguredBookingWindow?: boolean | null;
 }
 
 /**
@@ -541,34 +560,25 @@ export async function reserveExperienceInventory(params: ReserveExperienceParams
         );
       }
 
-      // Authoritative pricing calculation strictly from trusted database activity record
-      const effectiveAdultPrice = (act.specialOffer?.enabled && act.specialOffer.specialPrice && Number(act.specialOffer.specialPrice) > 0)
-        ? Number(act.specialOffer.specialPrice)
-        : Number(act.priceAdult || 0);
-
-      const effectiveChildPrice = act.priceChild !== undefined
-        ? Number(act.priceChild)
-        : Math.round(effectiveAdultPrice * 0.6);
-
+      // Authoritative pricing calculation strictly from trusted database activity/transport/package record
       const adultsCount = Math.max(0, Number(params.adults !== undefined ? params.adults : requestedSeats));
       const childrenCount = Math.max(0, Number(params.children !== undefined ? params.children : 0));
-
-      let baseTotal = 0;
       const actPricingType = act.pricingType || params.pricingType || 'per_person';
 
-      if (actPricingType === 'per_person') {
-        baseTotal = (effectiveAdultPrice * adultsCount) + (effectiveChildPrice * childrenCount);
-      } else if (actPricingType === 'per_group') {
-        baseTotal = Number(act.priceGroup || effectiveAdultPrice);
-      } else {
-        baseTotal = Number(act.pricePerBooking || effectiveAdultPrice);
-      }
+      const expBreakdown = calculateCustomerExperiencePriceBreakdown({
+        offering: {
+          ...act,
+          pricingType: actPricingType,
+        },
+        adults: adultsCount,
+        children: childrenCount,
+        totalGuests: requestedSeats,
+        pickupRequested: params.pickupRequested,
+        includeSingleSupplement: params.includeSingleSupplement,
+        days: params.days,
+      });
 
-      const pickupCost = (params.pickupRequested && act.pickup?.offered && act.pickup?.fee)
-        ? Number(act.pickup.fee)
-        : 0;
-
-      const authoritativeTotalMzn = Math.max(1, Math.round(baseTotal + pickupCost));
+      const authoritativeTotalMzn = expBreakdown.totalPayable;
 
       const newBooking = {
         id: bookingId,
@@ -586,6 +596,13 @@ export async function reserveExperienceInventory(params: ReserveExperienceParams
         customerName: params.customerName,
         customerEmail: params.customerEmail,
         customerPhone: params.customerPhone,
+        baseRateTotal: expBreakdown.baseTotal,
+        pickupFee: expBreakdown.pickupFee,
+        singleSupplementFee: expBreakdown.singleSupplementFee,
+        partnerServiceFee: expBreakdown.partnerServiceFee,
+        ...(expBreakdown.partnerServiceFee > 0 && expBreakdown.partnerServiceFeeBasis
+          ? { partnerServiceFeeBasis: expBreakdown.partnerServiceFeeBasis }
+          : {}),
         totalMzn: authoritativeTotalMzn,
         currency: 'MZN',
         pricingType: actPricingType,
@@ -685,6 +702,30 @@ export function reserveStayInventoryInMemory(
 
   if (params.status && params.status !== 'published') {
     throw new InventoryError(400, `Booking unavailable: Property '${params.listingId}' is not published (status: ${params.status}).`);
+  }
+
+  if (nightsList.length === 0) {
+    throw new InventoryError(400, 'Stay must be for at least one night.');
+  }
+
+  const dateValidation = validateBookingDateRange({
+    checkInDate: params.startDate,
+    checkOutDate: params.endDate,
+    minNights: params.minNights,
+    availableFrom: params.availableFrom,
+    availableTo: params.availableTo,
+    hasConfiguredBookingWindow: params.hasConfiguredBookingWindow,
+  });
+  if (!dateValidation.valid) {
+    throw new InventoryError(400, dateValidation.error || 'Invalid stay booking dates.');
+  }
+
+  const configuredMinNights = getConfiguredMinNights(params.minNights);
+  if (configuredMinNights !== null && nightsList.length < configuredMinNights) {
+    throw new InventoryError(
+      400,
+      `Minimum stay requirement not met: This property requires at least ${configuredMinNights} ${configuredMinNights === 1 ? 'night' : 'nights'} (selected ${nightsList.length} ${nightsList.length === 1 ? 'night' : 'nights'}).`
+    );
   }
 
   const mozbookUnits = 5; // Authoritative default stay unit allocation limit
@@ -831,12 +872,24 @@ export async function reserveStayInventory(params: ReserveStayParams) {
   const nowIso = new Date(now).toISOString();
   const holdExpiresAtIso = new Date(now + HOLD_DURATION_MS).toISOString();
 
-  // Compute all night dates
+  // Compute all night dates in UTC
   const nightsList: string[] = [];
-  const start = new Date(params.startDate);
-  const end = new Date(params.endDate);
-  for (let d = new Date(start); d < end; d.setDate(d.getDate() + 1)) {
-    nightsList.push(d.toISOString().split('T')[0]);
+  const startMs = parseIsoDateToUtcMs(params.startDate);
+  const endMs = parseIsoDateToUtcMs(params.endDate);
+  if (startMs !== null && endMs !== null && endMs > startMs) {
+    const MS_PER_DAY = 24 * 60 * 60 * 1000;
+    for (let ms = startMs; ms < endMs; ms += MS_PER_DAY) {
+      nightsList.push(new Date(ms).toISOString().split('T')[0]);
+    }
+  }
+
+  const preDateValidation = validateBookingDateRange({
+    checkInDate: params.startDate,
+    checkOutDate: params.endDate,
+    minNights: null,
+  });
+  if (!preDateValidation.valid) {
+    throw new InventoryError(400, preDateValidation.error || 'Invalid stay booking dates.');
   }
 
   if (nightsList.length === 0) {
@@ -925,6 +978,19 @@ export async function reserveStayInventory(params: ReserveStayParams) {
         throw new InventoryError(400, `Booking unavailable: Property '${params.listingId}' is not published (status: ${listing.status}).`);
       }
 
+      // Enforce authoritative Africa/Maputo date validity, configured availability window, and host-configured minimum stay duration
+      const stayValidation = validateBookingDateRange({
+        checkInDate: params.startDate,
+        checkOutDate: params.endDate,
+        minNights: listing.minNights,
+        availableFrom: listing.availableFrom,
+        availableTo: listing.availableTo,
+        hasConfiguredBookingWindow: listing.hasConfiguredBookingWindow,
+      });
+      if (!stayValidation.valid) {
+        throw new InventoryError(400, stayValidation.error || 'Booking date validation failed.');
+      }
+
       // Enforce both customer and host suspension checks authoritatively
       await assertCustomerNotSuspended(params.customerUserId, adminDb, transaction);
       const hostId = listing.hostId || params.hostId;
@@ -999,9 +1065,20 @@ export async function reserveStayInventory(params: ReserveStayParams) {
       const stayNights = nightsList.length;
       const hasDeal = Boolean(listing.specialOffer?.enabled && listing.specialOffer.specialPrice && Number(listing.specialOffer.specialPrice) > 0);
       const effectiveNightlyRate = hasDeal ? Number(listing.specialOffer.specialPrice) : Number(listing.price || 0);
-      const cleaningFee = Number(listing.cleaningFee !== undefined ? listing.cleaningFee : 1200);
-      const serviceFee = Number(listing.serviceFee !== undefined ? listing.serviceFee : 850);
-      const authoritativeTotalAmount = Math.max(1, Math.round((effectiveNightlyRate * stayNights) + cleaningFee + serviceFee));
+      const stayBreakdown = calculateCustomerStayPriceBreakdown({
+        nightlyRate: effectiveNightlyRate,
+        nights: stayNights,
+        adults: params.adults,
+        children: params.children,
+        listing,
+      });
+      const cleaningFee = stayBreakdown.cleaningFee;
+      const serviceFee = stayBreakdown.serviceFee;
+      const bedAndBreakfastPerNight = stayBreakdown.bedAndBreakfastPerNight;
+      const bedAndBreakfastGuestBasis = stayBreakdown.bedAndBreakfastGuestBasis;
+      const bedAndBreakfastEligibleGuests = stayBreakdown.bedAndBreakfastEligibleGuests;
+      const bedAndBreakfastFee = stayBreakdown.bedAndBreakfastFee;
+      const authoritativeTotalAmount = stayBreakdown.totalPayable;
 
       const newBooking = {
         id: bookingId,
@@ -1024,6 +1101,10 @@ export async function reserveStayInventory(params: ReserveStayParams) {
         customerPhone: params.customerPhone,
         cleaningFee,
         serviceFee,
+        bedAndBreakfastPerNight,
+        bedAndBreakfastGuestBasis,
+        bedAndBreakfastEligibleGuests,
+        bedAndBreakfastFee,
         totalAmount: authoritativeTotalAmount,
         currency: 'MZN',
         accommodationId: params.accommodationId || null,
@@ -1601,18 +1682,22 @@ export async function cancelBookingWithOperatorAccountability(params: CancelBook
   let debitRecord: OperatorInventoryDebit | null = null;
   let refundResult: any = null;
 
-  // 1. Authoritative cancellation update
+  // 1. Authoritative customer-safe cancellation update (never expose 15%/85% commission splits or internal debits on booking doc)
+  const customerSafeSettlement = sanitizeCancellationSettlementForCustomer(settlement);
   const updates: Record<string, any> = {
     status: 'cancelled',
     cancellationInitiator: initiator,
     cancellationReason: reason,
     operatorFailureNotes: params.notes || '',
-    cancellationSettlement: settlement,
+    cancellationSettlement: customerSafeSettlement,
     customerProtectionRefundMzn: settlement.customerRefundMzn,
     refundEntitlementStatus: settlement.customerRefundMzn > 0 ? 'entitled' : 'none',
     updatedAt: now,
     updatedAtServer: AdminFieldValue.serverTimestamp()
   };
+
+  let operatorDebitId: string | null = null;
+  let inventoryFailureDebitMzn = 0;
 
   // 2. Handle Operator Accountability Debit (15% penalty on inventory failure or provider default)
   if (settlement.operatorAccountabilityDebitMzn > 0) {
@@ -1637,9 +1722,22 @@ export async function cancelBookingWithOperatorAccountability(params: CancelBook
 
     // Privileged write to operator_inventory_debits
     await adminDb.collection('operator_inventory_debits').doc(debitId).set(debitRecord);
-    updates.operatorDebitId = debitId;
-    updates.inventoryFailureDebitMzn = debitAmountMzn;
+    operatorDebitId = debitId;
+    inventoryFailureDebitMzn = debitAmountMzn;
   }
+
+  // Persist internal commission/partner settlement strictly in privileged settlement collection (readable only by host & admin)
+  await adminDb.collection('booking_financial_settlements').doc(params.bookingId).set({
+    id: params.bookingId,
+    bookingId: params.bookingId,
+    bookingRef: booking.bookingRef || '',
+    bookingCategory: params.bookingCategory,
+    hostId,
+    cancellationSettlement: settlement,
+    ...(operatorDebitId ? { operatorDebitId, inventoryFailureDebitMzn } : {}),
+    createdAt: now,
+    updatedAt: now,
+  }, { merge: true });
 
   // 3. If booking was paid and refund is entitled (> 0), initiate authoritative provider refund request
   if (booking.paymentStatus === 'paid' && settlement.customerRefundMzn > 0) {
@@ -1674,13 +1772,14 @@ export async function cancelBookingWithOperatorAccountability(params: CancelBook
     console.warn(`[Cancellation] Slot release note for ${params.bookingId}:`, slotErr);
   }
 
+  const canViewInternalFinancials = isHost || isAdmin;
   return {
     success: true,
     bookingId: params.bookingId,
     status: 'cancelled',
     cancellationReason: reason,
-    settlement,
-    debitRecord,
+    settlement: canViewInternalFinancials ? settlement : customerSafeSettlement,
+    debitRecord: canViewInternalFinancials ? debitRecord : null,
     refundResult,
     refundAmountMzn: settlement.customerRefundMzn,
     refundInitiated: Boolean(refundResult && refundResult.success)

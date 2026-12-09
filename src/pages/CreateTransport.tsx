@@ -37,6 +37,7 @@ import {
   UserPlus
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import PartnerAuthGate from '../components/PartnerAuthGate';
 import { 
   TransportCategory, 
   CONTROLLED_TRANSPORT_CATEGORIES, 
@@ -86,7 +87,7 @@ const MOZAMBIQUE_HUBS = [
 export default function CreateTransport() {
   const { id } = useParams<{ id?: string }>();
   const navigate = useNavigate();
-  const { user } = useAuth();
+  const { user, loading: authLoading } = useAuth();
   const isEditing = Boolean(id);
 
   const [currentStep, setCurrentStep] = useState<number>(1);
@@ -455,6 +456,16 @@ export default function CreateTransport() {
       setSubmitting(false);
     }
   };
+
+  if (authLoading || !user) {
+    return (
+      <PartnerAuthGate
+        targetPath="/partner/transport/create"
+        title="Transport Partner Authentication Required"
+        description="Please create an account or log in to register or manage transport fleets and services on MozBook."
+      />
+    );
+  }
 
   return (
     <div className="min-h-screen bg-gray-50 pb-36 pt-6 px-4 md:px-8">

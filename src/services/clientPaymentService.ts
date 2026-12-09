@@ -13,6 +13,7 @@
 
 import { auth } from '../firebase';
 import { PaySuitePaymentMethod } from '../types/payment';
+import { BedAndBreakfastGuestBasis, PartnerServiceFeeBasis } from '../utils/listingFees';
 
 export interface CreatePaymentIntentRequest {
   bookingId: string;
@@ -40,6 +41,7 @@ export interface AuthoritativeBookingStatusResponse {
     id: string;
     bookingRef: string;
     bookingCategory: 'stay' | 'activity' | 'trip';
+    hostId?: string;
     status: 'pending' | 'confirmed' | 'cancelled' | string;
     paymentStatus: 'unpaid' | 'paid' | 'failed' | string;
     fulfillmentStatus: 'unfulfilled' | 'fulfilled' | string;
@@ -50,6 +52,15 @@ export interface AuthoritativeBookingStatusResponse {
     startDate: string;
     endDate: string;
     nights?: number;
+    nightlyRate?: number;
+    cleaningFee?: number;
+    serviceFee?: number;
+    bedAndBreakfastPerNight?: number;
+    bedAndBreakfastGuestBasis?: BedAndBreakfastGuestBasis;
+    bedAndBreakfastEligibleGuests?: number;
+    bedAndBreakfastFee?: number;
+    partnerServiceFee?: number;
+    partnerServiceFeeBasis?: PartnerServiceFeeBasis;
     totalGuests: number;
     adults?: number;
     children?: number;

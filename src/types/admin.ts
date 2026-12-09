@@ -103,7 +103,11 @@ export interface AdminProperty {
   images: string[];
   labeledImages?: { url: string; label?: string }[];
   coordinates?: { lat: number; lng: number };
-  minNights?: number;
+  minNights?: number | null;
+  availableFrom?: string | null;
+  availableTo?: string | null;
+  dates?: string | null;
+  hasConfiguredBookingWindow?: boolean;
   maxGuests?: number;
   bedrooms?: number;
   beds?: number;

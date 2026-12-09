@@ -22,6 +22,7 @@ import {
 import { useSearch } from '../context/SearchContext';
 import { permissionService } from '../services/permissionService';
 import PermissionPromptModal from './PermissionPromptModal';
+import { addDaysToIsoDate, getTodayInMaputoIso } from '../utils/minimumStay';
 
 const MOZAMBIQUE_REGIONS = [
   {
@@ -194,7 +195,14 @@ export default function SearchModal() {
     setActiveTab('who');
   };
 
-  const todayStr = new Date().toISOString().split('T')[0];
+  const todayStr = getTodayInMaputoIso();
+  const minCheckOutStr = filters.checkIn ? addDaysToIsoDate(filters.checkIn, 1) : addDaysToIsoDate(todayStr, 1);
+  const dateValidationError =
+    (filters.checkIn && filters.checkIn < todayStr)
+      ? `Check-in date cannot be earlier than today (${todayStr} in Mozambique).`
+      : (filters.checkIn && filters.checkOut && filters.checkOut <= filters.checkIn)
+      ? 'Check-out date must be after check-in date.'
+      : null;
 
   return (
     <div className="fixed inset-0 z-50 overflow-y-auto bg-black/50 backdrop-blur-xs flex items-start justify-center pt-4 md:pt-14 px-3 sm:px-4 pb-12 animate-fade-in">
@@ -485,7 +493,13 @@ export default function SearchModal() {
                       min={todayStr}
                       value={filters.checkIn}
                       onChange={(e) => {
-                        updateFilters({ checkIn: e.target.value, datePreset: '' });
+                        const nextIn = e.target.value;
+                        const clearInvalidOut = filters.checkOut && nextIn && filters.checkOut <= nextIn;
+                        updateFilters({
+                          checkIn: nextIn,
+                          ...(clearInvalidOut ? { checkOut: '' } : {}),
+                          datePreset: ''
+                        });
                       }}
                       className="w-full px-3.5 py-2.5 bg-white border border-gray-300 rounded-xl text-sm font-medium text-gray-800 focus:outline-none focus:ring-2 focus:ring-[#009A60] focus:border-[#009A60]"
                     />
@@ -497,7 +511,7 @@ export default function SearchModal() {
                     </label>
                     <input
                       type="date"
-                      min={filters.checkIn || todayStr}
+                      min={minCheckOutStr}
                       value={filters.checkOut}
                       onChange={(e) => {
                         updateFilters({ checkOut: e.target.value, datePreset: '' });
@@ -507,8 +521,14 @@ export default function SearchModal() {
                   </div>
                 </div>
 
+                {dateValidationError && (
+                  <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-xl text-xs font-medium text-amber-900">
+                    {dateValidationError}
+                  </div>
+                )}
+
                 <p className="text-[11px] text-gray-500">
-                  Tip: Many coastal residences in Mozambique have minimum night stays (e.g. 2 nights) during holiday seasons.
+                  Tip: Many coastal residences in Mozambique have minimum night stays set by the property host. Leaving dates blank lets you select dates directly on any property page.
                 </p>
               </div>
             </div>

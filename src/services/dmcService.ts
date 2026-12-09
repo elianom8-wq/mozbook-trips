@@ -24,6 +24,7 @@ import {
 } from '../types/dmc';
 import { calculateCommission, MOZBOOK_COMMISSION_PERCENT, PARTNER_SHARE_PERCENT } from '../config/platformCommission';
 import { sanitizeFirestorePayload, checkHostVerificationStatus } from './listingService';
+import { stripInternalFinancialFields } from '../utils/listingFees';
 
 // Collections
 const VERIFICATIONS_COLLECTION = 'verifications';
@@ -440,11 +441,12 @@ export async function createTravelPackage(
   }
 
   const now = new Date().toISOString();
-  const firestorePayload = sanitizeFirestorePayload({
-    ...packageData,
-    hostId,
-    status: targetStatus,
-    isHostVerified: verifStatus.isVerified,
+  const firestorePayload = sanitizeFirestorePayload(
+    stripInternalFinancialFields({
+      ...packageData,
+      hostId,
+      status: targetStatus,
+      isHostVerified: verifStatus.isVerified,
     type: 'dmc_package',
     city: packageData.primaryDestination || (packageData.destinations && packageData.destinations[0]) || 'Mozambique',
     priceAdult: packageData.pricePerPersonMzn,
@@ -461,7 +463,8 @@ export async function createTravelPackage(
     specificDates: packageData.departureDates || [],
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp()
-  });
+    })
+  );
 
   let packageId = 'pkg_' + Date.now();
   let effectiveStatus = targetStatus;
@@ -531,7 +534,7 @@ export async function updateTravelPackage(
       if (updates.departureDates !== undefined) {
         firestoreUpdates.specificDates = updates.departureDates;
       }
-      await updateDoc(docRef, firestoreUpdates);
+      await updateDoc(docRef, sanitizeFirestorePayload(stripInternalFinancialFields(firestoreUpdates)));
     }
     return true;
   } catch (err) {

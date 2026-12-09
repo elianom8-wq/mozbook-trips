@@ -21,6 +21,11 @@ import {
   CancellationTierId, 
   calculateCancellationDeadline 
 } from '../types/cancellationPolicy';
+import {
+  BedAndBreakfastGuestBasis,
+  PARTNER_SERVICE_FEE_BASIS_LABELS,
+  PartnerServiceFeeBasis,
+} from '../utils/listingFees';
 
 export interface CheckoutModalBooking {
   id: string;
@@ -33,6 +38,18 @@ export interface CheckoutModalBooking {
   startDate: string;
   endDate?: string;
   nights?: number;
+  nightlyRate?: number;
+  cleaningFee?: number;
+  serviceFee?: number;
+  bedAndBreakfastPerNight?: number;
+  bedAndBreakfastGuestBasis?: BedAndBreakfastGuestBasis;
+  bedAndBreakfastEligibleGuests?: number;
+  bedAndBreakfastFee?: number;
+  baseRateTotal?: number;
+  pickupFee?: number;
+  singleSupplementFee?: number;
+  partnerServiceFee?: number;
+  partnerServiceFeeBasis?: PartnerServiceFeeBasis;
   totalGuests: number;
   adults: number;
   children?: number;
@@ -303,6 +320,97 @@ export default function CheckoutSummaryModal({
               </button>
             </div>
           </div>
+
+          {/* Customer Price Breakdown (partner-configured charges only) */}
+          {((booking.cleaningFee ?? 0) > 0 ||
+            (booking.serviceFee ?? 0) > 0 ||
+            (booking.bedAndBreakfastFee ?? 0) > 0 ||
+            (booking.partnerServiceFee ?? 0) > 0 ||
+            (booking.pickupFee ?? 0) > 0 ||
+            (booking.singleSupplementFee ?? 0) > 0 ||
+            (booking.baseRateTotal ?? 0) > 0 ||
+            ((booking.nightlyRate ?? 0) > 0 && (booking.nights ?? 0) > 0)) && (
+            <div className="bg-gray-50 border border-gray-200/80 rounded-2xl p-4 space-y-1.5 text-xs text-gray-700">
+              {(booking.nightlyRate ?? 0) > 0 && (booking.nights ?? 0) > 0 && (
+                <div className="flex justify-between">
+                  <span>
+                    {booking.currency} {(booking.nightlyRate ?? 0).toLocaleString()} × {booking.nights} {booking.nights === 1 ? 'night' : 'nights'}
+                  </span>
+                  <span className="font-semibold text-gray-900 tabular-nums">
+                    {booking.currency} {((booking.nightlyRate ?? 0) * (booking.nights ?? 0)).toLocaleString()}
+                  </span>
+                </div>
+              )}
+              {(booking.baseRateTotal ?? 0) > 0 && (
+                <div className="flex justify-between">
+                  <span>Base fare / package rate</span>
+                  <span className="font-semibold text-gray-900 tabular-nums">
+                    {booking.currency} {(booking.baseRateTotal ?? 0).toLocaleString()}
+                  </span>
+                </div>
+              )}
+              {(booking.pickupFee ?? 0) > 0 && (
+                <div className="flex justify-between">
+                  <span>Hotel pickup add-on</span>
+                  <span className="font-semibold text-gray-900 tabular-nums">
+                    {booking.currency} {(booking.pickupFee ?? 0).toLocaleString()}
+                  </span>
+                </div>
+              )}
+              {(booking.singleSupplementFee ?? 0) > 0 && (
+                <div className="flex justify-between">
+                  <span>Single room supplement</span>
+                  <span className="font-semibold text-gray-900 tabular-nums">
+                    {booking.currency} {(booking.singleSupplementFee ?? 0).toLocaleString()}
+                  </span>
+                </div>
+              )}
+              {(booking.cleaningFee ?? 0) > 0 && (
+                <div className="flex justify-between">
+                  <span>Cleaning & hospitality fee (per stay)</span>
+                  <span className="font-semibold text-gray-900 tabular-nums">
+                    {booking.currency} {(booking.cleaningFee ?? 0).toLocaleString()}
+                  </span>
+                </div>
+              )}
+              {(booking.serviceFee ?? 0) > 0 && (
+                <div className="flex justify-between">
+                  <span>Additional accommodation service fee (per stay)</span>
+                  <span className="font-semibold text-gray-900 tabular-nums">
+                    {booking.currency} {(booking.serviceFee ?? 0).toLocaleString()}
+                  </span>
+                </div>
+              )}
+              {(booking.bedAndBreakfastFee ?? 0) > 0 && (
+                <div className="flex justify-between">
+                  <span>
+                    Bed & breakfast
+                    {(booking.bedAndBreakfastPerNight ?? 0) > 0 && (booking.nights ?? 0) > 0
+                      ? booking.bedAndBreakfastEligibleGuests && booking.bedAndBreakfastEligibleGuests > 0
+                        ? ` (${booking.currency} ${(booking.bedAndBreakfastPerNight ?? 0).toLocaleString()} × ${booking.bedAndBreakfastEligibleGuests} ${booking.bedAndBreakfastEligibleGuests === 1 ? 'guest' : 'guests'} × ${booking.nights} ${booking.nights === 1 ? 'night' : 'nights'})`
+                        : ` (${booking.currency} ${(booking.bedAndBreakfastPerNight ?? 0).toLocaleString()} × ${booking.nights})`
+                      : ''}
+                  </span>
+                  <span className="font-semibold text-gray-900 tabular-nums">
+                    {booking.currency} {(booking.bedAndBreakfastFee ?? 0).toLocaleString()}
+                  </span>
+                </div>
+              )}
+              {(booking.partnerServiceFee ?? 0) > 0 && (
+                <div className="flex justify-between">
+                  <span>
+                    Partner service fee
+                    {booking.partnerServiceFeeBasis && PARTNER_SERVICE_FEE_BASIS_LABELS[booking.partnerServiceFeeBasis]
+                      ? ` (${PARTNER_SERVICE_FEE_BASIS_LABELS[booking.partnerServiceFeeBasis]})`
+                      : ''}
+                  </span>
+                  <span className="font-semibold text-gray-900 tabular-nums">
+                    {booking.currency} {(booking.partnerServiceFee ?? 0).toLocaleString()}
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Amount Due Display */}
           <div className="bg-[#e6f7f0] border border-emerald-200 rounded-2xl p-4 flex items-center justify-between">

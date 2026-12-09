@@ -17,6 +17,10 @@ import {
 import { db, auth } from '../firebase';
 import { MOCK_LISTINGS } from '../data/mockListings';
 import {
+  BedAndBreakfastGuestBasis,
+  stripInternalFinancialFields,
+} from '../utils/listingFees';
+import {
   CanonicalAccommodationTypeId,
   OperatingModelId,
   SettingId,
@@ -269,7 +273,11 @@ export interface Listing {
   location: string;
   residenceType?: ResidenceType;
   price: number;
-  minNights?: number;
+  cleaningFee?: number | null;
+  serviceFee?: number | null;
+  bedAndBreakfastFee?: number | null;
+  bedAndBreakfastGuestBasis?: BedAndBreakfastGuestBasis | null;
+  minNights?: number | null;
   maxGuests?: number;
   bedrooms?: number;
   beds?: number;
@@ -297,9 +305,10 @@ export interface Listing {
   hasGpsLocation?: boolean;
   hasPhysicalAddress?: boolean;
   pinSource?: 'gps' | 'map_pin' | 'search' | 'default';
-  availableFrom?: string;
-  availableTo?: string;
-  dates?: string;
+  availableFrom?: string | null;
+  availableTo?: string | null;
+  dates?: string | null;
+  hasConfiguredBookingWindow?: boolean;
   coordinates?: {
     lat: number;
     lng: number;
@@ -521,13 +530,15 @@ export const createListing = async (listing: Omit<Listing, 'id' | 'createdAt'>) 
       }
     }
 
-    const payload = sanitizeFirestorePayload({
-      ...listing,
-      hostId: hostId || listing.hostId,
-      status: targetStatus,
-      isHostVerified,
-      createdAt: serverTimestamp(),
-    });
+    const payload = sanitizeFirestorePayload(
+      stripInternalFinancialFields({
+        ...listing,
+        hostId: hostId || listing.hostId,
+        status: targetStatus,
+        isHostVerified,
+        createdAt: serverTimestamp(),
+      })
+    );
     const docRef = await addDoc(collection(db, path), payload);
     return docRef.id;
   } catch (error) {
@@ -539,7 +550,41 @@ export const createListing = async (listing: Omit<Listing, 'id' | 'createdAt'>) 
 export const updateListing = async (id: string, updates: Partial<Listing>) => {
   const path = `${COLLECTION}/${id}`;
   try {
-    // If attempting to publish, enforce that host is verified
+    // 1. Authoritative backend endpoint enforces strict listing ownership (hostId === user.uid)
+    if (auth.currentUser && typeof fetch !== 'undefined' && typeof (auth.currentUser as any).getIdToken === 'function') {
+      try {
+        const idToken = await auth.currentUser.getIdToken();
+        if (idToken) {
+          const res = await fetch(`/api/listings/${id}`, {
+            method: 'PATCH',
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': `Bearer ${idToken}`
+            },
+            body: JSON.stringify(updates)
+          });
+
+          if (res.ok) {
+            return true;
+          }
+
+          if (res.status >= 400 && res.status < 500) {
+            const errJson = await res.json().catch(() => ({}));
+            throw new Error(errJson.error || `Listing update rejected (HTTP ${res.status})`);
+          }
+        }
+      } catch (apiErr: any) {
+        if (apiErr?.message && apiErr.message.includes('Listing update rejected')) {
+          throw apiErr;
+        }
+        if (apiErr?.message && (apiErr.message.includes('Forbidden') || apiErr.message.includes('Invalid') || apiErr.message.includes('Minimum'))) {
+          throw apiErr;
+        }
+        // Network/server unavailable (e.g. offline unit tests): continue to Firestore client update where rules enforce ownership
+      }
+    }
+
+    // 2. Client Firestore update (protected by firestore.rules strict hostId ownership)
     if (updates.status === 'published') {
       const hostId = updates.hostId || auth.currentUser?.uid;
       if (hostId) {
@@ -550,10 +595,12 @@ export const updateListing = async (id: string, updates: Partial<Listing>) => {
       }
     }
 
-    const payload = sanitizeFirestorePayload({
-      ...updates,
-      updatedAt: serverTimestamp(),
-    });
+    const payload = sanitizeFirestorePayload(
+      stripInternalFinancialFields({
+        ...updates,
+        updatedAt: serverTimestamp(),
+      })
+    );
     await updateDoc(doc(db, COLLECTION, id), payload);
     return true;
   } catch (error) {

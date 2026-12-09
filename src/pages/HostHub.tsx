@@ -19,9 +19,20 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import MozBookLogo from '../components/MozBookLogo';
+import PartnerAuthGate from '../components/PartnerAuthGate';
 
 export default function HostHub() {
-  const { user, login } = useAuth();
+  const { user, loading: authLoading } = useAuth();
+
+  if (authLoading || !user) {
+    return (
+      <PartnerAuthGate
+        targetPath="/host"
+        title="Partner & Host Portal"
+        description="Please create an account or log in to access MozBook partner onboarding, properties, and experience management."
+      />
+    );
+  }
 
   return (
     <div className="min-h-screen bg-gradient-to-b from-gray-50 via-white to-gray-50 pb-28 pt-8 px-4 md:px-8">

@@ -1,4 +1,5 @@
 import { BookingStatus, PaymentStatus, FulfillmentStatus } from './payment';
+import { BedAndBreakfastGuestBasis } from '../utils/listingFees';
 
 /**
  * Stay / Property Booking Record
@@ -46,6 +47,10 @@ export interface Booking {
   /** Fees and total pricing in MZN */
   cleaningFee: number;
   serviceFee: number;
+  bedAndBreakfastPerNight?: number;
+  bedAndBreakfastGuestBasis?: BedAndBreakfastGuestBasis;
+  bedAndBreakfastEligibleGuests?: number;
+  bedAndBreakfastFee?: number;
   totalAmount: number; // Required by firestore.rules isValidBooking
   currency: 'MZN';
 

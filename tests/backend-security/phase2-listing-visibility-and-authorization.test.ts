@@ -90,21 +90,19 @@ function evaluateListingsUpdateRule(
   const isAuth = context.auth != null;
   if (!isAuth) return { allowed: false, reason: 'Unauthenticated' };
 
-  const isMasterAdmin = (
-    context.auth?.token?.email === 'mozbookinfo@gmail.com' &&
-    context.auth?.token?.email_verified === true
-  );
-  const isSubAdmin = context.auth?.token?.role === 'admin';
-  const isAdmin = isMasterAdmin || isSubAdmin;
-
-  if (isAdmin) return { allowed: true };
-
-  // Host updating own listing
-  if (resource.data.hostId === context.auth?.uid && requestResource.data.hostId === context.auth?.uid) {
-    return { allowed: true };
+  // Strict host ownership only for client-side /listings writes (admins use /api/admin/listings/:id)
+  if (resource.data.hostId !== context.auth?.uid || requestResource.data.hostId !== context.auth?.uid) {
+    return { allowed: false, reason: 'Client listing edits are strictly restricted to listing owner (hostId)' };
   }
 
-  return { allowed: false, reason: 'Host cannot modify foreign listing' };
+  // (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['isHostVerified']))
+  const prevHasField = Object.prototype.hasOwnProperty.call(resource.data, 'isHostVerified');
+  const nextHasField = Object.prototype.hasOwnProperty.call(requestResource.data, 'isHostVerified');
+  if (prevHasField !== nextHasField || resource.data.isHostVerified !== requestResource.data.isHostVerified) {
+    return { allowed: false, reason: 'Missing or insufficient permissions: isHostVerified cannot be modified via client Firestore writes' };
+  }
+
+  return { allowed: true };
 }
 
 function evaluateSpecialOffersCreateRule(
@@ -114,13 +112,6 @@ function evaluateSpecialOffersCreateRule(
 ): { allowed: boolean; reason?: string } {
   const isAuth = context.auth != null;
   if (!isAuth) return { allowed: false, reason: 'Unauthenticated' };
-
-  const isMasterAdmin = (
-    context.auth?.token?.email === 'mozbookinfo@gmail.com' &&
-    context.auth?.token?.email_verified === true
-  );
-  const isSubAdmin = context.auth?.token?.role === 'admin';
-  const isAdmin = isMasterAdmin || isSubAdmin;
 
   if (requestResource.data.hostId !== context.auth?.uid) {
     return { allowed: false, reason: 'hostId must match authenticated user' };
@@ -136,7 +127,7 @@ function evaluateSpecialOffersCreateRule(
     return { allowed: false, reason: 'Referenced parent listing does not exist' };
   }
 
-  if (parentListing.data.hostId !== context.auth?.uid && !isAdmin) {
+  if (parentListing.data.hostId !== context.auth?.uid) {
     return { allowed: false, reason: 'Host does not own referenced parent listing' };
   }
 
@@ -150,15 +141,6 @@ function evaluateSpecialOffersUpdateRule(
 ): { allowed: boolean; reason?: string } {
   const isAuth = context.auth != null;
   if (!isAuth) return { allowed: false, reason: 'Unauthenticated' };
-
-  const isMasterAdmin = (
-    context.auth?.token?.email === 'mozbookinfo@gmail.com' &&
-    context.auth?.token?.email_verified === true
-  );
-  const isSubAdmin = context.auth?.token?.role === 'admin';
-  const isAdmin = isMasterAdmin || isSubAdmin;
-
-  if (isAdmin) return { allowed: true };
 
   if (resource.data.hostId !== context.auth?.uid) {
     return { allowed: false, reason: 'Requester does not own this special offer' };
@@ -324,12 +306,12 @@ describe('MozBook — Phase 2: Listing Visibility & Host Authorization Remediati
       expect(res.allowed).toBe(true);
     });
 
-    it('Case 17: Admin can update any listing', () => {
+    it('Case 17: Non-owner Admin is blocked from client-side host listing write (must use Admin Console API)', () => {
       const updated: FirestoreDocument = {
         data: { ...draftListing.data, status: 'published' }
       };
       const res = evaluateListingsUpdateRule(adminContext, draftListing, updated);
-      expect(res.allowed).toBe(true);
+      expect(res.allowed).toBe(false);
     });
   });
 
@@ -452,16 +434,17 @@ describe('MozBook — Phase 2: Listing Visibility & Host Authorization Remediati
       expect(isOwnerOrAdmin).toBe(true);
     });
 
-    it('Case 25: ListingDetails button condition isOwnerOrAdmin shows button for platform admin', () => {
+    it('Case 25: ListingDetails strict isListingOwner hides host edit button from non-owner platform admin', () => {
       const currentAdminUser = { uid: 'admin_user_001' };
       const listingHostId = 'original_host_123';
       const isAdminUser = true;
 
-      const isOwnerOrAdmin = Boolean(
-        (currentAdminUser && listingHostId && currentAdminUser.uid === listingHostId) ||
-        isAdminUser
+      const isListingOwner = Boolean(
+        currentAdminUser && listingHostId && currentAdminUser.uid === listingHostId
       );
-      expect(isOwnerOrAdmin).toBe(true);
+      const showAdminConsoleLink = Boolean(isAdminUser && !isListingOwner);
+      expect(isListingOwner).toBe(false);
+      expect(showAdminConsoleLink).toBe(true);
     });
 
     it('Case 26: In-memory MOCK_LISTINGS are preserved and not empty', () => {
@@ -514,6 +497,127 @@ describe('MozBook — Phase 2: Listing Visibility & Host Authorization Remediati
         expect(cloudBuildContent).not.toMatch(/^\s*images:/m);
         expect(cloudBuildContent).not.toContain('gcr.io/$PROJECT_ID/mozbook-trips');
       }
+    });
+
+    it('Case 30: firestore.rules blocks listing owner from modifying isHostVerified via direct client SDK writes', () => {
+      const rulesPath = path.resolve(process.cwd(), 'firestore.rules');
+      const rulesContent = fs.readFileSync(rulesPath, 'utf8');
+      const listingsBlock = rulesContent.match(/match \/listings\/\{listingId\}\s*\{[\s\S]*?\n    \}/)?.[0] || '';
+
+      expect(listingsBlock).toContain("affectedKeys().hasAny(['isHostVerified'])");
+
+      const ownerListing: FirestoreDocument = {
+        data: { ...publishedListing.data, isHostVerified: false },
+      };
+
+      const selfVerifyAttempt: FirestoreDocument = {
+        data: { ...ownerListing.data, isHostVerified: true },
+      };
+      const resPromote = evaluateListingsUpdateRule(hostAContext, ownerListing, selfVerifyAttempt);
+      expect(resPromote.allowed).toBe(false);
+      expect(resPromote.reason).toContain('isHostVerified');
+
+      const verifiedOwnerListing: FirestoreDocument = {
+        data: { ...publishedListing.data, isHostVerified: true },
+      };
+      const selfDemoteAttempt: FirestoreDocument = {
+        data: { ...verifiedOwnerListing.data, isHostVerified: false },
+      };
+      const resDemote = evaluateListingsUpdateRule(hostAContext, verifiedOwnerListing, selfDemoteAttempt);
+      expect(resDemote.allowed).toBe(false);
+    });
+
+    it('Case 31: listing owner can still update permitted fields in Firestore when isHostVerified is unchanged', () => {
+      const ownerListing: FirestoreDocument = {
+        data: { ...publishedListing.data, isHostVerified: true },
+      };
+      const permittedEdit: FirestoreDocument = {
+        data: { ...ownerListing.data, title: 'Tofo Oceanfront Villa — Renovated', price: 7200 },
+      };
+
+      const res = evaluateListingsUpdateRule(hostAContext, ownerListing, permittedEdit);
+      expect(res.allowed).toBe(true);
+    });
+
+    it('Case 32: non-owner cannot update another user listing directly via Firestore', () => {
+      const ownerListing: FirestoreDocument = {
+        data: { ...publishedListing.data, isHostVerified: true },
+      };
+      const nonOwnerEdit: FirestoreDocument = {
+        data: { ...ownerListing.data, title: 'Unauthorized Foreign Edit' },
+      };
+
+      expect(evaluateListingsUpdateRule(hostBContext, ownerListing, nonOwnerEdit).allowed).toBe(false);
+      expect(evaluateListingsUpdateRule(adminContext, ownerListing, nonOwnerEdit).allowed).toBe(false);
+    });
+
+    it('Case 33: authorized server-side admin endpoint retains ability to update isHostVerified with audit trail', async () => {
+      const { handleAdminListingPatch } = await import('../../src/server/listingAuthorization');
+      const listingsMap = new Map<string, Record<string, any>>([
+        [
+          'list_pub_001',
+          {
+            id: 'list_pub_001',
+            hostId: 'host_user_123',
+            title: 'Tofo Oceanfront Villa',
+            price: 6500,
+            status: 'published',
+            isHostVerified: false,
+          },
+        ],
+      ]);
+      const auditLogs: any[] = [];
+      const mockAdminDb = {
+        collection: (name: string) => ({
+          doc: (docId?: string) => {
+            if (name === 'listings' && docId) {
+              return {
+                id: docId,
+                get: async () => ({
+                  exists: listingsMap.has(docId),
+                  data: () => listingsMap.get(docId),
+                }),
+                update: async (patch: Record<string, any>) => {
+                  listingsMap.set(docId, { ...listingsMap.get(docId)!, ...patch });
+                },
+              };
+            }
+            if (name === 'admin_audit_logs') {
+              const id = docId || `audit_${auditLogs.length + 1}`;
+              return {
+                id,
+                set: async (data: Record<string, any>) => {
+                  auditLogs.push({ id, data });
+                },
+              };
+            }
+            return {
+              id: docId || 'doc',
+              get: async () => ({ exists: false, data: () => undefined }),
+              set: async () => {},
+              update: async () => {},
+            };
+          },
+        }),
+      };
+
+      const adminRes = await handleAdminListingPatch({
+        listingId: 'list_pub_001',
+        updates: { isHostVerified: true, status: 'published' },
+        user: {
+          uid: 'admin_uid_001',
+          email: 'mozbookinfo@gmail.com',
+          emailVerified: true,
+        },
+        adminDb: mockAdminDb,
+      });
+
+      expect(adminRes.statusCode).toBe(200);
+      expect(adminRes.body.success).toBe(true);
+      expect(listingsMap.get('list_pub_001')?.isHostVerified).toBe(true);
+      expect(auditLogs).toHaveLength(1);
+      expect(auditLogs[0].data.action).toBe('ADMIN_UPDATE_LISTING');
+      expect(auditLogs[0].data.metadata.updatedFields).toContain('isHostVerified');
     });
   });
 });

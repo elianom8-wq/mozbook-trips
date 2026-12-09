@@ -17,6 +17,8 @@ import {
   Layers
 } from 'lucide-react';
 import MozBookLogo from '../components/MozBookLogo';
+import { useAuth } from '../context/AuthContext';
+import PartnerAuthGate from '../components/PartnerAuthGate';
 
 export type PartnerCategoryKey = 
   | 'accommodation'
@@ -90,6 +92,7 @@ export const PARTNER_CATEGORIES: PartnerCategoryOption[] = [
 ];
 
 export default function PartnerCategorySelection() {
+  const { user, loading: authLoading } = useAuth();
   const navigate = useNavigate();
   const [selectedKeys, setSelectedKeys] = useState<PartnerCategoryKey[]>([]);
   const [showMultiBranchModal, setShowMultiBranchModal] = useState(false);
@@ -134,6 +137,16 @@ export default function PartnerCategorySelection() {
     // Multiple categories selected -> show unified multi-branch launchpad
     setShowMultiBranchModal(true);
   };
+
+  if (authLoading || !user) {
+    return (
+      <PartnerAuthGate
+        targetPath="/partner"
+        title="Become a MozBook Partner"
+        description="Sign in or create a MozBook account to access Partner Onboarding and choose your tourism business categories."
+      />
+    );
+  }
 
   return (
     <div className="min-h-screen bg-gradient-to-b from-gray-50 via-white to-gray-50 pb-28 pt-8 px-4 md:px-8">

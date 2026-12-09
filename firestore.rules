@@ -65,11 +65,40 @@ service cloud.firestore {
              (!('role' in data) || data.role in ['guest', 'host'] || (data.role == 'admin' && isAdmin()));
     }
 
+    function isValidOptionalFee(data, field) {
+      return !(field in data) || data[field] == null || (data[field] is number && data[field] >= 0);
+    }
+
+    function isValidBedAndBreakfastGuestBasis(data) {
+      return !('bedAndBreakfastGuestBasis' in data) ||
+             data.bedAndBreakfastGuestBasis == null ||
+             data.bedAndBreakfastGuestBasis in ['adults_only', 'adults_and_children'];
+    }
+
+    function isValidOptionalPartnerServiceFeeBasis(data) {
+      return !('partnerServiceFeeBasis' in data) ||
+             data.partnerServiceFeeBasis == null ||
+             data.partnerServiceFeeBasis in ['per_person', 'per_group', 'per_booking', 'per_vehicle', 'per_day', 'per_trip'];
+    }
+
+    function hasNoInternalFinancialFields(data) {
+      return !data.keys().hasAny([
+        'commissionRate', 'commissionPercent', 'commissionAmount', 'commissionMzn',
+        'partnerShare', 'partnerShareRate', 'partnerSharePercent', 'partnerShareMzn',
+        'platformFee', 'platformFeeMzn', 'netHostEarnings', 'hostServiceFee'
+      ]);
+    }
+
     function isValidListing(data) {
       return data.keys().hasAll(['title', 'location', 'price', 'hostId']) &&
              data.title is string && data.title.size() > 0 && data.title.size() <= 150 &&
              data.location is string && data.location.size() > 0 &&
              data.price is number && data.price > 0 &&
+             isValidOptionalFee(data, 'cleaningFee') &&
+             isValidOptionalFee(data, 'serviceFee') &&
+             isValidOptionalFee(data, 'bedAndBreakfastFee') &&
+             isValidBedAndBreakfastGuestBasis(data) &&
+             hasNoInternalFinancialFields(data) &&
              data.hostId == request.auth.uid;
     }
 
@@ -134,31 +163,31 @@ service cloud.firestore {
       allow create: if isAuthenticated() &&
         !isShowcaseListingId(listingId) &&
         isValidListing(request.resource.data) &&
-        (request.resource.data.status != 'published' || isVerifiedHost(request.auth.uid) || isAdmin());
-      allow update, delete: if isAuthenticated() && (
-        (resource.data.hostId == request.auth.uid && isValidListing(request.resource.data) &&
-         (request.resource.data.status != 'published' || resource.data.status == 'published' || isVerifiedHost(request.auth.uid) || isAdmin())) ||
-        isAdmin()
-      );
+        (request.resource.data.status != 'published' || isVerifiedHost(request.auth.uid));
+      allow update: if isAuthenticated() &&
+        resource.data.hostId == request.auth.uid &&
+        request.resource.data.hostId == resource.data.hostId &&
+        isValidListing(request.resource.data) &&
+        (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['isHostVerified'])) &&
+        (request.resource.data.status != 'published' || resource.data.status == 'published' || isVerifiedHost(request.auth.uid));
+      allow delete: if isAuthenticated() &&
+        resource.data.hostId == request.auth.uid;
     }
 
     // Special Offers & Seasonal Pricing
     match /special_offers/{offerId} {
       allow read: if true; // Publicly readable for active deals
-      allow create: if isAuthenticated() && 
+      allow create: if isAuthenticated() &&
         request.resource.data.hostId == request.auth.uid &&
         request.resource.data.listingId is string &&
         exists(/databases/$(database)/documents/listings/$(request.resource.data.listingId)) &&
-        (get(/databases/$(database)/documents/listings/$(request.resource.data.listingId)).data.hostId == request.auth.uid || isAdmin());
-      allow update: if isAuthenticated() && (
-        isAdmin() ||
-        (resource.data.hostId == request.auth.uid &&
-         request.resource.data.hostId == resource.data.hostId &&
-         request.resource.data.listingId == resource.data.listingId)
-      );
-      allow delete: if isAuthenticated() && (
-        resource.data.hostId == request.auth.uid || isAdmin()
-      );
+        get(/databases/$(database)/documents/listings/$(request.resource.data.listingId)).data.hostId == request.auth.uid;
+      allow update: if isAuthenticated() &&
+        resource.data.hostId == request.auth.uid &&
+        request.resource.data.hostId == resource.data.hostId &&
+        request.resource.data.listingId == resource.data.listingId;
+      allow delete: if isAuthenticated() &&
+        resource.data.hostId == request.auth.uid;
     }
 
     // Community Places Rules (Crowdsourced nearby spots)
@@ -220,12 +249,18 @@ service cloud.firestore {
       allow create: if isAuthenticated() &&
         !isShowcaseListingId(activityId) &&
         request.resource.data.hostId == request.auth.uid &&
+        isValidOptionalFee(request.resource.data, 'partnerServiceFee') &&
+        isValidOptionalPartnerServiceFeeBasis(request.resource.data) &&
+        hasNoInternalFinancialFields(request.resource.data) &&
         (request.resource.data.status != 'published' || isVerifiedHost(request.auth.uid) || isAdmin());
       allow update: if isAuthenticated() && (
         isAdmin() ||
         request.auth.token.email == 'admin@mozbook.mz' ||
         (resource.data.hostId == request.auth.uid && 
          request.resource.data.hostId == request.auth.uid &&
+         isValidOptionalFee(request.resource.data, 'partnerServiceFee') &&
+         isValidOptionalPartnerServiceFeeBasis(request.resource.data) &&
+         hasNoInternalFinancialFields(request.resource.data) &&
          (request.resource.data.status != 'published' || resource.data.status == 'published' || isVerifiedHost(request.auth.uid) || isAdmin()))
       );
       allow delete: if isAuthenticated() && (
@@ -387,14 +422,25 @@ service cloud.firestore {
     }
 
     // Authoritative Refunds Collection (Prompt 28C - Parts 2 & 6)
+    // Restricted to Admin and Host only so internal commission/partner adjustment fields
+    // are never exposed directly to customers via Firestore reads; customers use sanitized API routes.
     match /refunds/{refundId} {
       allow read: if isAuthenticated() && (
         isAdmin() || 
-        resource.data.hostId == request.auth.uid || 
-        resource.data.requestedByUserId == request.auth.uid
+        resource.data.hostId == request.auth.uid
       );
       // Strictly created and updated via privileged server backend or admin
       allow create, update, delete: if isAdmin();
+    }
+
+    // Internal Booking Financial Settlements (15% Commission / 85% Partner Share & Operator Debits)
+    // Strictly isolated from customers; readable only by Admin or the booking's Host Partner.
+    match /booking_financial_settlements/{settlementId} {
+      allow read: if isAuthenticated() && (
+        isAdmin() ||
+        resource.data.hostId == request.auth.uid
+      );
+      allow create, update, delete: if false; // Server-authoritative via Firebase Admin SDK
     }
 
     // Atomic Inventory Slot Controls (Prompt 28C - Part 4)

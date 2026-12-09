@@ -24,6 +24,7 @@ import {
 } from '../../src/server/inventoryService';
 import { ActivityTrip } from '../../src/types/activityTrip';
 import { Listing } from '../../src/services/listingService';
+import { addDaysToIsoDate, getTodayInMaputoIso } from '../../src/utils/minimumStay';
 
 function createMockStorage() {
   let store: Record<string, string> = {};
@@ -600,12 +601,14 @@ describe('Backend-Authoritative Listing Persistence & Publication Lifecycle', ()
     })).rejects.toThrow(/not published/i);
 
     // Attempt stay reservation on a pending/draft property
+    const futureCheckIn = addDaysToIsoDate(getTodayInMaputoIso(), 10);
+    const futureCheckOut = addDaysToIsoDate(futureCheckIn, 4);
     await expect(reserveStayInventory({
       listingId: 'stay_draft_1',
       listingTitle: 'Draft Beach Chalet',
       hostId: 'host_verified_1',
-      startDate: '2026-12-01',
-      endDate: '2026-12-05',
+      startDate: futureCheckIn,
+      endDate: futureCheckOut,
       nights: 4,
       adults: 2,
       children: 0,

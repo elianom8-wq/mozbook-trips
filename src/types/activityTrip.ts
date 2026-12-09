@@ -1,3 +1,5 @@
+import { PartnerServiceFeeBasis } from '../utils/listingFees';
+
 export type ActivityTripType = 'activity' | 'trip' | 'transport' | 'dmc_package';
 
 export type ActivityTripStatus = 'draft' | 'pending' | 'published' | 'paused';
@@ -67,6 +69,8 @@ export interface ActivityTrip {
   priceGroup?: number;
   groupMaxGuests?: number;
   pricePerBooking?: number;
+  partnerServiceFee?: number | null;
+  partnerServiceFeeBasis?: PartnerServiceFeeBasis | null;
   currency: string; // 'MZN'
   specialOffer?: SpecialOfferConfig;
   images: string[];
@@ -121,6 +125,11 @@ export interface ActivityBooking {
   children: number;
   totalGuests: number;
   pricingType: PricingType;
+  baseRateTotal?: number;
+  pickupFee?: number;
+  singleSupplementFee?: number;
+  partnerServiceFee?: number;
+  partnerServiceFeeBasis?: PartnerServiceFeeBasis;
   totalMzn: number;
   pickupRequested: boolean;
   pickupNotes?: string;

@@ -14,6 +14,8 @@
  * 8. 4x4 / Safari Transfer
  */
 
+import { PartnerServiceFeeBasis } from '../utils/listingFees';
+
 export type TransportCategory =
   | 'Airport Transfer'
   | 'Intercity Transfer'
@@ -182,6 +184,8 @@ export interface TransportOffering {
 
   pricingType: TransportPricingType;
   price: number; // MZN
+  partnerServiceFee?: number | null;
+  partnerServiceFeeBasis?: PartnerServiceFeeBasis | null;
   currency: string; // 'MZN'
   included: string[];
   notIncluded: string[];

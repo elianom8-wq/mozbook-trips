@@ -3,6 +3,8 @@ import { Star, Heart, Tag } from 'lucide-react';
 import { motion } from 'motion/react';
 import { Link } from 'react-router-dom';
 import { SpecialOffer, isOfferActive } from '../services/listingService';
+import { useOptionalSearch } from '../context/SearchContext';
+import { sanitizeSearchDateRange } from '../utils/minimumStay';
 
 interface ListingCardProps {
   id: string;
@@ -29,6 +31,15 @@ const ListingCard: React.FC<ListingCardProps> = ({
   residenceType,
   specialOffer
 }) => {
+  const search = useOptionalSearch();
+  const carriedDates = sanitizeSearchDateRange({
+    checkIn: search?.filters.checkIn,
+    checkOut: search?.filters.checkOut,
+  });
+  const detailUrl = carriedDates.isExplicitValid
+    ? `/listing/${id}?checkIn=${encodeURIComponent(carriedDates.checkIn)}&checkOut=${encodeURIComponent(carriedDates.checkOut)}`
+    : `/listing/${id}`;
+
   const hasActiveDeal = isOfferActive(specialOffer);
   const offer = hasActiveDeal ? specialOffer : null;
 
@@ -39,7 +50,7 @@ const ListingCard: React.FC<ListingCardProps> = ({
       whileHover={{ y: -4 }}
       className="group cursor-pointer"
     >
-      <Link to={`/listing/${id}`}>
+      <Link to={detailUrl}>
         <div className="relative aspect-square overflow-hidden rounded-xl mb-3 bg-gray-100">
           <img 
             src={image} 

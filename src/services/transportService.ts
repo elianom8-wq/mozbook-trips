@@ -13,7 +13,8 @@ import {
 } from 'firebase/firestore';
 import { db, auth } from '../firebase';
 import { TransportOffering } from '../types/transport';
-import { checkHostVerificationStatus } from './listingService';
+import { checkHostVerificationStatus, sanitizeFirestorePayload } from './listingService';
+import { stripInternalFinancialFields } from '../utils/listingFees';
 
 const COLLECTION = 'activities_trips';
 const STORAGE_KEY_TRANSPORT = 'mozbook_transport_services';
@@ -69,12 +70,15 @@ export async function createTransportService(
   };
 
   const coll = collection(db, COLLECTION);
-  const docRef = await addDoc(coll, {
-    ...payload,
-    isHostVerified: verifStatus.isVerified,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp()
-  });
+  const firestorePayload = sanitizeFirestorePayload(
+    stripInternalFinancialFields({
+      ...payload,
+      isHostVerified: verifStatus.isVerified,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp()
+    })
+  );
+  const docRef = await addDoc(coll, firestorePayload);
 
   const newOffering: TransportOffering = {
     id: docRef.id,
@@ -100,10 +104,13 @@ export async function updateTransportService(
   }
 
   const docRef = doc(db, COLLECTION, id);
-  await updateDoc(docRef, {
-    ...updates,
-    updatedAt: serverTimestamp()
-  });
+  const sanitizedUpdates = sanitizeFirestorePayload(
+    stripInternalFinancialFields({
+      ...updates,
+      updatedAt: serverTimestamp()
+    })
+  );
+  await updateDoc(docRef, sanitizedUpdates);
 
   const now = new Date().toISOString();
   const local = getLocalTransports();
