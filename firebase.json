@@ -12,7 +12,7 @@
         "source": "/api/**",
         "run": {
           "serviceId": "mozbookings",
-          "region": "africa-south1"
+          "region": "europe-west1"
         }
       },
       {
