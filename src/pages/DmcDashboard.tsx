@@ -152,8 +152,13 @@ export default function DmcDashboard() {
   // Toggle package published status
   const handleTogglePublish = async (pkg: TravelPackage) => {
     const nextStatus = pkg.status === 'published' ? 'paused' : 'published';
-    await updateTravelPackage(pkg.id, { status: nextStatus });
-    setPackages(packages.map(p => p.id === pkg.id ? { ...p, status: nextStatus } : p));
+    try {
+      await updateTravelPackage(pkg.id, { status: nextStatus });
+      setPackages(packages.map(p => p.id === pkg.id ? { ...p, status: nextStatus } : p));
+    } catch (err: any) {
+      console.error('Failed to update travel package status:', err);
+      alert(err?.message || 'Failed to update travel package status.');
+    }
   };
 
   // Delete package

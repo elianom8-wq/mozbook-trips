@@ -19,7 +19,25 @@ import { MOCK_LISTINGS } from '../data/mockListings';
 import {
   BedAndBreakfastGuestBasis,
   stripInternalFinancialFields,
+  validateBedAndBreakfastGuestBasis,
+  validateHostFeeInput,
 } from '../utils/listingFees';
+import {
+  addDaysToIsoDate,
+  formatIsoDateCalendar,
+  getConfiguredMinNights,
+  getTodayInMaputoIso,
+  isStrictlyIsoDate,
+  parseIsoDateToUtcMs,
+} from '../utils/minimumStay';
+import {
+  evaluatePromotion,
+  getEffectiveListingOfferPrice,
+  getPromotionStatusInMaputo,
+  PromotionalOfferInput,
+  PromotionEvaluationOptions,
+  validatePromotionDraft,
+} from '../utils/pricingEngine';
 import {
   CanonicalAccommodationTypeId,
   OperatingModelId,
@@ -93,7 +111,7 @@ export type ResidenceType =
   | 'studio apartment';
 
 export type OfferType = 'percentage' | 'fixed' | 'seasonal';
-export type OfferStatus = 'scheduled' | 'active' | 'expired';
+export type OfferStatus = 'scheduled' | 'active' | 'expired' | 'invalid';
 export type RecurrenceStatus = 'none' | 'pending_review' | 'confirmed' | 'declined';
 
 export interface SpecialOffer {
@@ -120,62 +138,70 @@ export interface SpecialOffer {
   lastReviewPromptDate?: string;
   lastConfirmedAt?: string;
   declinedYears?: number[];
+  deactivatedReason?: string;
+  deactivatedAt?: string;
+  deactivatedFromPrice?: number;
+  deactivatedToPrice?: number;
 }
 
-export function getOfferStatus(startDate?: string, endDate?: string): OfferStatus {
-  if (!startDate || !endDate) return 'expired';
-  const now = new Date();
-  now.setHours(0, 0, 0, 0);
-
-  const start = new Date(startDate);
-  start.setHours(0, 0, 0, 0);
-
-  const end = new Date(endDate);
-  end.setHours(23, 59, 59, 999);
-
-  if (now < start) return 'scheduled';
-  if (now > end) return 'expired';
-  return 'active';
+export function getOfferStatus(
+  startDate?: string,
+  endDate?: string,
+  options?: PromotionEvaluationOptions
+): OfferStatus {
+  return getPromotionStatusInMaputo(startDate, endDate, options).status;
 }
 
-export function isOfferActive(offer?: SpecialOffer | null): boolean {
+export function isOfferActive(
+  offer?: PromotionalOfferInput | null,
+  regularPrice?: number,
+  options?: PromotionEvaluationOptions
+): boolean {
   if (!offer || !offer.enabled) return false;
-  return getOfferStatus(offer.startDate, offer.endDate) === 'active';
+  const refRegular =
+    typeof regularPrice === 'number'
+      ? regularPrice
+      : Number(offer.originalPrice);
+  return evaluatePromotion({
+    regularPrice: refRegular,
+    offer,
+    now: options?.now,
+    referenceTodayIso: options?.referenceTodayIso,
+  }).isActive;
 }
 
 export function formatOfferDateRange(startDate?: string, endDate?: string): string {
   if (!startDate || !endDate) return '';
-  const s = new Date(startDate);
-  const e = new Date(endDate);
-  if (isNaN(s.getTime()) || isNaN(e.getTime())) return `Valid from ${startDate} to ${endDate}`;
+  const startMs = parseIsoDateToUtcMs(startDate);
+  const endMs = parseIsoDateToUtcMs(endDate);
+  if (startMs === null || endMs === null) return `Valid from ${startDate} to ${endDate}`;
   const options: Intl.DateTimeFormatOptions = { day: 'numeric', month: 'long' };
-  return `Valid from ${s.toLocaleDateString('en-GB', options)} to ${e.toLocaleDateString('en-GB', options)}`;
+  const sFormatted = formatIsoDateCalendar(startDate, options);
+  const eFormatted = formatIsoDateCalendar(endDate, options);
+  return `Valid from ${sFormatted} to ${eFormatted}`;
 }
 
-export function getEffectivePrice(listing: { price: number; specialOffer?: SpecialOffer | null }): {
+export function getEffectivePrice(
+  listing: { price: number; specialOffer?: PromotionalOfferInput | null },
+  options?: PromotionEvaluationOptions
+): {
   currentPrice: number;
   originalPrice: number;
   hasActiveOffer: boolean;
   discountPercent?: number;
+  discountAmount?: number;
   offerName?: string;
   seasonalTag?: string;
 } {
-  const offer = listing.specialOffer;
-  if (isOfferActive(offer) && offer && offer.specialPrice > 0 && offer.specialPrice < listing.price) {
-    const calculatedDiscount = offer.discountPercent || Math.max(1, Math.round(((listing.price - offer.specialPrice) / listing.price) * 100));
-    return {
-      currentPrice: offer.specialPrice,
-      originalPrice: listing.price,
-      hasActiveOffer: true,
-      discountPercent: calculatedDiscount,
-      offerName: offer.offerName,
-      seasonalTag: offer.isSeasonal ? (offer.customSeasonName || offer.seasonalTag) : undefined
-    };
-  }
+  const result = getEffectiveListingOfferPrice(listing, options);
   return {
-    currentPrice: listing.price,
-    originalPrice: listing.price,
-    hasActiveOffer: false
+    currentPrice: result.currentPrice,
+    originalPrice: result.originalPrice,
+    hasActiveOffer: result.hasActiveOffer,
+    discountPercent: result.discountPercent,
+    discountAmount: result.discountAmount,
+    offerName: result.offerName,
+    seasonalTag: result.seasonalTag,
   };
 }
 
@@ -500,172 +526,219 @@ export async function checkHostVerificationStatus(userId: string): Promise<HostV
   }
 }
 
-export const createListing = async (listing: Omit<Listing, 'id' | 'createdAt'>) => {
-  const path = COLLECTION;
-  try {
-    const hostId = listing.hostId || auth.currentUser?.uid;
-    let targetStatus = listing.status || 'published';
-    let isHostVerified = Boolean(listing.isHostVerified);
+function stripListingJsonTimestamps<T extends Record<string, any>>(obj: T): T {
+  const clean: Record<string, any> = {};
+  for (const [key, value] of Object.entries(obj)) {
+    if (value === undefined) continue;
+    if (value && typeof value === 'object' && ('_methodName' in value || typeof (value as any).isEqual === 'function')) {
+      continue;
+    }
+    clean[key] = value;
+  }
+  return clean as T;
+}
 
-    const hasPhotos = (Array.isArray(listing.images) && listing.images.length > 0) ||
-                      (Array.isArray(listing.labeledImages) && listing.labeledImages.length > 0);
-    const isComplete = Boolean(
-      listing.title?.trim() &&
-      (listing.location?.trim() || listing.city?.trim()) &&
-      typeof listing.price === 'number' && listing.price > 0 &&
-      hasPhotos
-    );
+export const createListing = async (listing: Omit<Listing, 'id' | 'createdAt'>): Promise<string> => {
+  const currentUser = auth.currentUser;
+  if (!currentUser || typeof (currentUser as any).getIdToken !== 'function') {
+    throw new Error('Authentication required: You must be signed in to create a listing.');
+  }
 
-    if (hostId) {
-      const statusInfo = await checkHostVerificationStatus(hostId);
-      if (statusInfo.isSuspended) {
-        throw new Error('Host account is suspended. Cannot create or publish listings.');
-      }
-      isHostVerified = statusInfo.isVerified;
-      if (!isHostVerified) {
-        // While waiting for verification, listing is saved as pending (if complete) or draft (if incomplete)
-        targetStatus = (targetStatus === 'draft' || !isComplete) ? 'draft' : 'pending';
-      } else {
-        targetStatus = (targetStatus === 'draft' || !isComplete) ? 'draft' : (listing.status || 'published');
+  const idToken = await currentUser.getIdToken();
+  if (!idToken) {
+    throw new Error('Authentication required: Missing valid session token.');
+  }
+
+  const targetStatus = listing.status || 'published';
+  if (targetStatus !== 'draft' && (typeof listing.price !== 'number' || !Number.isFinite(listing.price) || listing.price <= 0)) {
+    throw new Error('Regular price must be greater than zero.');
+  }
+
+  if (listing.minNights !== undefined && listing.minNights !== null) {
+    if (getConfiguredMinNights(listing.minNights) === null) {
+      throw new Error('Minimum stay must be at least 1 night.');
+    }
+  }
+
+  const rawFrom = typeof listing.availableFrom === 'string' ? listing.availableFrom.trim() : '';
+  const rawTo = typeof listing.availableTo === 'string' ? listing.availableTo.trim() : '';
+  if ((rawFrom && !rawTo) || (!rawFrom && rawTo)) {
+    throw new Error('Please provide both Available From and Available To dates.');
+  }
+  if (rawFrom && rawTo) {
+    const todayMaputo = getTodayInMaputoIso();
+    if (!isStrictlyIsoDate(rawFrom) || !isStrictlyIsoDate(rawTo)) {
+      throw new Error('Availability window dates must be valid YYYY-MM-DD calendar dates.');
+    }
+    if (rawFrom < todayMaputo) {
+      throw new Error(`Available From date (${rawFrom}) cannot be in the past (${todayMaputo} Africa/Maputo).`);
+    }
+    if (rawTo <= rawFrom) {
+      throw new Error('Available To date must be after Available From date.');
+    }
+  }
+
+  for (const [feeKey, feeLabel] of [
+    ['cleaningFee', 'Cleaning & Hospitality Fee'],
+    ['serviceFee', 'Additional Accommodation Service Fee'],
+    ['bedAndBreakfastFee', 'Bed & Breakfast Charge'],
+  ] as const) {
+    if (Object.prototype.hasOwnProperty.call(listing, feeKey)) {
+      const check = validateHostFeeInput((listing as any)[feeKey], feeLabel);
+      if (check.ok === false) {
+        throw new Error(check.error);
       }
     }
+  }
 
-    const payload = sanitizeFirestorePayload(
+  if (Object.prototype.hasOwnProperty.call(listing, 'bedAndBreakfastGuestBasis')) {
+    const basisCheck = validateBedAndBreakfastGuestBasis((listing as any).bedAndBreakfastGuestBasis);
+    if (basisCheck.ok === false) {
+      throw new Error(basisCheck.error);
+    }
+  }
+
+  if (listing.specialOffer?.enabled) {
+    const promoCheck = validatePromotionDraft({
+      regularPrice: listing.price,
+      offer: listing.specialOffer,
+    });
+    if (!promoCheck.valid) {
+      throw new Error(promoCheck.error || 'Invalid special offer configuration.');
+    }
+  }
+
+  if (Array.isArray(listing.accommodations)) {
+    for (const unit of listing.accommodations) {
+      if (unit?.specialOffer?.enabled) {
+        const unitPromoCheck = validatePromotionDraft({
+          regularPrice: Number(unit.price),
+          offer: unit.specialOffer,
+        });
+        if (!unitPromoCheck.valid) {
+          throw new Error(
+            unitPromoCheck.error || `Invalid special offer for unit "${unit.name || unit.id}".`
+          );
+        }
+      }
+    }
+  }
+
+  const requestBody = sanitizeFirestorePayload(
+    stripListingJsonTimestamps(
       stripInternalFinancialFields({
         ...listing,
-        hostId: hostId || listing.hostId,
+        hostId: currentUser.uid,
         status: targetStatus,
-        isHostVerified,
-        createdAt: serverTimestamp(),
       })
-    );
-    const docRef = await addDoc(collection(db, path), payload);
-    return docRef.id;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
-    throw error;
+    )
+  );
+
+  const res = await fetch('/api/listings', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify(requestBody),
+  });
+
+  const resJson = await res.json().catch(() => ({}));
+  if (!res.ok || !resJson?.success || !resJson?.id) {
+    throw new Error(resJson?.error || `Failed to create listing (HTTP ${res.status}).`);
   }
+
+  return String(resJson.id);
 };
 
-export const updateListing = async (id: string, updates: Partial<Listing>) => {
-  const path = `${COLLECTION}/${id}`;
-  try {
-    // 1. Authoritative backend endpoint enforces strict listing ownership (hostId === user.uid)
-    if (auth.currentUser && typeof fetch !== 'undefined' && typeof (auth.currentUser as any).getIdToken === 'function') {
-      try {
-        const idToken = await auth.currentUser.getIdToken();
-        if (idToken) {
-          const res = await fetch(`/api/listings/${id}`, {
-            method: 'PATCH',
-            headers: {
-              'Content-Type': 'application/json',
-              'Authorization': `Bearer ${idToken}`
-            },
-            body: JSON.stringify(updates)
-          });
-
-          if (res.ok) {
-            return true;
-          }
-
-          if (res.status >= 400 && res.status < 500) {
-            const errJson = await res.json().catch(() => ({}));
-            throw new Error(errJson.error || `Listing update rejected (HTTP ${res.status})`);
-          }
-        }
-      } catch (apiErr: any) {
-        if (apiErr?.message && apiErr.message.includes('Listing update rejected')) {
-          throw apiErr;
-        }
-        if (apiErr?.message && (apiErr.message.includes('Forbidden') || apiErr.message.includes('Invalid') || apiErr.message.includes('Minimum'))) {
-          throw apiErr;
-        }
-        // Network/server unavailable (e.g. offline unit tests): continue to Firestore client update where rules enforce ownership
-      }
-    }
-
-    // 2. Client Firestore update (protected by firestore.rules strict hostId ownership)
-    if (updates.status === 'published') {
-      const hostId = updates.hostId || auth.currentUser?.uid;
-      if (hostId) {
-        const statusInfo = await checkHostVerificationStatus(hostId);
-        if (!statusInfo.isVerified) {
-          updates.status = 'pending';
-        }
-      }
-    }
-
-    const payload = sanitizeFirestorePayload(
-      stripInternalFinancialFields({
-        ...updates,
-        updatedAt: serverTimestamp(),
-      })
-    );
-    await updateDoc(doc(db, COLLECTION, id), payload);
-    return true;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
-    return false;
+export const updateListing = async (id: string, updates: Partial<Listing>): Promise<boolean> => {
+  const currentUser = auth.currentUser;
+  if (!currentUser || typeof (currentUser as any).getIdToken !== 'function') {
+    throw new Error('Authentication required: You must be signed in to update a listing.');
   }
+
+  const idToken = await currentUser.getIdToken();
+  if (!idToken) {
+    throw new Error('Authentication required: Missing valid session token.');
+  }
+
+  const cleanPayload = sanitizeFirestorePayload(
+    stripListingJsonTimestamps(stripInternalFinancialFields({ ...updates }))
+  );
+
+  const res = await fetch(`/api/listings/${id}`, {
+    method: 'PATCH',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify(cleanPayload),
+  });
+
+  const resJson = await res.json().catch(() => ({}));
+  if (!res.ok || !resJson?.success) {
+    throw new Error(resJson?.error || `Listing update rejected (HTTP ${res.status}).`);
+  }
+
+  return true;
 };
 
 const SPECIAL_OFFERS_COLLECTION = 'special_offers';
 
-export const saveListingSpecialOffer = async (listingId: string, offer: SpecialOffer) => {
-  const path = SPECIAL_OFFERS_COLLECTION;
-  try {
-    // 1. Store promotional information separately in special_offers collection
-    const offerDocId = `offer_${listingId}`;
-    const sanitizedOfferDoc = sanitizeFirestorePayload({
-      ...offer,
-      listingId,
-      hostId: auth.currentUser?.uid || offer.hostId || 'unknown_host',
-      updatedAt: serverTimestamp(),
-      createdAt: offer.createdAt || serverTimestamp(),
-    });
-    await setDoc(doc(db, SPECIAL_OFFERS_COLLECTION, offerDocId), sanitizedOfferDoc, { merge: true });
-
-    // 2. Also keep synced on listing for immediate reactive display
-    const sanitizedListingOffer = sanitizeFirestorePayload({
-      specialOffer: {
-        ...offer,
-        listingId,
-      },
-      updatedAt: serverTimestamp(),
-    });
-    await updateDoc(doc(db, COLLECTION, listingId), sanitizedListingOffer);
-    return true;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
-    return false;
+export const saveListingSpecialOffer = async (listingId: string, offer: SpecialOffer): Promise<boolean> => {
+  const currentUser = auth.currentUser;
+  if (!currentUser || typeof (currentUser as any).getIdToken !== 'function') {
+    throw new Error('Authentication required: You must be signed in to manage special offers.');
   }
+
+  const idToken = await currentUser.getIdToken();
+  if (!idToken) {
+    throw new Error('Authentication required: Missing valid session token.');
+  }
+
+  const res = await fetch(`/api/listings/${listingId}/special-offer`, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify(stripListingJsonTimestamps(stripInternalFinancialFields({ ...offer }))),
+  });
+
+  const resJson = await res.json().catch(() => ({}));
+  if (!res.ok || !resJson?.success) {
+    throw new Error(resJson?.error || `Special offer update rejected (HTTP ${res.status}).`);
+  }
+
+  return true;
 };
 
-export const removeListingSpecialOffer = async (listingId: string) => {
-  const path = `${COLLECTION}/${listingId}`;
-  try {
-    // Disable on listing without deleting listing
-    await updateDoc(doc(db, COLLECTION, listingId), {
-      specialOffer: null,
-      updatedAt: serverTimestamp(),
-    });
-
-    // Mark as disabled in standalone collection
-    const offerDocId = `offer_${listingId}`;
-    try {
-      await updateDoc(doc(db, SPECIAL_OFFERS_COLLECTION, offerDocId), {
-        enabled: false,
-        updatedAt: serverTimestamp(),
-      });
-    } catch (e) {
-      // Document might not exist
-    }
-
-    return true;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
-    return false;
+export const removeListingSpecialOffer = async (listingId: string): Promise<boolean> => {
+  const currentUser = auth.currentUser;
+  if (!currentUser || typeof (currentUser as any).getIdToken !== 'function') {
+    throw new Error('Authentication required: You must be signed in to remove a special offer.');
   }
+
+  const idToken = await currentUser.getIdToken();
+  if (!idToken) {
+    throw new Error('Authentication required: Missing valid session token.');
+  }
+
+  const res = await fetch(`/api/listings/${listingId}/special-offer`, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify(null),
+  });
+
+  const resJson = await res.json().catch(() => ({}));
+  if (!res.ok || !resJson?.success) {
+    throw new Error(resJson?.error || `Failed to remove special offer (HTTP ${res.status}).`);
+  }
+
+  return true;
 };
 
 export const getListingSpecialOffer = async (listingId: string): Promise<SpecialOffer | null> => {
@@ -926,13 +999,10 @@ export function calculateDocumentExpiry(expiryDateStr?: string | null, reference
   }
 
   // Mozambique CAT is UTC+2
-  const ref = referenceDate || new Date();
-  const utc = ref.getTime() + (ref.getTimezoneOffset() * 60000);
-  const catToday = new Date(utc + (2 * 3600000));
-  catToday.setHours(0, 0, 0, 0);
-
-  const expDate = new Date(expiryDateStr);
-  if (isNaN(expDate.getTime())) {
+  const todayMaputoIso = getTodayInMaputoIso(referenceDate || new Date());
+  const catTodayMs = parseIsoDateToUtcMs(todayMaputoIso);
+  const expUtcMs = parseIsoDateToUtcMs(expiryDateStr);
+  if (expUtcMs === null || catTodayMs === null) {
     return {
       isExpired: false,
       daysUntilExpiry: undefined,
@@ -945,14 +1015,12 @@ export function calculateDocumentExpiry(expiryDateStr?: string | null, reference
       },
     };
   }
-  expDate.setHours(0, 0, 0, 0);
 
-  const diffMs = expDate.getTime() - catToday.getTime();
-  const daysUntilExpiry = Math.ceil(diffMs / (1000 * 60 * 60 * 24));
+  const daysUntilExpiry = Math.round((expUtcMs - catTodayMs) / (1000 * 60 * 60 * 24));
 
   // Suspension effective date is 90 days after expiry date
-  const suspDate = new Date(expDate.getTime() + (GRACE_PERIOD_DAYS * 24 * 60 * 60 * 1000));
-  const suspensionEffectiveDate = suspDate.toISOString().split('T')[0];
+  const expIso = new Date(expUtcMs).toISOString().split('T')[0];
+  const suspensionEffectiveDate = addDaysToIsoDate(expIso, GRACE_PERIOD_DAYS);
 
   if (daysUntilExpiry < 0) {
     const inGracePeriod = daysUntilExpiry >= -GRACE_PERIOD_DAYS;

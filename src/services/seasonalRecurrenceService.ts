@@ -1,4 +1,5 @@
 import { SpecialOffer, RecurrenceStatus } from './listingService';
+import { addDaysToIsoDate, getTodayInMaputoIso, parseIsoDateToUtcMs } from '../utils/minimumStay';
 
 export const SEASONAL_PRESETS = [
   'Summer',
@@ -37,13 +38,10 @@ export function getEasterSunday(year: number): { month: number; day: number } {
 }
 
 /**
- * Returns current date in Mozambique (CAT, UTC+2) formatted as YYYY-MM-DD.
+ * Returns current date in Mozambique (Africa/Maputo, CAT UTC+2) formatted as YYYY-MM-DD.
  */
 export function getMozambiqueDateString(referenceDate?: Date): string {
-  const d = referenceDate || new Date();
-  const utc = d.getTime() + (d.getTimezoneOffset() * 60000);
-  const catTime = new Date(utc + (2 * 3600000));
-  return catTime.toISOString().split('T')[0];
+  return getTodayInMaputoIso(referenceDate);
 }
 
 /**
@@ -86,9 +84,9 @@ export function calculateNextSeasonalReview(
   // Determine original offer duration in days (minimum 1 day)
   let durationDays = 7;
   if (offer.startDate && offer.endDate) {
-    const origStart = new Date(offer.startDate).getTime();
-    const origEnd = new Date(offer.endDate).getTime();
-    if (!isNaN(origStart) && !isNaN(origEnd) && origEnd >= origStart) {
+    const origStart = parseIsoDateToUtcMs(offer.startDate);
+    const origEnd = parseIsoDateToUtcMs(offer.endDate);
+    if (origStart !== null && origEnd !== null && origEnd >= origStart) {
       durationDays = Math.max(1, Math.round((origEnd - origStart) / (1000 * 60 * 60 * 24)));
     }
   }
@@ -140,10 +138,7 @@ export function calculateNextSeasonalReview(
   }
 
   // Review window opens 30 days before projected start date
-  const projStart = new Date(dates.startDate);
-  const reviewDue = new Date(projStart);
-  reviewDue.setDate(reviewDue.getDate() - 30);
-  const reviewDueDate = reviewDue.toISOString().split('T')[0];
+  const reviewDueDate = addDaysToIsoDate(dates.startDate, -30);
 
   const declinedYears = offer.declinedYears || [];
   const isDeclinedForYear = declinedYears.includes(candidateYear);
@@ -279,18 +274,98 @@ export async function confirmSeasonalOffer(
   upcomingYear: number,
   newStartDate: string,
   newEndDate: string,
-  updatedPrice?: number
+  updatedPrice?: number,
+  options?: {
+    listingBasePrice?: number;
+    explicitActivate?: boolean;
+  }
 ): Promise<boolean> {
-  const { saveListingSpecialOffer } = await import('./listingService');
+  const { getListingById, saveListingSpecialOffer } = await import('./listingService');
+  const {
+    validatePromotionDraft,
+    calculatePercentagePromotionalPrice,
+    calculateFixedPromotionalPrice,
+  } = await import('../utils/pricingEngine');
+
+  let basePrice =
+    typeof options?.listingBasePrice === 'number' && Number.isFinite(options.listingBasePrice)
+      ? options.listingBasePrice
+      : undefined;
+
+  if (basePrice === undefined) {
+    try {
+      const listing = await getListingById(listingId);
+      if (listing && typeof listing.price === 'number' && Number.isFinite(listing.price)) {
+        basePrice = listing.price;
+      }
+    } catch {
+      // Offline/unit-test fallback uses offer.originalPrice below
+    }
+  }
+
+  const effectiveBasePrice =
+    basePrice !== undefined ? basePrice : Number(currentOffer.originalPrice);
+
+  let nextSpecialPrice = updatedPrice !== undefined ? updatedPrice : currentOffer.specialPrice;
+
+  if (currentOffer.offerType === 'percentage') {
+    const math = calculatePercentagePromotionalPrice(
+      Number(currentOffer.originalPrice),
+      Number(currentOffer.discountPercent)
+    );
+    if (!math.valid) {
+      throw new Error(math.reason);
+    }
+    if (updatedPrice !== undefined && updatedPrice !== math.effectivePrice) {
+      throw new Error(
+        `Cannot silently change a percentage offer's price to MZN ${updatedPrice}. Calculated price is MZN ${math.effectivePrice} (${currentOffer.discountPercent}% OFF MZN ${currentOffer.originalPrice}). Edit the listing's Special Offer settings instead.`
+      );
+    }
+    nextSpecialPrice = math.effectivePrice;
+  } else if (currentOffer.offerType === 'fixed') {
+    const math = calculateFixedPromotionalPrice(
+      Number(currentOffer.originalPrice),
+      Number(currentOffer.discountAmount)
+    );
+    if (!math.valid) {
+      throw new Error(math.reason);
+    }
+    if (updatedPrice !== undefined && updatedPrice !== math.effectivePrice) {
+      throw new Error(
+        `Cannot silently change a fixed-discount offer's price to MZN ${updatedPrice}. Calculated price is MZN ${math.effectivePrice}. Edit the listing's Special Offer settings instead.`
+      );
+    }
+    nextSpecialPrice = math.effectivePrice;
+  }
+
+  const shouldEnable =
+    options?.explicitActivate !== undefined
+      ? Boolean(options.explicitActivate)
+      : Boolean(currentOffer.enabled);
+
   const updatedOffer: SpecialOffer = {
     ...currentOffer,
+    enabled: shouldEnable,
     startDate: newStartDate,
     endDate: newEndDate,
     targetYear: upcomingYear,
     recurrenceStatus: 'confirmed',
     lastConfirmedAt: new Date().toISOString(),
-    specialPrice: updatedPrice !== undefined ? updatedPrice : currentOffer.specialPrice,
+    specialPrice: nextSpecialPrice,
   };
+
+  if (shouldEnable) {
+    const promoCheck = validatePromotionDraft({
+      regularPrice: effectiveBasePrice,
+      offer: updatedOffer,
+    });
+    if (!promoCheck.valid) {
+      throw new Error(
+        promoCheck.error ||
+          'Seasonal promotion cannot be activated until dates, discount, and original price match the current listing rate.'
+      );
+    }
+  }
 
   return await saveListingSpecialOffer(listingId, updatedOffer);
 }

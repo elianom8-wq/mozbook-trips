@@ -16,6 +16,7 @@ import {
   memoryBookings,
   InventoryError
 } from '../../src/server/inventoryService';
+import { addDaysToIsoDate, getTodayInMaputoIso } from '../../src/utils/minimumStay';
 
 describe('Showcase Property Booking, Inventory & Payment Protection', () => {
   beforeEach(() => {
@@ -44,14 +45,18 @@ describe('Showcase Property Booking, Inventory & Payment Protection', () => {
   it('2. Rejects all six showcase listings in Firestore reservation path BEFORE any Firestore access or inventory seed', async () => {
     const dbSpy = vi.spyOn(paymentService, 'getPrivilegedFirestore');
 
+    const futureStart = addDaysToIsoDate(getTodayInMaputoIso(), 2);
+    const futureMid = addDaysToIsoDate(getTodayInMaputoIso(), 3);
+    const futureEnd = addDaysToIsoDate(getTodayInMaputoIso(), 5);
+
     for (const id of SHOWCASE_LISTING_IDS) {
       await expect(
         reserveStayInventory({
           listingId: id,
           listingTitle: 'Showcase Villa',
           hostId: `mock-host-${id.split('-')[1]}`,
-          startDate: '2026-12-10',
-          endDate: '2026-12-13',
+          startDate: futureStart,
+          endDate: futureEnd,
           nights: 3,
           adults: 2,
           children: 0,
@@ -69,8 +74,8 @@ describe('Showcase Property Booking, Inventory & Payment Protection', () => {
           listingId: id,
           listingTitle: 'Showcase Villa',
           hostId: 'mock-host-1',
-          startDate: '2026-12-10',
-          endDate: '2026-12-13',
+          startDate: futureStart,
+          endDate: futureEnd,
           nights: 3,
           adults: 2,
           children: 0,
@@ -95,6 +100,10 @@ describe('Showcase Property Booking, Inventory & Payment Protection', () => {
   });
 
   it('3. Rejects all six showcase listings in the in-memory reservation path with zero slot or booking writes', () => {
+    const futureStart = addDaysToIsoDate(getTodayInMaputoIso(), 2);
+    const futureMid = addDaysToIsoDate(getTodayInMaputoIso(), 3);
+    const futureEnd = addDaysToIsoDate(getTodayInMaputoIso(), 4);
+
     for (const id of SHOWCASE_LISTING_IDS) {
       expect(() =>
         reserveStayInventoryInMemory(
@@ -102,8 +111,8 @@ describe('Showcase Property Booking, Inventory & Payment Protection', () => {
             listingId: id,
             listingTitle: 'Showcase Villa',
             hostId: 'mock-host-1',
-            startDate: '2026-12-10',
-            endDate: '2026-12-12',
+            startDate: futureStart,
+            endDate: futureEnd,
             nights: 2,
             adults: 2,
             children: 0,
@@ -115,7 +124,7 @@ describe('Showcase Property Booking, Inventory & Payment Protection', () => {
             totalAmount: 4000,
             status: 'published'
           },
-          ['2026-12-10', '2026-12-11'],
+          [futureStart, futureMid],
           `bk_${id}`,
           `MB-STAY-${id}`,
           Date.now(),
@@ -132,6 +141,7 @@ describe('Showcase Property Booking, Inventory & Payment Protection', () => {
   it('4. Rejects showcase IDs on alternative inventory, allocation, and client booking entry points', async () => {
     const dbSpy = vi.spyOn(paymentService, 'getPrivilegedFirestore');
     const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    const futureStart = addDaysToIsoDate(getTodayInMaputoIso(), 2);
 
     for (const id of SHOWCASE_LISTING_IDS) {
       await expect(
@@ -140,7 +150,7 @@ describe('Showcase Property Booking, Inventory & Payment Protection', () => {
           activityTitle: 'Showcase Attempt',
           activityType: 'activity',
           hostId: 'mock-host-1',
-          date: '2026-12-10',
+          date: futureStart,
           totalGuests: 2,
           customerUserId: 'user_test_123',
           customerName: 'Test Traveler',
@@ -173,10 +183,10 @@ describe('Showcase Property Booking, Inventory & Payment Protection', () => {
           customerName: 'Test Traveler',
           customerEmail: 'traveler@example.com',
           customerPhone: '+258841234567',
-          startDate: '2026-12-10',
-          endDate: '2026-12-12',
-          checkInDate: '2026-12-10',
-          checkOutDate: '2026-12-12',
+          startDate: addDaysToIsoDate(getTodayInMaputoIso(), 2),
+          endDate: addDaysToIsoDate(getTodayInMaputoIso(), 4),
+          checkInDate: addDaysToIsoDate(getTodayInMaputoIso(), 2),
+          checkOutDate: addDaysToIsoDate(getTodayInMaputoIso(), 4),
           nights: 2,
           nightlyRate: 2000,
           adults: 2,
@@ -250,14 +260,18 @@ describe('Showcase Property Booking, Inventory & Payment Protection', () => {
     expect(isShowcaseListingId('mock-7')).toBe(false);
     expect(isShowcaseListingId('real-listing-mock-1')).toBe(false);
 
+    const futureStart = addDaysToIsoDate(getTodayInMaputoIso(), 2);
+    const futureMid = addDaysToIsoDate(getTodayInMaputoIso(), 3);
+    const futureEnd = addDaysToIsoDate(getTodayInMaputoIso(), 4);
+
     // Genuine published property succeeds in in-memory OCC reservation path
     const booking = reserveStayInventoryInMemory(
       {
         listingId: genuineId,
         listingTitle: 'Spanish Villa Belo Horizonte',
         hostId: 'real_host_uid_123',
-        startDate: '2026-12-10',
-        endDate: '2026-12-12',
+        startDate: futureStart,
+        endDate: futureEnd,
         nights: 2,
         adults: 2,
         children: 0,
@@ -269,7 +283,7 @@ describe('Showcase Property Booking, Inventory & Payment Protection', () => {
         totalAmount: 10000,
         status: 'published'
       },
-      ['2026-12-10', '2026-12-11'],
+      [futureStart, futureMid],
       'bk_stay_genuine_001',
       'MB-STAY-123456',
       Date.now(),
@@ -290,8 +304,8 @@ describe('Showcase Property Booking, Inventory & Payment Protection', () => {
         listingId: genuineId,
         listingTitle: 'Spanish Villa Belo Horizonte',
         hostId: 'real_host_uid_123',
-        startDate: '2026-12-10',
-        endDate: '2026-12-12',
+        startDate: futureStart,
+        endDate: futureEnd,
         nights: 2,
         adults: 2,
         children: 0,
@@ -348,7 +362,18 @@ describe('Showcase Property Booking, Inventory & Payment Protection', () => {
     expect(rulesSrc).toContain('!isShowcaseListingId(request.resource.data.activityId)');
     expect(rulesSrc).toContain('hasNoShowcaseReference(request.resource.data)');
 
-    // Critical remediation checks: auth on activity_bookings, immutability, payments, and group bookings
+    // Critical remediation checks: bookings & activity_bookings block direct client creation, enforce immutability, payments, and group bookings
+    const bookingsRuleSection = rulesSrc.slice(
+      rulesSrc.indexOf('match /bookings/{bookingId}'),
+      rulesSrc.indexOf('function resolveActivityRegularPrice')
+    );
+    expect(bookingsRuleSection).toContain('allow create: if false;');
+    const activityBookingsRuleSection = rulesSrc.slice(
+      rulesSrc.indexOf('match /activity_bookings/{bookingId}'),
+      rulesSrc.indexOf('match /payments/{paymentId}')
+    );
+    expect(activityBookingsRuleSection).toContain('allow create: if false;');
+
     expect(rulesSrc).toContain('request.resource.data.listingId == resource.data.listingId');
     expect(rulesSrc).toContain('request.resource.data.userId == resource.data.userId');
     expect(rulesSrc).toContain('request.resource.data.activityId == resource.data.activityId');
@@ -409,8 +434,9 @@ describe('Showcase Property Booking, Inventory & Payment Protection', () => {
       );
     };
 
-    const canCreateBooking = (auth: AuthCtx, bookingId: string, data: Record<string, any>): boolean => {
-      return Boolean(auth) && !isShowcaseListingIdRule(bookingId) && isValidBookingRule(auth, data);
+    const canCreateBooking = (_auth: AuthCtx, _bookingId: string, _data: Record<string, any>): boolean => {
+      // Locked in firestore.rules: allow create: if false; (Admin SDK /api/bookings/reserve only)
+      return false;
     };
 
     const canUpdateBooking = (
@@ -430,25 +456,9 @@ describe('Showcase Property Booking, Inventory & Payment Protection', () => {
       );
     };
 
-    const canCreateActivityBooking = (auth: AuthCtx, bookingId: string, data: Record<string, any>): boolean => {
-      if (!auth) return false;
-      const hasRequired = ['activityId', 'activityTitle', 'customerName', 'customerPhone', 'date', 'totalMzn'].every(
-        (k) => k in data
-      );
-      return (
-        !isShowcaseListingIdRule(bookingId) &&
-        hasRequired &&
-        typeof data.activityId === 'string' &&
-        data.activityId.length > 0 &&
-        !isShowcaseListingIdRule(data.activityId) &&
-        hasNoShowcaseReferenceRule(data) &&
-        (!('userId' in data) || data.userId === auth.uid) &&
-        typeof data.totalMzn === 'number' &&
-        data.totalMzn > 0 &&
-        (!('status' in data) || data.status === 'pending') &&
-        (!('paymentStatus' in data) || ['unpaid', 'pending'].includes(data.paymentStatus)) &&
-        (!('fulfillmentStatus' in data) || data.fulfillmentStatus === 'unfulfilled')
-      );
+    const canCreateActivityBooking = (_auth: AuthCtx, _bookingId: string, _data: Record<string, any>): boolean => {
+      // Locked in firestore.rules: allow create: if false; (Admin SDK /api/bookings/reserve only)
+      return false;
     };
 
     const canUpdateActivityBooking = (
@@ -555,12 +565,15 @@ describe('Showcase Property Booking, Inventory & Payment Protection', () => {
     const hostAuth: AuthCtx = { uid: 'host_uid_1', email: 'host@example.com', isVerifiedHost: true };
     const adminAuth: AuthCtx = { uid: 'admin_uid_1', email: 'mozbookinfo@gmail.com', emailVerified: true, isAdmin: true };
 
+    const dynamicStart = addDaysToIsoDate(getTodayInMaputoIso(), 3);
+    const dynamicEnd = addDaysToIsoDate(getTodayInMaputoIso(), 5);
+
     const validActivityBookingPayload = {
       activityId: 'act_real_tofo_dive',
       activityTitle: 'Tofo Ocean Safari',
       customerName: 'Guest',
       customerPhone: '+258840000000',
-      date: '2026-12-10',
+      date: dynamicStart,
       totalMzn: 2500,
       userId: 'guest_uid_1',
       hostId: 'host_uid_1',
@@ -569,18 +582,12 @@ describe('Showcase Property Booking, Inventory & Payment Protection', () => {
       fulfillmentStatus: 'unfulfilled'
     };
 
-    // 1. Unauthenticated activity booking creation rejected
+    // 1. Direct client activity_bookings create is strictly locked (Admin SDK reservation endpoint only)
     expect(canCreateActivityBooking(null, 'ab_real_001', validActivityBookingPayload)).toBe(false);
-    // Spoofed userId on activity_bookings rejected
+    expect(canCreateActivityBooking(guestAuth, 'ab_real_001', validActivityBookingPayload)).toBe(false);
     expect(
       canCreateActivityBooking(guestAuth, 'ab_spoof', { ...validActivityBookingPayload, userId: 'victim_uid' })
     ).toBe(false);
-
-    // 2. Authenticated legitimate activity booking creation allowed
-    expect(canCreateActivityBooking(guestAuth, 'ab_real_001', validActivityBookingPayload)).toBe(true);
-    // Legacy/optional userId omitted remains allowed when authenticated
-    const { userId: _omitted, ...noUserIdPayload } = validActivityBookingPayload;
-    expect(canCreateActivityBooking(guestAuth, 'ab_real_002', noUserIdPayload)).toBe(true);
 
     // 3. Showcase references rejected across all relevant collections (including doc IDs & listings/activities)
     for (const id of SHOWCASE_LISTING_IDS) {
@@ -588,8 +595,8 @@ describe('Showcase Property Booking, Inventory & Payment Protection', () => {
         canCreateBooking(guestAuth, `bk_${id}`, {
           listingId: id,
           userId: 'guest_uid_1',
-          startDate: '2026-12-10',
-          endDate: '2026-12-12',
+          startDate: dynamicStart,
+          endDate: dynamicEnd,
           totalAmount: 5000
         })
       ).toBe(false);
@@ -598,8 +605,8 @@ describe('Showcase Property Booking, Inventory & Payment Protection', () => {
         canCreateBooking(guestAuth, id, {
           listingId: 'q3SthSJZpYe50tAi2PFh',
           userId: 'guest_uid_1',
-          startDate: '2026-12-10',
-          endDate: '2026-12-12',
+          startDate: dynamicStart,
+          endDate: dynamicEnd,
           totalAmount: 5000
         })
       ).toBe(false);
@@ -649,7 +656,7 @@ describe('Showcase Property Booking, Inventory & Payment Protection', () => {
     const malformedValues: unknown[] = [null, 123, true, ['mock-1'], { id: 'mock-1' }, ''];
     for (const badVal of malformedValues) {
       expect(
-        canCreateActivityBooking(guestAuth, 'ab_bad_ref', { ...validActivityBookingPayload, listingId: badVal })
+        canUpdateActivityBooking(guestAuth, validActivityBookingPayload, { ...validActivityBookingPayload, listingId: badVal, status: 'cancelled' })
       ).toBe(false);
       expect(
         canCreateGroupBookingLink(guestAuth, 'grp_bad_ref', {
@@ -666,23 +673,23 @@ describe('Showcase Property Booking, Inventory & Payment Protection', () => {
         })
       ).toBe(false);
     }
-    // Single-unit stay booking with accommodationId: null remains valid on create & update
+    // Single-unit stay booking with accommodationId: null remains valid on update, while direct client create is locked
     const singleUnitBooking = {
       listingId: 'q3SthSJZpYe50tAi2PFh',
       userId: 'guest_uid_1',
-      startDate: '2026-12-10',
-      endDate: '2026-12-12',
+      startDate: dynamicStart,
+      endDate: dynamicEnd,
       totalAmount: 8000,
       accommodationId: null,
       status: 'pending',
       paymentStatus: 'unpaid',
       fulfillmentStatus: 'unfulfilled'
     };
-    expect(canCreateBooking(guestAuth, 'bk_single_unit', singleUnitBooking)).toBe(true);
+    expect(canCreateBooking(guestAuth, 'bk_single_unit', singleUnitBooking)).toBe(false);
     expect(canUpdateBooking(guestAuth, singleUnitBooking, { ...singleUnitBooking, totalAmount: 9000 })).toBe(true);
     // Non-string non-null accommodationId is rejected
     expect(
-      canCreateBooking(guestAuth, 'bk_bad_acc', { ...singleUnitBooking, accommodationId: { id: 'mock-1' } })
+      canUpdateBooking(guestAuth, singleUnitBooking, { ...singleUnitBooking, accommodationId: { id: 'mock-1' } })
     ).toBe(false);
 
     // 5. Immutable listingId and userId on booking updates

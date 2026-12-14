@@ -24,7 +24,9 @@ import {
 } from '../types/dmc';
 import { calculateCommission, MOZBOOK_COMMISSION_PERCENT, PARTNER_SHARE_PERCENT } from '../config/platformCommission';
 import { sanitizeFirestorePayload, checkHostVerificationStatus } from './listingService';
-import { stripInternalFinancialFields } from '../utils/listingFees';
+import { stripInternalFinancialFields, validateHostFeeInput, validatePartnerServiceFeeBasis, DMC_PACKAGE_SERVICE_FEE_BASES } from '../utils/listingFees';
+import { getTodayInMaputoIso, isStrictlyIsoDate, parseIsoDateToUtcMs } from '../utils/minimumStay';
+import { validatePromotionDraft } from '../utils/pricingEngine';
 
 // Collections
 const VERIFICATIONS_COLLECTION = 'verifications';
@@ -125,12 +127,11 @@ export function getDocumentComplianceStatus(
     };
   }
 
-  // Rule 4a: Check if expired
+  // Rule 4a: Check if expired (Africa/Maputo calendar)
   if (expiryDate) {
-    const expiry = new Date(expiryDate);
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    if (!isNaN(expiry.getTime()) && expiry < today) {
+    const expMs = parseIsoDateToUtcMs(expiryDate);
+    const todayMs = parseIsoDateToUtcMs(getTodayInMaputoIso());
+    if (expMs !== null && todayMs !== null && expMs < todayMs) {
       return {
         status: 'expired',
         label: 'Expired — Renewal Required',
@@ -419,128 +420,239 @@ export async function updateDmcVerificationStatus(
 // 2. Travel Package Operations (Stored in activities_trips)
 // -------------------------------------------------------------
 
+function stripDmcJsonTimestamps<T extends Record<string, any>>(obj: T): T {
+  const clean: Record<string, any> = {};
+  for (const [key, value] of Object.entries(obj)) {
+    if (value === undefined) continue;
+    if (value && typeof value === 'object' && ('_methodName' in value || typeof (value as any).isEqual === 'function')) {
+      continue;
+    }
+    clean[key] = value;
+  }
+  return clean as T;
+}
+
 /**
- * Creates a new Travel Package for a DMC partner.
+ * Creates a new Travel Package for a DMC partner via POST /api/activities.
  */
 export async function createTravelPackage(
   packageData: Omit<TravelPackage, 'id' | 'createdAt' | 'updatedAt'>
 ): Promise<TravelPackage> {
   const currentUser = auth.currentUser;
-  const hostId = (packageData as any).dmcId || (packageData as any).hostId || currentUser?.uid;
-  if (!currentUser && !hostId) {
+  if (!currentUser || typeof (currentUser as any).getIdToken !== 'function') {
     throw new Error('Authentication required: You must be logged in to create a travel package.');
   }
-  const verifStatus = await checkHostVerificationStatus(hostId);
-  if (verifStatus.isSuspended) {
-    throw new Error('Host account is suspended. Cannot create or publish travel packages.');
+
+  const idToken = await currentUser.getIdToken();
+  if (!idToken) {
+    throw new Error('Authentication required: Missing valid session token.');
   }
 
-  let targetStatus = (packageData as any).status || 'published';
-  if (targetStatus !== 'draft') {
-    targetStatus = verifStatus.isVerified ? ((packageData as any).status || 'published') : 'pending';
+  const targetStatus = (packageData as any).status || 'published';
+  const basePrice = Number(packageData.pricePerPersonMzn ?? (packageData as any).priceAdult ?? 0);
+  if (targetStatus !== 'draft' && (!Number.isFinite(basePrice) || basePrice <= 0)) {
+    throw new Error('Package base price per person must be greater than zero.');
   }
 
-  const now = new Date().toISOString();
-  const firestorePayload = sanitizeFirestorePayload(
-    stripInternalFinancialFields({
-      ...packageData,
-      hostId,
-      status: targetStatus,
-      isHostVerified: verifStatus.isVerified,
-    type: 'dmc_package',
-    city: packageData.primaryDestination || (packageData.destinations && packageData.destinations[0]) || 'Mozambique',
-    priceAdult: packageData.pricePerPersonMzn,
-    maxGuests: packageData.maxGroupSize,
-    minGuests: packageData.minGroupSize,
-    duration: `${packageData.durationDays} Days / ${packageData.durationNights} Nights`,
-    meetingPoint: packageData.pickupLocation || 'Maputo International Airport (MPM)',
-    pickup: {
-      offered: true,
-      location: packageData.pickupLocation || 'Maputo / Designated Arrival Port',
-      instructions: packageData.meetingPointInstructions || 'Included meet-and-greet transfer'
-    },
-    scheduleType: packageData.scheduleType === 'scheduled_dates' ? 'specific_dates' : 'flexible',
-    specificDates: packageData.departureDates || [],
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp()
-    })
+  if (Object.prototype.hasOwnProperty.call(packageData, 'partnerServiceFee')) {
+    const feeCheck = validateHostFeeInput((packageData as any).partnerServiceFee, 'Partner Service Fee');
+    if (feeCheck.ok === false) {
+      throw new Error(feeCheck.error);
+    }
+  }
+
+  if (Object.prototype.hasOwnProperty.call(packageData, 'partnerServiceFeeBasis')) {
+    const basisCheck = validatePartnerServiceFeeBasis(
+      (packageData as any).partnerServiceFeeBasis,
+      DMC_PACKAGE_SERVICE_FEE_BASES
+    );
+    if (basisCheck.ok === false) {
+      throw new Error(basisCheck.error);
+    }
+  }
+
+  if (targetStatus !== 'draft' && Array.isArray(packageData.departureDates) && packageData.departureDates.length > 0) {
+    const todayMaputo = getTodayInMaputoIso();
+    for (const depDate of packageData.departureDates) {
+      if (!isStrictlyIsoDate(depDate) || depDate < todayMaputo) {
+        throw new Error(`Departure date (${depDate}) must be today or a future date in Africa/Maputo.`);
+      }
+    }
+  }
+
+  if ((packageData as any).specialOffer?.enabled) {
+    const promoCheck = validatePromotionDraft({
+      regularPrice: basePrice,
+      offer: (packageData as any).specialOffer,
+    });
+    if (!promoCheck.valid) {
+      throw new Error(promoCheck.error || 'Invalid promotional offer configuration.');
+    }
+  }
+
+  const requestBody = sanitizeFirestorePayload(
+    stripDmcJsonTimestamps(
+      stripInternalFinancialFields({
+        ...packageData,
+        hostId: currentUser.uid,
+        status: targetStatus,
+        type: 'dmc_package',
+        currency: 'MZN',
+        city: packageData.primaryDestination || (packageData.destinations && packageData.destinations[0]) || 'Mozambique',
+        priceAdult: packageData.pricePerPersonMzn,
+        maxGuests: packageData.maxGroupSize,
+        minGuests: packageData.minGroupSize,
+        duration: `${packageData.durationDays} Days / ${packageData.durationNights} Nights`,
+        meetingPoint: packageData.pickupLocation || 'Maputo International Airport (MPM)',
+        pickup: {
+          offered: true,
+          location: packageData.pickupLocation || 'Maputo / Designated Arrival Port',
+          instructions: packageData.meetingPointInstructions || 'Included meet-and-greet transfer'
+        },
+        scheduleType: packageData.scheduleType || 'flexible_daily',
+        specificDates: packageData.departureDates || [],
+      })
+    )
   );
 
-  let packageId = 'pkg_' + Date.now();
-  let effectiveStatus = targetStatus;
-  let isLocalDraft = false;
+  const res = await fetch('/api/activities', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify(requestBody),
+  });
 
-  try {
-    const coll = collection(db, PACKAGES_COLLECTION);
-    const docRef = await addDoc(coll, firestorePayload);
-    packageId = docRef.id;
-  } catch (err) {
-    console.warn('Firestore write for travel package failed, saving as unpersisted local draft:', err);
-    effectiveStatus = 'draft';
-    isLocalDraft = true;
+  const resJson = await res.json().catch(() => ({}));
+  if (!res.ok || !resJson?.success) {
+    throw new Error(resJson?.error || `Failed to create travel package (HTTP ${res.status}).`);
   }
 
+  const savedActivity = resJson.activity || {};
+  const now = new Date().toISOString();
   const newPkg: TravelPackage = {
     ...packageData,
-    id: packageId,
-    status: effectiveStatus as any,
+    ...savedActivity,
+    id: resJson.id || savedActivity.id,
+    hostId: savedActivity.hostId || currentUser.uid,
+    status: (savedActivity.status || targetStatus) as any,
     currency: 'MZN',
-    createdAt: now,
-    updatedAt: now,
-    ...(isLocalDraft ? { isLocalDraft: true } : {})
+    pricePerPersonMzn: Number(savedActivity.pricePerPersonMzn ?? savedActivity.priceAdult ?? packageData.pricePerPersonMzn),
+    minGroupSize: Number(savedActivity.minGroupSize ?? savedActivity.minGuests ?? packageData.minGroupSize),
+    maxGroupSize: Number(savedActivity.maxGroupSize ?? savedActivity.maxGuests ?? packageData.maxGroupSize),
+    departureDates: savedActivity.departureDates || savedActivity.specificDates || packageData.departureDates || [],
+    createdAt: savedActivity.createdAt || now,
+    updatedAt: savedActivity.updatedAt || now,
   };
 
-  // Cache to local storage only with accurate status (draft if unpersisted)
   const localList = getLocalItems<TravelPackage>(STORAGE_KEY_PACKAGES);
-  saveLocalItems(STORAGE_KEY_PACKAGES, [newPkg, ...localList.filter(p => p.id !== packageId)]);
+  saveLocalItems(STORAGE_KEY_PACKAGES, [newPkg, ...localList.filter(p => p.id !== newPkg.id)]);
 
   return newPkg;
 }
 
 /**
- * Updates an existing travel package.
+ * Updates an existing travel package via PATCH /api/activities/:id.
  */
 export async function updateTravelPackage(
   packageId: string,
   updates: Partial<TravelPackage>
 ): Promise<boolean> {
-  const now = new Date().toISOString();
+  if (!packageId) {
+    throw new Error('Travel package ID is required for updates.');
+  }
+  if (packageId.startsWith('pkg_')) {
+    throw new Error('Cannot update unsynced local travel package.');
+  }
 
-  // Local storage update
+  const currentUser = auth.currentUser;
+  if (!currentUser || typeof (currentUser as any).getIdToken !== 'function') {
+    throw new Error('Authentication required: You must be logged in to update a travel package.');
+  }
+
+  const idToken = await currentUser.getIdToken();
+  if (!idToken) {
+    throw new Error('Authentication required: Missing valid session token.');
+  }
+
+  if (Object.prototype.hasOwnProperty.call(updates, 'partnerServiceFee')) {
+    const feeCheck = validateHostFeeInput((updates as any).partnerServiceFee, 'Partner Service Fee');
+    if (feeCheck.ok === false) {
+      throw new Error(feeCheck.error);
+    }
+  }
+
+  if (Object.prototype.hasOwnProperty.call(updates, 'partnerServiceFeeBasis')) {
+    const basisCheck = validatePartnerServiceFeeBasis(
+      (updates as any).partnerServiceFeeBasis,
+      DMC_PACKAGE_SERVICE_FEE_BASES
+    );
+    if (basisCheck.ok === false) {
+      throw new Error(basisCheck.error);
+    }
+  }
+
+  const hasPriceUpdate = updates.pricePerPersonMzn !== undefined || (updates as any).priceAdult !== undefined;
+  const nextBasePrice = Number(updates.pricePerPersonMzn ?? (updates as any).priceAdult);
+  if (hasPriceUpdate && (!Number.isFinite(nextBasePrice) || nextBasePrice <= 0)) {
+    throw new Error('Package base price per person must be greater than zero.');
+  }
+
+  if ((updates as any).specialOffer?.enabled && hasPriceUpdate) {
+    const promoCheck = validatePromotionDraft({
+      regularPrice: nextBasePrice,
+      offer: (updates as any).specialOffer,
+    });
+    if (!promoCheck.valid) {
+      throw new Error(promoCheck.error || 'Invalid promotional offer configuration.');
+    }
+  }
+
+  const payloadUpdates: Record<string, any> = {
+    ...updates,
+    type: 'dmc_package',
+  };
+  if (updates.pricePerPersonMzn !== undefined) {
+    payloadUpdates.priceAdult = updates.pricePerPersonMzn;
+  }
+  if (updates.maxGroupSize !== undefined) {
+    payloadUpdates.maxGuests = updates.maxGroupSize;
+  }
+  if (updates.minGroupSize !== undefined) {
+    payloadUpdates.minGuests = updates.minGroupSize;
+  }
+  if (updates.departureDates !== undefined) {
+    payloadUpdates.specificDates = updates.departureDates;
+  }
+
+  const cleanUpdates = sanitizeFirestorePayload(
+    stripDmcJsonTimestamps(stripInternalFinancialFields(payloadUpdates))
+  );
+
+  const res = await fetch(`/api/activities/${packageId}`, {
+    method: 'PATCH',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify(cleanUpdates),
+  });
+
+  const resJson = await res.json().catch(() => ({}));
+  if (!res.ok || !resJson?.success) {
+    throw new Error(resJson?.error || `Failed to update travel package (HTTP ${res.status}).`);
+  }
+
+  const now = new Date().toISOString();
   const localList = getLocalItems<TravelPackage>(STORAGE_KEY_PACKAGES);
   const idx = localList.findIndex(p => p.id === packageId);
   if (idx >= 0) {
-    localList[idx] = { ...localList[idx], ...updates, updatedAt: now };
+    localList[idx] = { ...localList[idx], ...(resJson.activity || updates), updatedAt: now };
     saveLocalItems(STORAGE_KEY_PACKAGES, localList);
   }
 
-  // Firestore update
-  try {
-    if (packageId && !packageId.startsWith('pkg_')) {
-      const docRef = doc(db, PACKAGES_COLLECTION, packageId);
-      const firestoreUpdates: any = {
-        ...updates,
-        updatedAt: serverTimestamp()
-      };
-      if (updates.pricePerPersonMzn !== undefined) {
-        firestoreUpdates.priceAdult = updates.pricePerPersonMzn;
-      }
-      if (updates.maxGroupSize !== undefined) {
-        firestoreUpdates.maxGuests = updates.maxGroupSize;
-      }
-      if (updates.minGroupSize !== undefined) {
-        firestoreUpdates.minGuests = updates.minGroupSize;
-      }
-      if (updates.departureDates !== undefined) {
-        firestoreUpdates.specificDates = updates.departureDates;
-      }
-      await updateDoc(docRef, sanitizeFirestorePayload(stripInternalFinancialFields(firestoreUpdates)));
-    }
-    return true;
-  } catch (err) {
-    console.warn('Firestore update for travel package failed:', err);
-    return true;
-  }
+  return true;
 }
 
 /**

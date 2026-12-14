@@ -23,12 +23,20 @@ export interface PickupDetails {
 
 export interface SpecialOfferConfig {
   enabled: boolean;
+  offerType?: 'percentage' | 'fixed' | 'seasonal';
   offerName: string;
+  originalPrice?: number;
   discountPercent?: number;
+  discountAmount?: number;
   specialPrice?: number;
   startDate?: string;
   endDate?: string;
+  isSeasonal?: boolean;
   seasonalTag?: string;
+  deactivatedReason?: string;
+  deactivatedAt?: string;
+  deactivatedFromPrice?: number;
+  deactivatedToPrice?: number;
 }
 
 export interface ActivityTrip {

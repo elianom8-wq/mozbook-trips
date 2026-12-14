@@ -218,7 +218,7 @@ export default function CheckoutSummaryModal({
               const policy = CANCELLATION_POLICY_TIERS[effectiveTierId] || CANCELLATION_POLICY_TIERS.flexible;
               const deadlineIso = calculateCancellationDeadline(booking.startDate, policy.cutoffHours);
               const deadlineDate = new Date(deadlineIso);
-              const formattedDeadline = `${deadlineDate.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })} at ${deadlineDate.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })} CAT`;
+              const formattedDeadline = `${deadlineDate.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'Africa/Maputo' })} at ${deadlineDate.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', timeZone: 'Africa/Maputo' })} CAT`;
 
               return (
                 <div className="mt-2.5 p-3 rounded-xl bg-emerald-50/60 border border-emerald-200/80 text-[11px] text-emerald-950 space-y-1">

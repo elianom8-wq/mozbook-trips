@@ -360,3 +360,135 @@ export function getDisplayAvailabilityText(
   return rawDates;
 }
 
+/**
+ * Generates an exclusive-end list of YYYY-MM-DD calendar dates in UTC from startDate (inclusive)
+ * to endDate (exclusive), avoiding local timezone / DST drift from Date#setDate.
+ */
+export function getUtcDateRangeList(startDate?: string | null, endDate?: string | null): string[] {
+  const startMs = parseIsoDateToUtcMs(startDate);
+  const endMs = parseIsoDateToUtcMs(endDate);
+  if (startMs === null || endMs === null || endMs <= startMs) {
+    return [];
+  }
+  const result: string[] = [];
+  for (let ms = startMs; ms < endMs; ms += MS_PER_DAY) {
+    result.push(new Date(ms).toISOString().split('T')[0]);
+  }
+  return result;
+}
+
+/**
+ * Formats a YYYY-MM-DD calendar date (or ISO string) strictly in UTC calendar coordinates
+ * so negative-UTC browsers never render the previous calendar day.
+ */
+export function formatIsoDateCalendar(
+  dateStr?: string | null,
+  options: Intl.DateTimeFormatOptions = { day: 'numeric', month: 'short', year: 'numeric' },
+  locale = 'en-GB'
+): string {
+  if (!dateStr || typeof dateStr !== 'string') return '';
+  const utcMs = parseIsoDateToUtcMs(dateStr);
+  if (utcMs === null) return dateStr;
+  return new Date(utcMs).toLocaleDateString(locale, {
+    ...options,
+    timeZone: 'UTC',
+  });
+}
+
+export interface ExperienceDateValidationResult {
+  valid: boolean;
+  normalizedDate: string;
+  error?: string;
+}
+
+/**
+ * Authoritative booking-date validator for Activities, Trips, Transport, DMC Travel Packages,
+ * and Rescheduling in Africa/Maputo calendar time:
+ * - Today is allowed; yesterday/past dates are rejected; tomorrow and all future dates are allowed.
+ * - Malformed/non-YYYY-MM-DD dates are rejected.
+ * - Operator blockedDates are rejected.
+ * - Scheduled specificDates / DMC departureDates are enforced when configured.
+ */
+export function validateExperienceBookingDate(params: {
+  date?: string | null;
+  offeringType?: string | null;
+  activityType?: string | null;
+  scheduleType?: string | null;
+  specificDates?: string[] | null;
+  departureDates?: string[] | null;
+  blockedDates?: string[] | null;
+  now?: Date;
+  referenceTodayIso?: string;
+}): ExperienceDateValidationResult {
+  const normalizedDate = typeof params.date === 'string' ? params.date.trim() : '';
+
+  if (!normalizedDate || !isStrictlyIsoDate(normalizedDate)) {
+    return {
+      valid: false,
+      normalizedDate: '',
+      error: 'Please select a valid booking date in YYYY-MM-DD format.',
+    };
+  }
+
+  const todayMaputo = params.referenceTodayIso || getTodayInMaputoIso(params.now);
+  if (normalizedDate < todayMaputo) {
+    return {
+      valid: false,
+      normalizedDate,
+      error: `Booking date (${normalizedDate}) cannot be in the past. Today in Mozambique (Africa/Maputo) is ${todayMaputo}.`,
+    };
+  }
+
+  const blocked = Array.isArray(params.blockedDates)
+    ? params.blockedDates.map((d) => (typeof d === 'string' ? d.trim() : '')).filter(Boolean)
+    : [];
+  if (blocked.includes(normalizedDate)) {
+    return {
+      valid: false,
+      normalizedDate,
+      error: `The date ${normalizedDate} has been blocked by the operator and is unavailable.`,
+    };
+  }
+
+  const specificDates = Array.isArray(params.specificDates)
+    ? params.specificDates.map((d) => (typeof d === 'string' ? d.trim() : '')).filter(Boolean)
+    : [];
+  const departureDates = Array.isArray(params.departureDates)
+    ? params.departureDates.map((d) => (typeof d === 'string' ? d.trim() : '')).filter(Boolean)
+    : [];
+
+  const effectiveOfferingType = params.offeringType ?? params.activityType ?? null;
+
+  if (effectiveOfferingType === 'dmc_package') {
+    const usesScheduledDepartures =
+      params.scheduleType === 'scheduled_dates' ||
+      (departureDates.length > 0 &&
+        params.scheduleType !== 'flexible_daily' &&
+        params.scheduleType !== 'on_request');
+    if (usesScheduledDepartures && !departureDates.includes(normalizedDate)) {
+      return {
+        valid: false,
+        normalizedDate,
+        error: `Selected departure date (${normalizedDate}) is not an available scheduled departure for this travel package.`,
+      };
+    }
+  } else {
+    const usesSpecificDates =
+      params.scheduleType === 'specific_dates' ||
+      (specificDates.length > 0 && params.scheduleType !== 'recurring');
+    if (usesSpecificDates && !specificDates.includes(normalizedDate)) {
+      return {
+        valid: false,
+        normalizedDate,
+        error: `Selected date (${normalizedDate}) is not available in this experience's scheduled dates.`,
+      };
+    }
+  }
+
+  return {
+    valid: true,
+    normalizedDate,
+  };
+}
+
+

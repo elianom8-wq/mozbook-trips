@@ -89,6 +89,57 @@ service cloud.firestore {
       ]);
     }
 
+    function isValidIsoDateString(d) {
+      return d is string && d.matches('^\\d{4}-\\d{2}-\\d{2}$');
+    }
+
+    function isValidPromotionObject(offer, regularPrice) {
+      return offer is map &&
+             (
+               offer.enabled != true ||
+               (
+                 offer.originalPrice is number &&
+                 offer.originalPrice > 0 &&
+                 regularPrice is number &&
+                 offer.originalPrice == regularPrice &&
+                 offer.specialPrice is number &&
+                 offer.specialPrice > 0 &&
+                 offer.specialPrice < offer.originalPrice &&
+                 isValidIsoDateString(offer.startDate) &&
+                 isValidIsoDateString(offer.endDate) &&
+                 offer.startDate <= offer.endDate &&
+                 'offerType' in offer &&
+                 offer.offerType in ['percentage', 'fixed', 'seasonal'] &&
+                 (offer.offerType != 'percentage' || (offer.discountPercent is number && offer.discountPercent > 0 && offer.discountPercent < 100)) &&
+                 (offer.offerType != 'fixed' || (offer.discountAmount is number && offer.discountAmount > 0 && offer.discountAmount < offer.originalPrice))
+               )
+             );
+    }
+
+    function isValidAccommodationUnit(unit) {
+      return unit is map &&
+             unit.price is number && unit.price > 0 &&
+             (!('specialOffer' in unit) || unit.specialOffer == null || isValidPromotionObject(unit.specialOffer, unit.price));
+    }
+
+    function hasValidAccommodationUnits(data) {
+      return !('accommodations' in data) ||
+             data.accommodations == null ||
+             (
+               data.accommodations is list &&
+               (data.accommodations.size() <= 0 || isValidAccommodationUnit(data.accommodations[0])) &&
+               (data.accommodations.size() <= 1 || isValidAccommodationUnit(data.accommodations[1])) &&
+               (data.accommodations.size() <= 2 || isValidAccommodationUnit(data.accommodations[2])) &&
+               (data.accommodations.size() <= 3 || isValidAccommodationUnit(data.accommodations[3])) &&
+               (data.accommodations.size() <= 4 || isValidAccommodationUnit(data.accommodations[4])) &&
+               (data.accommodations.size() <= 5 || isValidAccommodationUnit(data.accommodations[5])) &&
+               (data.accommodations.size() <= 6 || isValidAccommodationUnit(data.accommodations[6])) &&
+               (data.accommodations.size() <= 7 || isValidAccommodationUnit(data.accommodations[7])) &&
+               (data.accommodations.size() <= 8 || isValidAccommodationUnit(data.accommodations[8])) &&
+               (data.accommodations.size() <= 9 || isValidAccommodationUnit(data.accommodations[9]))
+             );
+    }
+
     function isValidListing(data) {
       return data.keys().hasAll(['title', 'location', 'price', 'hostId']) &&
              data.title is string && data.title.size() > 0 && data.title.size() <= 150 &&
@@ -98,6 +149,8 @@ service cloud.firestore {
              isValidOptionalFee(data, 'serviceFee') &&
              isValidOptionalFee(data, 'bedAndBreakfastFee') &&
              isValidBedAndBreakfastGuestBasis(data) &&
+             (!('specialOffer' in data) || data.specialOffer == null || isValidPromotionObject(data.specialOffer, data.price)) &&
+             hasValidAccommodationUnits(data) &&
              hasNoInternalFinancialFields(data) &&
              data.hostId == request.auth.uid;
     }
@@ -132,6 +185,9 @@ service cloud.firestore {
              !isShowcaseListingId(data.listingId) &&
              hasNoShowcaseReference(data) &&
              data.userId == request.auth.uid &&
+             isValidIsoDateString(data.startDate) &&
+             isValidIsoDateString(data.endDate) &&
+             data.startDate < data.endDate &&
              data.totalAmount is number && data.totalAmount > 0 &&
              (!('paymentStatus' in data) || data.paymentStatus in ['unpaid', 'pending']) &&
              (!('fulfillmentStatus' in data) || data.fulfillmentStatus in ['unfulfilled']) &&
@@ -181,11 +237,19 @@ service cloud.firestore {
         request.resource.data.hostId == request.auth.uid &&
         request.resource.data.listingId is string &&
         exists(/databases/$(database)/documents/listings/$(request.resource.data.listingId)) &&
-        get(/databases/$(database)/documents/listings/$(request.resource.data.listingId)).data.hostId == request.auth.uid;
+        get(/databases/$(database)/documents/listings/$(request.resource.data.listingId)).data.hostId == request.auth.uid &&
+        isValidPromotionObject(
+          request.resource.data,
+          get(/databases/$(database)/documents/listings/$(request.resource.data.listingId)).data.price
+        );
       allow update: if isAuthenticated() &&
         resource.data.hostId == request.auth.uid &&
         request.resource.data.hostId == resource.data.hostId &&
-        request.resource.data.listingId == resource.data.listingId;
+        request.resource.data.listingId == resource.data.listingId &&
+        isValidPromotionObject(
+          request.resource.data,
+          get(/databases/$(database)/documents/listings/$(request.resource.data.listingId)).data.price
+        );
       allow delete: if isAuthenticated() &&
         resource.data.hostId == request.auth.uid;
     }
@@ -223,18 +287,39 @@ service cloud.firestore {
         resource.data.userId == request.auth.uid || 
         get(/databases/$(database)/documents/listings/$(resource.data.listingId)).data.hostId == request.auth.uid
       );
-      allow create: if isAuthenticated() &&
-        !isShowcaseListingId(bookingId) &&
-        isValidBooking(request.resource.data);
-      allow update: if isAuthenticated() && (
+      // Direct client booking creation is blocked: all reservations must go through
+      // the authoritative backend reservation endpoint (/api/bookings/reserve via Admin SDK),
+      // enforcing Africa/Maputo date checks, canonical pricing, and atomic inventory holds.
+      allow create: if false;
+      allow update: if isAuthenticated() && !isShowcaseListingId(bookingId) && (
         isAdmin() ||
         (resource.data.userId == request.auth.uid && 
          isValidBooking(request.resource.data) &&
          request.resource.data.listingId == resource.data.listingId &&
          request.resource.data.userId == resource.data.userId &&
+         request.resource.data.totalAmount == resource.data.totalAmount &&
+         request.resource.data.startDate == resource.data.startDate &&
+         request.resource.data.endDate == resource.data.endDate &&
          request.resource.data.paymentStatus == resource.data.paymentStatus &&
          (!('fulfillmentStatus' in request.resource.data) || request.resource.data.fulfillmentStatus == resource.data.fulfillmentStatus))
       );
+    }
+
+    function resolveActivityRegularPrice(data) {
+      return data.pricingType == 'per_group'
+        ? (('priceGroup' in data && data.priceGroup is number) ? data.priceGroup : (('price' in data && data.price is number) ? data.price : 0))
+        : (data.pricingType in ['per_booking', 'per_day', 'per_vehicle', 'per_trip']
+            ? (('pricePerBooking' in data && data.pricePerBooking is number) ? data.pricePerBooking : (('price' in data && data.price is number) ? data.price : 0))
+            : (('priceAdult' in data && data.priceAdult is number) ? data.priceAdult : (('price' in data && data.price is number) ? data.price : 0)));
+    }
+
+    function isValidActivityPromotion(data) {
+      return !('specialOffer' in data) ||
+             data.specialOffer == null ||
+             isValidPromotionObject(
+               data.specialOffer,
+               resolveActivityRegularPrice(data)
+             );
     }
 
     // Host Activities & Trips Rules
@@ -251,6 +336,7 @@ service cloud.firestore {
         request.resource.data.hostId == request.auth.uid &&
         isValidOptionalFee(request.resource.data, 'partnerServiceFee') &&
         isValidOptionalPartnerServiceFeeBasis(request.resource.data) &&
+        isValidActivityPromotion(request.resource.data) &&
         hasNoInternalFinancialFields(request.resource.data) &&
         (request.resource.data.status != 'published' || isVerifiedHost(request.auth.uid) || isAdmin());
       allow update: if isAuthenticated() && (
@@ -260,6 +346,7 @@ service cloud.firestore {
          request.resource.data.hostId == request.auth.uid &&
          isValidOptionalFee(request.resource.data, 'partnerServiceFee') &&
          isValidOptionalPartnerServiceFeeBasis(request.resource.data) &&
+         isValidActivityPromotion(request.resource.data) &&
          hasNoInternalFinancialFields(request.resource.data) &&
          (request.resource.data.status != 'published' || resource.data.status == 'published' || isVerifiedHost(request.auth.uid) || isAdmin()))
       );
@@ -278,26 +365,21 @@ service cloud.firestore {
         (request.auth.token.email != null && resource.data.customerEmail == request.auth.token.email) ||
         resource.data.userId == request.auth.uid
       );
-      // Authenticated travelers can submit an initial pending reservation
-      allow create: if isAuthenticated() &&
-                       !isShowcaseListingId(bookingId) &&
-                       request.resource.data.keys().hasAll(['activityId', 'activityTitle', 'customerName', 'customerPhone', 'date', 'totalMzn']) &&
-                       request.resource.data.activityId is string &&
-                       request.resource.data.activityId.size() > 0 &&
-                       !isShowcaseListingId(request.resource.data.activityId) &&
-                       hasNoShowcaseReference(request.resource.data) &&
-                       (!('userId' in request.resource.data) || request.resource.data.userId == request.auth.uid) &&
-                       request.resource.data.totalMzn is number && request.resource.data.totalMzn > 0 &&
-                       (!('status' in request.resource.data) || request.resource.data.status == 'pending') &&
-                       (!('paymentStatus' in request.resource.data) || request.resource.data.paymentStatus in ['unpaid', 'pending']) &&
-                       (!('fulfillmentStatus' in request.resource.data) || request.resource.data.fulfillmentStatus == 'unfulfilled');
-      // Updates: Client cannot alter paymentStatus, fulfillmentStatus, or immutable identifiers without admin
-      allow update: if isAuthenticated() && (
+      // Direct client activity booking creation is blocked: all reservations must go through
+      // the authoritative backend reservation endpoint (/api/bookings/reserve via Admin SDK),
+      // enforcing Africa/Maputo date checks, canonical pricing, and atomic inventory holds.
+      allow create: if false;
+      // Updates: Client cannot alter paymentStatus, fulfillmentStatus, totalMzn, date, or immutable identifiers without admin
+      allow update: if isAuthenticated() && !isShowcaseListingId(bookingId) && (
         isAdmin() ||
         (
           hasNoShowcaseReference(request.resource.data) &&
           request.resource.data.activityId is string &&
+          !isShowcaseListingId(request.resource.data.activityId) &&
           request.resource.data.activityId == resource.data.activityId &&
+          isValidIsoDateString(request.resource.data.date) &&
+          request.resource.data.totalMzn == resource.data.totalMzn &&
+          request.resource.data.date == resource.data.date &&
           ((!('userId' in resource.data) && !('userId' in request.resource.data)) || (('userId' in resource.data) && ('userId' in request.resource.data) && request.resource.data.userId == resource.data.userId)) &&
           ((!('hostId' in resource.data) && !('hostId' in request.resource.data)) || (('hostId' in resource.data) && ('hostId' in request.resource.data) && request.resource.data.hostId == resource.data.hostId)) &&
           (
@@ -356,14 +438,35 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    function isValidTravelGroup(data) {
+      return data.keys().hasAll(['ownerId', 'name', 'destination', 'startDate', 'endDate']) &&
+             data.ownerId is string && data.ownerId.size() > 0 &&
+             data.name is string && data.name.size() > 0 && data.name.size() <= 120 &&
+             data.destination is string && data.destination.size() > 0 && data.destination.size() <= 150 &&
+             isValidIsoDateString(data.startDate) &&
+             isValidIsoDateString(data.endDate) &&
+             data.endDate >= data.startDate;
+    }
+
     // Travel Companion / Group Bookings Rules
     match /travel_groups/{groupId} {
       allow read: if true;
-      allow create: if isAuthenticated() && request.resource.data.ownerId == request.auth.uid;
+      allow create: if isAuthenticated() &&
+                       request.resource.data.ownerId == request.auth.uid &&
+                       isValidTravelGroup(request.resource.data);
       allow update: if isAuthenticated() && (
-        resource.data.ownerId == request.auth.uid || 
-        request.resource.data.ownerId == resource.data.ownerId ||
-        isAdmin()
+        isAdmin() ||
+        (
+          resource.data.ownerId == request.auth.uid &&
+          request.resource.data.ownerId == resource.data.ownerId &&
+          isValidTravelGroup(request.resource.data)
+        ) ||
+        (
+          request.resource.data.ownerId == resource.data.ownerId &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['membersCount', 'updatedAt']) &&
+          request.resource.data.membersCount is number &&
+          request.resource.data.membersCount >= 1
+        )
       );
       allow delete: if isAuthenticated() && (resource.data.ownerId == request.auth.uid || isAdmin());
     }

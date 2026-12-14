@@ -22,7 +22,10 @@ import {
 import { isShowcaseListingId } from '../data/mockListings';
 import {
   getConfiguredMinNights,
+  getTodayInMaputoIso,
+  getUtcDateRangeList,
   parseIsoDateToUtcMs,
+  validateExperienceBookingDate,
   validateStayMinimumDuration,
   validateBookingDateRange,
 } from '../utils/minimumStay';
@@ -31,8 +34,71 @@ import {
   calculateCustomerStayPriceBreakdown,
   sanitizeCancellationSettlementForCustomer,
 } from '../utils/listingFees';
+import { evaluatePromotion, PromotionEvaluationResult } from '../utils/pricingEngine';
 
 export const HOLD_DURATION_MS = 15 * 60 * 1000; // 15 minutes
+
+export function resolveAuthoritativeStayPricing(params: {
+  listing: Record<string, any>;
+  nights: number;
+  adults?: number;
+  children?: number;
+  accommodationId?: string | null;
+  now?: Date;
+  referenceTodayIso?: string;
+}): {
+  effectiveNightlyRate: number;
+  promotionEvaluation: PromotionEvaluationResult;
+  stayBreakdown: ReturnType<typeof calculateCustomerStayPriceBreakdown>;
+  selectedAccommodation: Record<string, any> | null;
+} {
+  const { listing, nights, adults, children, accommodationId, now, referenceTodayIso } = params;
+
+  let regularPrice = Number(listing?.price || 0);
+  let activeOffer = listing?.specialOffer;
+  let selectedAccommodation: Record<string, any> | null = null;
+
+  if (accommodationId) {
+    const units = Array.isArray(listing?.accommodations) ? listing.accommodations : [];
+    const matched = units.find((u: any) => u && u.id === accommodationId);
+    if (!matched) {
+      throw new InventoryError(
+        400,
+        `Selected accommodation unit '${accommodationId}' was not found on this listing.`
+      );
+    }
+    if (matched.active === false) {
+      throw new InventoryError(
+        400,
+        `Selected accommodation unit '${matched.name || accommodationId}' is currently inactive and unavailable.`
+      );
+    }
+    selectedAccommodation = matched;
+    regularPrice = Number(matched.price || 0);
+    activeOffer = matched.specialOffer;
+  }
+
+  const promotionEvaluation = evaluatePromotion({
+    regularPrice,
+    offer: activeOffer,
+    now,
+    referenceTodayIso,
+  });
+  const effectiveNightlyRate = promotionEvaluation.effectivePrice;
+  const stayBreakdown = calculateCustomerStayPriceBreakdown({
+    nightlyRate: effectiveNightlyRate,
+    nights,
+    adults,
+    children,
+    listing,
+  });
+  return {
+    effectiveNightlyRate,
+    promotionEvaluation,
+    stayBreakdown,
+    selectedAccommodation,
+  };
+}
 
 export class InventoryError extends Error {
   constructor(public statusCode: number, message: string, public details?: any) {
@@ -161,13 +227,11 @@ export async function assertHostNotSuspended(
             throw new InventoryError(403, 'Booking unavailable: Host account is currently suspended for safety or compliance.');
           }
           if (v.expiryDate) {
-            // Check against Mozambique CAT timezone (UTC+2)
-            const catToday = new Date(Date.now() + (2 * 3600000));
-            catToday.setUTCHours(0, 0, 0, 0);
-            const expDate = new Date(v.expiryDate);
-            if (!isNaN(expDate.getTime())) {
-              expDate.setUTCHours(0, 0, 0, 0);
-              const diffDays = Math.ceil((expDate.getTime() - catToday.getTime()) / (1000 * 60 * 60 * 24));
+            // Check against Mozambique CAT timezone (Africa/Maputo, UTC+2)
+            const catTodayMs = parseIsoDateToUtcMs(getTodayInMaputoIso());
+            const expMs = parseIsoDateToUtcMs(v.expiryDate);
+            if (catTodayMs !== null && expMs !== null) {
+              const diffDays = Math.round((expMs - catTodayMs) / (1000 * 60 * 60 * 24));
               // Exceeded 90-day grace period
               if (diffDays < -90) {
                 throw new InventoryError(403, 'Booking unavailable: Host account is currently suspended due to expired credentials.');
@@ -187,7 +251,7 @@ export async function assertHostNotSuspended(
  * Server-authoritative in-memory OCC atomic reservation engine for experiences.
  * Guarantees zero overselling, 15-minute hold windows, and strict customer authentication.
  */
-function reserveExperienceInventoryInMemory(
+export function reserveExperienceInventoryInMemory(
   params: ReserveExperienceParams,
   slotDocId: string,
   requestedSeats: number,
@@ -214,6 +278,20 @@ function reserveExperienceInventoryInMemory(
 
   if (params.status && params.status !== 'published') {
     throw new InventoryError(400, `Booking unavailable: Experience '${params.activityId}' is not published (status: ${params.status}).`);
+  }
+
+  const dateValidation = validateExperienceBookingDate({
+    date: params.date,
+    offeringType: params.activityType,
+    scheduleType: params.scheduleType,
+    specificDates: params.specificDates,
+    departureDates: params.departureDates,
+    blockedDates: params.blockedDates,
+    now: params.now,
+    referenceTodayIso: params.referenceTodayIso,
+  });
+  if (!dateValidation.valid) {
+    throw new InventoryError(400, dateValidation.error || 'Invalid booking date.');
   }
 
   let slot = memoryExperienceSlots.get(slotDocId);
@@ -336,7 +414,7 @@ function reserveExperienceInventoryInMemory(
 export interface ReserveExperienceParams {
   activityId: string;
   activityTitle: string;
-  activityType: 'activity' | 'trip';
+  activityType: 'activity' | 'trip' | 'transport' | 'dmc_package';
   hostId: string;
   date: string; // YYYY-MM-DD
   time?: string;
@@ -358,6 +436,13 @@ export interface ReserveExperienceParams {
   status?: string;
   isHostSuspended?: boolean;
   isCustomerSuspended?: boolean;
+  /** Optional schedule/date test-parity overrides for reserveExperienceInventoryInMemory; Firestore path reads authoritative doc. */
+  scheduleType?: string;
+  specificDates?: string[];
+  departureDates?: string[];
+  blockedDates?: string[];
+  now?: Date;
+  referenceTodayIso?: string;
 }
 
 export interface ReserveStayParams {
@@ -411,10 +496,22 @@ export async function reserveExperienceInventory(params: ReserveExperienceParams
     throw new InventoryError(403, 'Booking unavailable: Host account is currently suspended for safety or compliance.');
   }
 
-  const now = Date.now();
+  // Enforce global Africa/Maputo booking date validity before taking any slot locks
+  const preDateCheck = validateExperienceBookingDate({
+    date: params.date,
+    offeringType: params.activityType,
+    now: params.now,
+    referenceTodayIso: params.referenceTodayIso,
+  });
+  if (!preDateCheck.valid) {
+    throw new InventoryError(400, preDateCheck.error || 'Invalid experience booking date.');
+  }
+
+  const now = params.now ? params.now.getTime() : Date.now();
   const nowIso = new Date(now).toISOString();
   const holdExpiresAtIso = new Date(now + HOLD_DURATION_MS).toISOString();
-  const slotDocId = `${params.activityId}_${params.date}`;
+  const normalizedDate = preDateCheck.normalizedDate;
+  const slotDocId = `${params.activityId}_${normalizedDate}`;
   const requestedSeats = Number(params.totalGuests || 1);
   const bookingId = `bk_exp_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
   const bookingRef = 'MB-EXP-' + Math.floor(100000 + Math.random() * 900000);
@@ -436,7 +533,7 @@ export async function reserveExperienceInventory(params: ReserveExperienceParams
       const bookingsSnap = await adminDb
         .collection('activity_bookings')
         .where('activityId', '==', params.activityId)
-        .where('date', '==', params.date)
+        .where('date', '==', normalizedDate)
         .get();
 
       let initialConfirmedSeats = 0;
@@ -475,7 +572,7 @@ export async function reserveExperienceInventory(params: ReserveExperienceParams
 
       await slotRef.set({
         activityId: params.activityId,
-        date: params.date,
+        date: normalizedDate,
         confirmedSeats: initialConfirmedSeats,
         holds: initialHolds,
         createdAt: nowIso,
@@ -503,8 +600,19 @@ export async function reserveExperienceInventory(params: ReserveExperienceParams
       const hostId = act.hostId || params.hostId;
       await assertHostNotSuspended(hostId, adminDb, transaction);
 
-      if (act.blockedDates && Array.isArray(act.blockedDates) && act.blockedDates.includes(params.date)) {
-        throw new InventoryError(400, `The date ${params.date} has been blocked by the operator and is unavailable.`);
+      // Authoritative Africa/Maputo date, blockedDates, specificDates, and DMC departureDates validation
+      const actDateCheck = validateExperienceBookingDate({
+        date: preDateCheck.normalizedDate,
+        offeringType: act.type || params.activityType,
+        scheduleType: act.scheduleType,
+        specificDates: act.specificDates,
+        departureDates: act.departureDates,
+        blockedDates: act.blockedDates,
+        now: params.now,
+        referenceTodayIso: params.referenceTodayIso,
+      });
+      if (!actDateCheck.valid) {
+        throw new InventoryError(400, actDateCheck.error || 'Invalid experience booking date.');
       }
 
       const totalPhysicalCapacity = Number(act.totalCapacity || act.maxGuests || 10);
@@ -553,10 +661,10 @@ export async function reserveExperienceInventory(params: ReserveExperienceParams
       const remainingSeats = Math.max(0, mozbookCapacity - totalCommittedSeats);
 
       if (requestedSeats > remainingSeats) {
-        console.warn(`[Inventory Conflict] Experience '${params.activityId}' date '${params.date}': requested ${requestedSeats}, remaining ${remainingSeats}/${mozbookCapacity}`);
+        console.warn(`[Inventory Conflict] Experience '${params.activityId}' date '${normalizedDate}': requested ${requestedSeats}, remaining ${remainingSeats}/${mozbookCapacity}`);
         throw new InventoryError(
           409,
-          `Insufficient capacity: only ${remainingSeats} seat(s) remaining on ${params.date}. Cannot reserve ${requestedSeats} seats.`
+          `Insufficient capacity: only ${remainingSeats} seat(s) remaining on ${normalizedDate}. Cannot reserve ${requestedSeats} seats.`
         );
       }
 
@@ -585,9 +693,9 @@ export async function reserveExperienceInventory(params: ReserveExperienceParams
         bookingRef,
         activityId: params.activityId,
         activityTitle: params.activityTitle,
-        activityType: params.activityType,
-        hostId: params.hostId || act.hostId || 'unknown_host',
-        date: params.date,
+        activityType: act.type || params.activityType,
+        hostId: act.hostId || params.hostId || 'unknown_host',
+        date: preDateCheck.normalizedDate,
         time: params.time || '',
         totalGuests: requestedSeats,
         adults: adultsCount,
@@ -616,7 +724,7 @@ export async function reserveExperienceInventory(params: ReserveExperienceParams
         weatherStatus: act.isWeatherDependent ? 'normal' : undefined,
         cancellationSnapshot: buildBookingCancellationSnapshot({
           tierId: act.cancellationTier || (act.isWeatherDependent ? 'weather_dependent' : 'flexible'),
-          startDate: params.date,
+          startDate: normalizedDate,
           startTime: params.time,
           isWeatherDependent: Boolean(act.isWeatherDependent),
           isNonRefundable: Boolean(act.isNonRefundable)
@@ -641,13 +749,13 @@ export async function reserveExperienceInventory(params: ReserveExperienceParams
       transaction.set(bDocRef, newBooking);
       transaction.set(slotRef, {
         activityId: params.activityId,
-        date: params.date,
+        date: normalizedDate,
         confirmedSeats: slotData.confirmedSeats || 0,
         holds: validHolds,
         updatedAt: nowIso
       }, { merge: true });
 
-      console.log(`[Inventory Atomic Lock] Reserved ${requestedSeats} seat(s) on '${params.activityId}' on ${params.date}. Remaining: ${remainingSeats - requestedSeats}/${mozbookCapacity}`);
+      console.log(`[Inventory Atomic Lock] Reserved ${requestedSeats} seat(s) on '${params.activityId}' on ${normalizedDate}. Remaining: ${remainingSeats - requestedSeats}/${mozbookCapacity}`);
 
       return { booking: newBooking };
     });
@@ -1061,16 +1169,14 @@ export async function reserveStayInventory(params: ReserveStayParams) {
         return { reusableBookingId: reusableExistingBookingId };
       }
 
-      // Authoritative pricing calculation strictly from trusted database listing record
+      // Authoritative pricing calculation strictly from trusted database listing/unit record
       const stayNights = nightsList.length;
-      const hasDeal = Boolean(listing.specialOffer?.enabled && listing.specialOffer.specialPrice && Number(listing.specialOffer.specialPrice) > 0);
-      const effectiveNightlyRate = hasDeal ? Number(listing.specialOffer.specialPrice) : Number(listing.price || 0);
-      const stayBreakdown = calculateCustomerStayPriceBreakdown({
-        nightlyRate: effectiveNightlyRate,
+      const { effectiveNightlyRate, stayBreakdown, selectedAccommodation } = resolveAuthoritativeStayPricing({
+        listing,
         nights: stayNights,
         adults: params.adults,
         children: params.children,
-        listing,
+        accommodationId: params.accommodationId,
       });
       const cleaningFee = stayBreakdown.cleaningFee;
       const serviceFee = stayBreakdown.serviceFee;
@@ -1085,7 +1191,7 @@ export async function reserveStayInventory(params: ReserveStayParams) {
         bookingRef,
         listingId: params.listingId,
         listingTitle: params.listingTitle,
-        hostId: params.hostId || listing.hostId || 'unknown_host',
+        hostId: listing.hostId || params.hostId || 'unknown_host',
         startDate: params.startDate,
         endDate: params.endDate,
         checkInDate: params.startDate,
@@ -1107,7 +1213,8 @@ export async function reserveStayInventory(params: ReserveStayParams) {
         bedAndBreakfastFee,
         totalAmount: authoritativeTotalAmount,
         currency: 'MZN',
-        accommodationId: params.accommodationId || null,
+        accommodationId: selectedAccommodation?.id || params.accommodationId || null,
+        ...(selectedAccommodation?.name ? { accommodationName: selectedAccommodation.name } : {}),
         travelGroupId: params.travelGroupId || null,
         status: 'pending',
         paymentStatus: 'unpaid',
@@ -1221,11 +1328,12 @@ export async function confirmInventorySlotReservation(
       const bSnap = await adminDb.collection('bookings').doc(bookingId).get();
       if (!bSnap.exists) return;
       const b = bSnap.data()!;
-      const start = new Date(b.checkInDate || b.startDate);
-      const end = new Date(b.checkOutDate || b.endDate);
+      const nightsRange = getUtcDateRangeList(
+        b.checkInDate || b.startDate,
+        b.checkOutDate || b.endDate
+      );
 
-      for (let d = new Date(start); d < end; d.setDate(d.getDate() + 1)) {
-        const nightStr = d.toISOString().split('T')[0];
+      for (const nightStr of nightsRange) {
         const slotRef = adminDb.collection('inventory_stay_slots').doc(`${b.listingId}_${nightStr}`);
         const slotSnap = await slotRef.get();
         if (slotSnap.exists) {
@@ -1314,11 +1422,12 @@ export async function markPaymentInFlight(
       const bSnap = await adminDb.collection('bookings').doc(bookingId).get();
       if (!bSnap.exists) return;
       const b = bSnap.data()!;
-      const start = new Date(b.checkInDate || b.startDate);
-      const end = new Date(b.checkOutDate || b.endDate);
+      const nightsRange = getUtcDateRangeList(
+        b.checkInDate || b.startDate,
+        b.checkOutDate || b.endDate
+      );
 
-      for (let d = new Date(start); d < end; d.setDate(d.getDate() + 1)) {
-        const nightStr = d.toISOString().split('T')[0];
+      for (const nightStr of nightsRange) {
         const slotRef = adminDb.collection('inventory_stay_slots').doc(`${b.listingId}_${nightStr}`);
         const slotSnap = await slotRef.get();
         if (slotSnap.exists) {
@@ -1406,11 +1515,12 @@ export async function releaseInventorySlotReservation(
       const bSnap = await adminDb.collection('bookings').doc(bookingId).get();
       if (!bSnap.exists) return;
       const b = bSnap.data()!;
-      const start = new Date(b.checkInDate || b.startDate);
-      const end = new Date(b.checkOutDate || b.endDate);
+      const nightsRange = getUtcDateRangeList(
+        b.checkInDate || b.startDate,
+        b.checkOutDate || b.endDate
+      );
 
-      for (let d = new Date(start); d < end; d.setDate(d.getDate() + 1)) {
-        const nightStr = d.toISOString().split('T')[0];
+      for (const nightStr of nightsRange) {
         const slotRef = adminDb.collection('inventory_stay_slots').doc(`${b.listingId}_${nightStr}`);
         const slotSnap = await slotRef.get();
         if (slotSnap.exists) {
@@ -1497,7 +1607,7 @@ export async function checkAndSetInventoryAllocation(params: SetInventoryAllocat
     throw new InventoryError(400, 'MozBook allocated capacity must be at least 1.');
   }
 
-  const todayStr = new Date().toISOString().split('T')[0];
+  const todayStr = getTodayInMaputoIso();
 
   // Check upcoming bookings to prevent reducing capacity below active reservations
   if (params.itemType === 'accommodation') {
@@ -1514,11 +1624,12 @@ export async function checkAndSetInventoryAllocation(params: SetInventoryAllocat
       if (b.status === 'cancelled') return;
       if (b.endDate < todayStr) return; // Ignore past bookings
 
-      const start = new Date(b.startDate || b.checkInDate);
-      const end = new Date(b.endDate || b.checkOutDate);
+      const nightsRange = getUtcDateRangeList(
+        b.startDate || b.checkInDate,
+        b.endDate || b.checkOutDate
+      );
 
-      for (let d = new Date(start); d < end; d.setDate(d.getDate() + 1)) {
-        const dStr = d.toISOString().split('T')[0];
+      for (const dStr of nightsRange) {
         dateOccupancyMap[dStr] = (dateOccupancyMap[dStr] || 0) + 1;
       }
     });
@@ -1800,6 +1911,13 @@ export interface RescheduleBookingParams {
  * Atomically checks capacity on newDate, transfers confirmed/held inventory, and releases old date.
  */
 export async function rescheduleExperienceBooking(params: RescheduleBookingParams) {
+  const preDateCheck = validateExperienceBookingDate({
+    date: params.newDate,
+  });
+  if (!preDateCheck.valid) {
+    throw new InventoryError(400, preDateCheck.error || 'Invalid reschedule date.');
+  }
+
   const adminDb = getPrivilegedFirestore();
   const bookingRef = adminDb.collection('activity_bookings').doc(params.bookingId);
   const nowIso = new Date().toISOString();
@@ -1826,9 +1944,9 @@ export async function rescheduleExperienceBooking(params: RescheduleBookingParam
     }
 
     const oldDate = booking.date;
-    const newDate = params.newDate;
+    const candidateNewDate = preDateCheck.normalizedDate;
 
-    if (oldDate === newDate && (!params.newTime || params.newTime === booking.time)) {
+    if (oldDate === candidateNewDate && (!params.newTime || params.newTime === booking.time)) {
       throw new InventoryError(400, 'The new date and time match the current reservation schedule.');
     }
 
@@ -1843,10 +1961,25 @@ export async function rescheduleExperienceBooking(params: RescheduleBookingParam
     }
 
     const act = actSnap.data()!;
+
+    // Enforce global Africa/Maputo booking date & schedule validity for reschedule target date
+    const rescheduleDateCheck = validateExperienceBookingDate({
+      date: candidateNewDate,
+      offeringType: act.type,
+      scheduleType: act.scheduleType,
+      specificDates: act.specificDates,
+      departureDates: act.departureDates,
+      blockedDates: act.blockedDates,
+    });
+    if (!rescheduleDateCheck.valid) {
+      throw new InventoryError(400, rescheduleDateCheck.error || 'Invalid reschedule date.');
+    }
+
+    const normalizedNewDate = rescheduleDateCheck.normalizedDate;
     const mozbookCapacity = Number(act.mozbookAllocatedCapacity || act.maxGuests || 12);
 
     // Read new date inventory slot
-    const newSlotRef = adminDb.collection('inventory_experience_slots').doc(`${activityId}_${newDate}`);
+    const newSlotRef = adminDb.collection('inventory_experience_slots').doc(`${activityId}_${normalizedNewDate}`);
     const newSlotSnap = await transaction.get(newSlotRef);
 
     let committedOnNewDate = 0;
@@ -1864,7 +1997,8 @@ export async function rescheduleExperienceBooking(params: RescheduleBookingParam
           committedOnNewDate += seats;
         } else if (h.status === 'hold') {
           const expTime = new Date(h.holdExpiresAt || 0).getTime();
-          if (expTime > nowMs) {
+          const inFlightTime = h.paymentInFlight ? new Date(h.inFlightUntil || 0).getTime() : 0;
+          if (expTime > nowMs || inFlightTime > nowMs) {
             validHoldsOnNewSlot.push(h);
             committedOnNewDate += seats;
           }
@@ -1876,7 +2010,7 @@ export async function rescheduleExperienceBooking(params: RescheduleBookingParam
     if (requestedSeats > remainingSeatsNewDate) {
       throw new InventoryError(
         409,
-        `Cannot reschedule to ${newDate}: Only ${remainingSeatsNewDate} spaces remaining out of ${mozbookCapacity}.`
+        `Cannot reschedule to ${normalizedNewDate}: Only ${remainingSeatsNewDate} spaces remaining out of ${mozbookCapacity}.`
       );
     }
 
@@ -1894,7 +2028,7 @@ export async function rescheduleExperienceBooking(params: RescheduleBookingParam
       newSlotRef,
       {
         activityId,
-        date: newDate,
+        date: normalizedNewDate,
         mozbookAllocatedCapacity: mozbookCapacity,
         holds: validHoldsOnNewSlot,
         confirmedSeats: committedOnNewDate + (wasConfirmed ? requestedSeats : 0),
@@ -1927,11 +2061,11 @@ export async function rescheduleExperienceBooking(params: RescheduleBookingParam
 
     // Update booking record
     transaction.update(bookingRef, {
-      date: newDate,
+      date: normalizedNewDate,
       time: params.newTime || booking.time || '',
       weatherStatus: 'rescheduled',
       rescheduledFromDate: oldDate,
-      rescheduledToDate: newDate,
+      rescheduledToDate: normalizedNewDate,
       rescheduledAt: nowIso,
       rescheduledBy: params.initiatedBy,
       rescheduleNotes: params.notes || 'Weather-related schedule adjustment',
@@ -1943,11 +2077,109 @@ export async function rescheduleExperienceBooking(params: RescheduleBookingParam
       success: true,
       bookingId: params.bookingId,
       oldDate,
-      newDate,
+      newDate: normalizedNewDate,
       newTime: params.newTime || booking.time,
       rescheduledBy: params.initiatedBy,
       rescheduledAt: nowIso
     };
   });
 }
+
+/**
+ * Inspects whether an unpaid reservation's inventory hold is still active (either unexpired holdExpiresAt
+ * or protected by an active paymentInFlight grace window) across in-memory and Firestore slot stores.
+ */
+export async function inspectBookingHoldState(
+  bookingId: string,
+  category: 'stay' | 'activity' | 'trip',
+  booking: Record<string, any>,
+  nowMs: number = Date.now()
+): Promise<{ isActive: boolean; reason?: string }> {
+  const holdExpiresMs = booking?.holdExpiresAt ? new Date(booking.holdExpiresAt).getTime() : NaN;
+  const bookingInFlightMs = booking?.paymentInFlightUntil ? new Date(booking.paymentInFlightUntil).getTime() : NaN;
+  const bookingHasValidInFlight = Number.isFinite(bookingInFlightMs) && bookingInFlightMs > nowMs;
+  if (bookingHasValidInFlight) {
+    return { isActive: true, reason: 'booking_payment_in_flight' };
+  }
+
+  const slotStore = category === 'stay' ? memoryStaySlots : memoryExperienceSlots;
+  let foundInMemorySlot = false;
+  for (const slot of slotStore.values()) {
+    const matchingHold = slot.holds.find((h) => h.bookingId === bookingId);
+    if (matchingHold) {
+      foundInMemorySlot = true;
+      const expMs = new Date(matchingHold.holdExpiresAt || 0).getTime();
+      const inFlightMs = matchingHold.paymentInFlight ? new Date(matchingHold.inFlightUntil || 0).getTime() : 0;
+      if (matchingHold.status === 'confirmed' || expMs > nowMs || inFlightMs > nowMs) {
+        return { isActive: true, reason: inFlightMs > nowMs ? 'memory_payment_in_flight' : 'memory_active_hold' };
+      }
+    }
+  }
+  if (foundInMemorySlot) {
+    return { isActive: false, reason: 'memory_hold_expired' };
+  }
+
+  try {
+    const adminDb = getPrivilegedFirestore();
+    if (category === 'stay') {
+      const start = booking?.checkInDate || booking?.startDate;
+      const end = booking?.checkOutDate || booking?.endDate;
+      const nights = getUtcDateRangeList(start, end);
+      if (nights.length > 0 && booking?.listingId) {
+        let sawSlotDoc = false;
+        for (const nightStr of nights) {
+          const slotSnap = await adminDb.collection('inventory_stay_slots').doc(`${booking.listingId}_${nightStr}`).get();
+          if (slotSnap.exists) {
+            sawSlotDoc = true;
+            const holds = Array.isArray(slotSnap.data()?.holds) ? slotSnap.data()!.holds : [];
+            const match = holds.find((h: any) => h.bookingId === bookingId);
+            if (!match) {
+              if (Number.isFinite(holdExpiresMs) && holdExpiresMs <= nowMs) {
+                return { isActive: false, reason: 'stay_slot_hold_missing_and_expired' };
+              }
+            } else {
+              const expMs = new Date(match.holdExpiresAt || 0).getTime();
+              const inFlightMs = match.paymentInFlight ? new Date(match.inFlightUntil || 0).getTime() : 0;
+              if (match.status !== 'confirmed' && expMs <= nowMs && inFlightMs <= nowMs) {
+                return { isActive: false, reason: 'stay_slot_hold_expired' };
+              }
+              return { isActive: true, reason: inFlightMs > nowMs ? 'stay_slot_in_flight' : 'stay_slot_active_hold' };
+            }
+          }
+        }
+        if (sawSlotDoc && Number.isFinite(holdExpiresMs) && holdExpiresMs <= nowMs) {
+          return { isActive: false, reason: 'stay_hold_expired' };
+        }
+      }
+    } else if (booking?.activityId && booking?.date) {
+      const slotSnap = await adminDb.collection('inventory_experience_slots').doc(`${booking.activityId}_${booking.date}`).get();
+      if (slotSnap.exists) {
+        const holds = Array.isArray(slotSnap.data()?.holds) ? slotSnap.data()!.holds : [];
+        const match = holds.find((h: any) => h.bookingId === bookingId);
+        if (match) {
+          const expMs = new Date(match.holdExpiresAt || 0).getTime();
+          const inFlightMs = match.paymentInFlight ? new Date(match.inFlightUntil || 0).getTime() : 0;
+          if (match.status === 'confirmed' || expMs > nowMs || inFlightMs > nowMs) {
+            return { isActive: true, reason: inFlightMs > nowMs ? 'exp_slot_in_flight' : 'exp_slot_active_hold' };
+          }
+          return { isActive: false, reason: 'exp_slot_hold_expired' };
+        }
+        if (Number.isFinite(holdExpiresMs) && holdExpiresMs <= nowMs) {
+          return { isActive: false, reason: 'exp_slot_hold_missing_and_expired' };
+        }
+      }
+    }
+  } catch (err: any) {
+    if (!isPermissionDenied(err)) {
+      console.warn('[Inventory] inspectBookingHoldState lookup note:', err?.message || err);
+    }
+  }
+
+  if (Number.isFinite(holdExpiresMs) && holdExpiresMs <= nowMs) {
+    return { isActive: false, reason: 'booking_hold_expired' };
+  }
+
+  return { isActive: true, reason: Number.isFinite(holdExpiresMs) ? 'booking_hold_valid' : 'legacy_no_hold_expiry' };
+}
+
 

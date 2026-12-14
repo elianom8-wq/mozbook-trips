@@ -42,6 +42,16 @@ import {
   AccommodationTypePreset 
 } from '../data/lodgeAccommodations';
 import { UNIT_TYPES, UnitTypeId } from '../data/canonicalAccommodationTaxonomy';
+import { addDaysToIsoDate, getTodayInMaputoIso } from '../utils/minimumStay';
+import {
+  calculateFixedPromotionalPrice,
+  calculatePercentagePromotionalPrice,
+  deactivatePromotionForBasePriceChange,
+  evaluatePromotion,
+  formatPromotionBadgeLabel,
+  PromotionType,
+  validatePromotionDraft,
+} from '../utils/pricingEngine';
 
 export interface AccommodationUnitManagerProps {
   accommodations: LodgeAccommodation[];
@@ -88,9 +98,16 @@ export default function AccommodationUnitManager({
   ]);
   const [photoUrlInput, setPhotoUrlInput] = useState('');
   const [hasSpecialPriceOverride, setHasSpecialPriceOverride] = useState(false);
+  const [unitOfferType, setUnitOfferType] = useState<PromotionType>('percentage');
   const [specialPrice, setSpecialPrice] = useState<number>(2400);
+  const [unitDiscountAmount, setUnitDiscountAmount] = useState<number>(500);
   const [specialOfferName, setSpecialOfferName] = useState('Special Offer');
   const [specialDiscountPercent, setSpecialDiscountPercent] = useState<number>(20);
+  const [unitStartDate, setUnitStartDate] = useState<string>(() => getTodayInMaputoIso());
+  const [unitEndDate, setUnitEndDate] = useState<string>(() => addDaysToIsoDate(getTodayInMaputoIso(), 90));
+  const [existingUnitSpecialOffer, setExistingUnitSpecialOffer] = useState<SpecialOffer | null>(null);
+  const [unitOfferOriginalPrice, setUnitOfferOriginalPrice] = useState<number>(3000);
+  const [unitPromoDeactivatedNotice, setUnitPromoDeactivatedNotice] = useState<string | null>(null);
 
   // UI state for image camera / upload
   const [cameraModalOpen, setCameraModalOpen] = useState(false);
@@ -135,18 +152,39 @@ export default function AccommodationUnitManager({
     setPhotos([...preset.suggestedPhotos]);
     setPhotoUrlInput('');
 
+    const todayIso = getTodayInMaputoIso();
+    const defaultEndIso = addDaysToIsoDate(todayIso, 90);
+    setExistingUnitSpecialOffer(null);
+    setUnitOfferOriginalPrice(preset.suggestedPriceMzn);
+    setUnitPromoDeactivatedNotice(null);
+
     // Pre-configure special pricing if parent property has an active offer
     if (lodgeSpecialOffer && lodgeSpecialOffer.enabled) {
       setHasSpecialPriceOverride(true);
+      const inferredType: PromotionType =
+        lodgeSpecialOffer.offerType === 'fixed'
+          ? 'fixed'
+          : lodgeSpecialOffer.offerType === 'seasonal'
+          ? 'seasonal'
+          : 'percentage';
+      setUnitOfferType(inferredType);
       const discount = lodgeSpecialOffer.discountPercent || 20;
       setSpecialDiscountPercent(discount);
-      setSpecialPrice(Math.round(preset.suggestedPriceMzn * (1 - discount / 100)));
+      const pctRes = calculatePercentagePromotionalPrice(preset.suggestedPriceMzn, discount);
+      setSpecialPrice(pctRes.valid ? pctRes.effectivePrice : Math.round(preset.suggestedPriceMzn * (1 - discount / 100)));
+      setUnitDiscountAmount(lodgeSpecialOffer.discountAmount || Math.max(100, Math.round(preset.suggestedPriceMzn * 0.15)));
       setSpecialOfferName(lodgeSpecialOffer.offerName || 'Special Offer');
+      setUnitStartDate(lodgeSpecialOffer.startDate || todayIso);
+      setUnitEndDate(lodgeSpecialOffer.endDate || defaultEndIso);
     } else {
       setHasSpecialPriceOverride(false);
+      setUnitOfferType('percentage');
       setSpecialDiscountPercent(20);
       setSpecialPrice(Math.round(preset.suggestedPriceMzn * 0.8));
+      setUnitDiscountAmount(Math.max(100, Math.round(preset.suggestedPriceMzn * 0.2)));
       setSpecialOfferName('Special Offer');
+      setUnitStartDate(todayIso);
+      setUnitEndDate(defaultEndIso);
     }
 
     setErrorMsg(null);
@@ -155,6 +193,8 @@ export default function AccommodationUnitManager({
 
   // Open Editor to edit existing accommodation unit
   const handleEdit = (acc: LodgeAccommodation) => {
+    const todayIso = getTodayInMaputoIso();
+    const defaultEndIso = addDaysToIsoDate(todayIso, 90);
     setEditingId(acc.id);
     setCanonicalUnitType(acc.canonicalUnitType || 'ROOM');
     const matchedPreset = LODGE_ACCOMMODATION_PRESETS.find(p => p.name.toLowerCase() === acc.name.toLowerCase());
@@ -170,23 +210,63 @@ export default function AccommodationUnitManager({
     setSelectedAmenities(acc.amenities || []);
     setPhotos(acc.photos || []);
     setPhotoUrlInput('');
+    setUnitPromoDeactivatedNotice(null);
 
-    if (acc.specialOffer && acc.specialOffer.enabled) {
-      setHasSpecialPriceOverride(true);
-      setSpecialPrice(acc.specialOffer.specialPrice);
+    if (acc.specialOffer) {
+      setExistingUnitSpecialOffer(acc.specialOffer);
+      setUnitOfferOriginalPrice(Number(acc.specialOffer.originalPrice ?? acc.price ?? 3000));
+      const isEnabled = acc.specialOffer.enabled === true;
+      setHasSpecialPriceOverride(isEnabled);
+      const inferredType: PromotionType =
+        acc.specialOffer.offerType === 'fixed'
+          ? 'fixed'
+          : acc.specialOffer.offerType === 'seasonal'
+          ? 'seasonal'
+          : 'percentage';
+      setUnitOfferType(inferredType);
+      setSpecialPrice(acc.specialOffer.specialPrice || Math.round(acc.price * 0.8));
       setSpecialOfferName(acc.specialOffer.offerName || 'Special Offer');
-      setSpecialDiscountPercent(acc.specialOffer.discountPercent || Math.round(((acc.price - acc.specialOffer.specialPrice) / acc.price) * 100));
+      setSpecialDiscountPercent(
+        acc.specialOffer.discountPercent ||
+          (acc.price > 0 && acc.specialOffer.specialPrice
+            ? Math.round(((acc.price - acc.specialOffer.specialPrice) / acc.price) * 100)
+            : 20)
+      );
+      setUnitDiscountAmount(
+        acc.specialOffer.discountAmount ||
+          Math.max(0, Number(acc.price || 0) - Number(acc.specialOffer.specialPrice || 0))
+      );
+      setUnitStartDate(acc.specialOffer.startDate || todayIso);
+      setUnitEndDate(acc.specialOffer.endDate || defaultEndIso);
+      if (!isEnabled && acc.specialOffer.deactivatedReason === 'base_price_changed') {
+        setUnitPromoDeactivatedNotice(
+          'This unit promotion was deactivated because the unit base price changed. Review the offer values and enable it to reactivate.'
+        );
+      }
     } else if (lodgeSpecialOffer && lodgeSpecialOffer.enabled) {
+      setExistingUnitSpecialOffer(null);
+      setUnitOfferOriginalPrice(acc.price || 3000);
       setHasSpecialPriceOverride(true);
+      setUnitOfferType('percentage');
       const discount = lodgeSpecialOffer.discountPercent || 20;
       setSpecialDiscountPercent(discount);
-      setSpecialPrice(Math.round(acc.price * (1 - discount / 100)));
+      const pctRes = calculatePercentagePromotionalPrice(acc.price, discount);
+      setSpecialPrice(pctRes.valid ? pctRes.effectivePrice : Math.round(acc.price * (1 - discount / 100)));
+      setUnitDiscountAmount(Math.max(100, Math.round(acc.price * 0.2)));
       setSpecialOfferName(lodgeSpecialOffer.offerName || 'Special Offer');
+      setUnitStartDate(lodgeSpecialOffer.startDate || todayIso);
+      setUnitEndDate(lodgeSpecialOffer.endDate || defaultEndIso);
     } else {
+      setExistingUnitSpecialOffer(null);
+      setUnitOfferOriginalPrice(acc.price || 3000);
       setHasSpecialPriceOverride(false);
+      setUnitOfferType('percentage');
       setSpecialPrice(Math.round(acc.price * 0.8));
+      setUnitDiscountAmount(Math.max(100, Math.round(acc.price * 0.2)));
       setSpecialDiscountPercent(20);
       setSpecialOfferName('Special Offer');
+      setUnitStartDate(todayIso);
+      setUnitEndDate(defaultEndIso);
     }
 
     setErrorMsg(null);
@@ -210,14 +290,35 @@ export default function AccommodationUnitManager({
     setAdults(preset.defaultAdults);
     setChildren(preset.defaultChildren);
     setMaxGuests(preset.defaultMaxGuests);
+    if (hasSpecialPriceOverride && preset.suggestedPriceMzn !== price) {
+      const deactivated = deactivatePromotionForBasePriceChange(
+        existingUnitSpecialOffer || {
+          enabled: true,
+          offerType: unitOfferType,
+          offerName: specialOfferName.trim() || 'Unit Special',
+          discountPercent: unitOfferType === 'percentage' ? specialDiscountPercent : undefined,
+          discountAmount: unitOfferType === 'fixed' ? unitDiscountAmount : undefined,
+          specialPrice,
+          originalPrice: unitOfferOriginalPrice || price,
+          startDate: unitStartDate,
+          endDate: unitEndDate,
+        },
+        price,
+        preset.suggestedPriceMzn
+      );
+      setExistingUnitSpecialOffer(deactivated);
+      setHasSpecialPriceOverride(false);
+      setUnitPromoDeactivatedNotice(
+        `Base rate changed from ${currency} ${price.toLocaleString()} to ${currency} ${preset.suggestedPriceMzn.toLocaleString()}. Unit promotion was automatically deactivated.`
+      );
+    } else if (!existingUnitSpecialOffer) {
+      setUnitOfferOriginalPrice(preset.suggestedPriceMzn);
+    }
     setPrice(preset.suggestedPriceMzn);
     setDescription(preset.defaultDescription);
     setSelectedAmenities([...preset.defaultAmenities]);
     if (photos.length === 0) {
       setPhotos([...preset.suggestedPhotos]);
-    }
-    if (hasSpecialPriceOverride) {
-      setSpecialPrice(Math.round(preset.suggestedPriceMzn * (1 - specialDiscountPercent / 100)));
     }
   };
 
@@ -289,20 +390,76 @@ export default function AccommodationUnitManager({
     const calculatedMaxGuests = Number(maxGuests) || (Number(adults) + Number(children)) || 1;
 
     let accommodationSpecialOffer: SpecialOffer | null = null;
-    if (hasSpecialPriceOverride && specialPrice > 0 && specialPrice < price) {
-      const today = new Date();
-      const in90Days = new Date();
-      in90Days.setDate(in90Days.getDate() + 90);
+    if (hasSpecialPriceOverride) {
+      const regularRate = Number(price);
+      const preservedOriginalRate =
+        existingUnitSpecialOffer || (unitOfferOriginalPrice > 0 && unitOfferOriginalPrice !== regularRate)
+          ? unitOfferOriginalPrice
+          : regularRate;
+      let candidateOffer: SpecialOffer;
 
+      if (unitOfferType === 'percentage') {
+        const pctMath = calculatePercentagePromotionalPrice(preservedOriginalRate, Number(specialDiscountPercent));
+        const effectiveRate = pctMath.valid ? pctMath.effectivePrice : Number(specialPrice);
+        candidateOffer = {
+          enabled: true,
+          offerType: 'percentage',
+          offerName: specialOfferName.trim() || 'Unit Special',
+          discountPercent: Number(specialDiscountPercent),
+          specialPrice: effectiveRate,
+          originalPrice: preservedOriginalRate,
+          startDate: unitStartDate,
+          endDate: unitEndDate,
+        };
+      } else if (unitOfferType === 'fixed') {
+        const fixedMath = calculateFixedPromotionalPrice(preservedOriginalRate, Number(unitDiscountAmount));
+        const effectiveRate = fixedMath.valid ? fixedMath.effectivePrice : Number(specialPrice);
+        candidateOffer = {
+          enabled: true,
+          offerType: 'fixed',
+          offerName: specialOfferName.trim() || 'Unit Special',
+          discountAmount: Number(unitDiscountAmount),
+          discountPercent: fixedMath.valid ? fixedMath.discountPercent : 0,
+          specialPrice: effectiveRate,
+          originalPrice: preservedOriginalRate,
+          startDate: unitStartDate,
+          endDate: unitEndDate,
+        };
+      } else {
+        const sp = Number(specialPrice);
+        const equivPct = preservedOriginalRate > 0 && sp > 0 && sp < preservedOriginalRate
+          ? Math.round(((preservedOriginalRate - sp) / preservedOriginalRate) * 100)
+          : 0;
+        candidateOffer = {
+          enabled: true,
+          offerType: 'seasonal',
+          offerName: specialOfferName.trim() || 'Seasonal Unit Rate',
+          discountPercent: equivPct,
+          specialPrice: sp,
+          originalPrice: preservedOriginalRate,
+          startDate: unitStartDate,
+          endDate: unitEndDate,
+          isSeasonal: true,
+          seasonalTag: specialOfferName.trim() || 'Seasonal Rate',
+        };
+      }
+
+      const draftValidation = validatePromotionDraft({
+        regularPrice: regularRate,
+        offer: candidateOffer,
+      });
+
+      if (!draftValidation.valid) {
+        setErrorMsg(draftValidation.error || 'Please fix the unit promotional offer before saving.');
+        return;
+      }
+
+      accommodationSpecialOffer = candidateOffer;
+    } else if (existingUnitSpecialOffer) {
       accommodationSpecialOffer = {
-        enabled: true,
-        offerName: specialOfferName.trim() || 'Unit Special',
-        discountPercent: Number(specialDiscountPercent) || Math.round(((price - specialPrice) / price) * 100),
-        specialPrice: Number(specialPrice),
-        originalPrice: Number(price),
-        startDate: today.toISOString().split('T')[0],
-        endDate: in90Days.toISOString().split('T')[0],
-        offerType: 'percentage'
+        ...existingUnitSpecialOffer,
+        originalPrice: unitOfferOriginalPrice || existingUnitSpecialOffer.originalPrice,
+        enabled: false,
       };
     }
 
@@ -480,10 +637,12 @@ export default function AccommodationUnitManager({
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {accommodations.map((acc) => {
-              const effectivePrice = acc.specialOffer && acc.specialOffer.enabled
-                ? acc.specialOffer.specialPrice
-                : acc.price;
-              const hasDiscount = effectivePrice < acc.price;
+              const unitPromo = evaluatePromotion({
+                regularPrice: acc.price,
+                offer: acc.specialOffer,
+              });
+              const effectivePrice = unitPromo.effectivePrice;
+              const hasDiscount = unitPromo.isActive;
               const canonicalMatch = UNIT_TYPES.find(u => u.backend_id === acc.canonicalUnitType);
 
               return (
@@ -521,13 +680,16 @@ export default function AccommodationUnitManager({
                       )}
 
                       {/* Special Offer Badge */}
-                      {hasDiscount && (
-                        <span className="absolute top-3 right-3 bg-rose-600 text-white text-[11px] font-bold px-2.5 py-0.5 rounded-full shadow-sm flex items-center gap-1">
-                          <Tag size={11} />
-                          <span>{acc.specialOffer?.offerName || 'Special'}</span>
-                          {acc.specialOffer?.discountPercent && <span>({acc.specialOffer.discountPercent}% OFF)</span>}
-                        </span>
-                      )}
+                      {hasDiscount && (() => {
+                        const badgeLabel = formatPromotionBadgeLabel(unitPromo);
+                        return (
+                          <span className="absolute top-3 right-3 bg-rose-600 text-white text-[11px] font-bold px-2.5 py-0.5 rounded-full shadow-sm flex items-center gap-1">
+                            <Tag size={11} />
+                            <span>{unitPromo.offerName || badgeLabel || 'Special'}</span>
+                            {unitPromo.offerName && badgeLabel && <span>({badgeLabel})</span>}
+                          </span>
+                        );
+                      })()}
 
                       {/* Photo counter */}
                       {acc.photos && acc.photos.length > 1 && (
@@ -809,7 +971,35 @@ export default function AccommodationUnitManager({
                         min="1"
                         step="100"
                         value={price}
-                        onChange={(e) => setPrice(Math.max(0, parseInt(e.target.value) || 0))}
+                        onChange={(e) => {
+                          const nextPrice = Math.max(0, parseInt(e.target.value) || 0);
+                          if (hasSpecialPriceOverride && nextPrice !== price) {
+                            const deactivated = deactivatePromotionForBasePriceChange(
+                              existingUnitSpecialOffer || {
+                                enabled: true,
+                                offerType: unitOfferType,
+                                offerName: specialOfferName.trim() || 'Unit Special',
+                                discountPercent: unitOfferType === 'percentage' ? specialDiscountPercent : undefined,
+                                discountAmount: unitOfferType === 'fixed' ? unitDiscountAmount : undefined,
+                                specialPrice,
+                                originalPrice: unitOfferOriginalPrice || price,
+                                startDate: unitStartDate,
+                                endDate: unitEndDate,
+                              },
+                              price,
+                              nextPrice
+                            );
+                            setExistingUnitSpecialOffer(deactivated);
+                            setHasSpecialPriceOverride(false);
+                            setUnitPromoDeactivatedNotice(
+                              `Base rate changed from ${currency} ${price.toLocaleString()} to ${currency} ${nextPrice.toLocaleString()}. Unit promotion was automatically deactivated.`
+                            );
+                          } else if (!existingUnitSpecialOffer && !hasSpecialPriceOverride) {
+                            setUnitOfferOriginalPrice(nextPrice);
+                          }
+                          setPrice(nextPrice);
+                          setErrorMsg(null);
+                        }}
                         className="w-full pl-14 pr-3 py-2 border border-gray-300 rounded-xl text-sm font-black text-gray-900"
                       />
                     </div>
@@ -820,7 +1010,22 @@ export default function AccommodationUnitManager({
                       <input
                         type="checkbox"
                         checked={hasSpecialPriceOverride}
-                        onChange={(e) => setHasSpecialPriceOverride(e.target.checked)}
+                        onChange={(e) => {
+                          const checked = e.target.checked;
+                          setErrorMsg(null);
+                          if (checked) {
+                            setUnitPromoDeactivatedNotice(null);
+                            if (
+                              (existingUnitSpecialOffer || unitOfferOriginalPrice > 0) &&
+                              unitOfferOriginalPrice !== price
+                            ) {
+                              setErrorMsg(
+                                `Unit offer original price (${currency} ${unitOfferOriginalPrice.toLocaleString()}) does not match the current unit rate (${currency} ${price.toLocaleString()}). Click "Update Original Price to ${currency} ${price.toLocaleString()}" below before saving.`
+                              );
+                            }
+                          }
+                          setHasSpecialPriceOverride(checked);
+                        }}
                         className="rounded text-[#009A60] focus:ring-[#009A60] w-4 h-4"
                       />
                       <span className="text-xs font-semibold text-gray-800">
@@ -830,28 +1035,134 @@ export default function AccommodationUnitManager({
                   </div>
                 </div>
 
+                {unitPromoDeactivatedNotice && (
+                  <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div className="flex items-start gap-2">
+                      <AlertCircle size={15} className="text-amber-600 shrink-0 mt-0.5" />
+                      <span>{unitPromoDeactivatedNotice}</span>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {existingUnitSpecialOffer && unitOfferOriginalPrice !== price && price > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const nextRegular = Number(price);
+                            setUnitOfferOriginalPrice(nextRegular);
+                            let nextSp = specialPrice;
+                            if (unitOfferType === 'percentage') {
+                              const pctMath = calculatePercentagePromotionalPrice(nextRegular, Number(specialDiscountPercent));
+                              if (pctMath.valid) {
+                                nextSp = pctMath.effectivePrice;
+                                setSpecialPrice(nextSp);
+                              }
+                            } else if (unitOfferType === 'fixed') {
+                              const fixedMath = calculateFixedPromotionalPrice(nextRegular, Number(unitDiscountAmount));
+                              if (fixedMath.valid) {
+                                nextSp = fixedMath.effectivePrice;
+                                setSpecialPrice(nextSp);
+                                setSpecialDiscountPercent(fixedMath.discountPercent);
+                              }
+                            }
+                            setExistingUnitSpecialOffer({
+                              ...existingUnitSpecialOffer,
+                              originalPrice: nextRegular,
+                              specialPrice: nextSp,
+                            });
+                            setErrorMsg(null);
+                          }}
+                          className="px-2.5 py-1 bg-white border border-amber-300 rounded-lg text-[11px] font-bold text-amber-900 hover:bg-amber-100 cursor-pointer"
+                        >
+                          Update Original Price to {currency} {price.toLocaleString()}
+                        </button>
+                      )}
+                      {existingUnitSpecialOffer && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setExistingUnitSpecialOffer(null);
+                            setUnitOfferOriginalPrice(price);
+                            setUnitPromoDeactivatedNotice(null);
+                          }}
+                          className="text-[11px] font-bold text-rose-700 hover:underline shrink-0"
+                        >
+                          Remove Offer
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {hasSpecialPriceOverride && unitOfferOriginalPrice > 0 && price > 0 && unitOfferOriginalPrice !== price && (
+                  <div className="p-3 bg-amber-50 border border-amber-300 rounded-xl text-xs text-amber-900 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div className="flex items-start gap-2">
+                      <AlertCircle size={15} className="text-amber-700 shrink-0 mt-0.5" />
+                      <span>
+                        Offer Original Price ({currency} {unitOfferOriginalPrice.toLocaleString()}) does not match the current Standard Rate ({currency} {price.toLocaleString()}). Review and update the original price before saving.
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const nextRegular = Number(price);
+                        setUnitOfferOriginalPrice(nextRegular);
+                        let nextSp = specialPrice;
+                        if (unitOfferType === 'percentage') {
+                          const pctMath = calculatePercentagePromotionalPrice(nextRegular, Number(specialDiscountPercent));
+                          if (pctMath.valid) {
+                            nextSp = pctMath.effectivePrice;
+                            setSpecialPrice(nextSp);
+                          }
+                        } else if (unitOfferType === 'fixed') {
+                          const fixedMath = calculateFixedPromotionalPrice(nextRegular, Number(unitDiscountAmount));
+                          if (fixedMath.valid) {
+                            nextSp = fixedMath.effectivePrice;
+                            setSpecialPrice(nextSp);
+                            setSpecialDiscountPercent(fixedMath.discountPercent);
+                          }
+                        }
+                        if (existingUnitSpecialOffer) {
+                          setExistingUnitSpecialOffer({
+                            ...existingUnitSpecialOffer,
+                            originalPrice: nextRegular,
+                            specialPrice: nextSp,
+                          });
+                        }
+                        setErrorMsg(null);
+                      }}
+                      className="px-3 py-1.5 bg-amber-700 hover:bg-amber-800 text-white rounded-lg text-[11px] font-bold shrink-0 cursor-pointer"
+                    >
+                      Update Original Price to {currency} {price.toLocaleString()}
+                    </button>
+                  </div>
+                )}
+
                 {hasSpecialPriceOverride && (
                   <div className="p-4 bg-emerald-50/60 border border-emerald-200 rounded-xl space-y-3">
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <div>
-                        <span className="block text-xs text-emerald-900 font-semibold mb-1">Special Discounted Rate</span>
-                        <div className="relative">
-                          <span className="absolute left-3 top-2.5 text-xs font-bold text-emerald-700">{currency}</span>
-                          <input
-                            type="number"
-                            min="1"
-                            value={specialPrice}
-                            onChange={(e) => {
-                              const sp = parseInt(e.target.value) || 0;
-                              setSpecialPrice(sp);
-                              if (price > 0 && sp > 0) {
-                                setSpecialDiscountPercent(Math.round(((price - sp) / price) * 100));
-                              }
-                            }}
-                            className="w-full pl-14 pr-3 py-2 border border-emerald-300 rounded-xl text-sm font-black text-emerald-900 bg-white"
-                          />
-                        </div>
+                        <span className="block text-xs text-emerald-900 font-semibold mb-1">Promotion Type</span>
+                        <select
+                          value={unitOfferType}
+                          onChange={(e) => {
+                            const nextType = e.target.value as PromotionType;
+                            setUnitOfferType(nextType);
+                            setErrorMsg(null);
+                            if (nextType === 'percentage') {
+                              const res = calculatePercentagePromotionalPrice(price, specialDiscountPercent);
+                              if (res.valid) setSpecialPrice(res.effectivePrice);
+                            } else if (nextType === 'fixed') {
+                              const res = calculateFixedPromotionalPrice(price, unitDiscountAmount);
+                              if (res.valid) setSpecialPrice(res.effectivePrice);
+                            }
+                          }}
+                          className="w-full px-3 py-2 border border-emerald-300 rounded-xl text-xs font-semibold text-gray-900 bg-white"
+                        >
+                          <option value="percentage">Percentage Discount (%)</option>
+                          <option value="fixed">Fixed MZN Discount</option>
+                          <option value="seasonal">Seasonal / Direct Rate</option>
+                        </select>
                       </div>
+
                       <div>
                         <span className="block text-xs text-emerald-900 font-semibold mb-1">Offer Tag / Name</span>
                         <input
@@ -859,6 +1170,113 @@ export default function AccommodationUnitManager({
                           value={specialOfferName}
                           onChange={(e) => setSpecialOfferName(e.target.value)}
                           placeholder="e.g. Low Season Special"
+                          className="w-full px-3 py-2 border border-emerald-300 rounded-xl text-xs font-semibold text-gray-900 bg-white"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      {unitOfferType === 'percentage' && (
+                        <div>
+                          <span className="block text-xs text-emerald-900 font-semibold mb-1">Discount (%)</span>
+                          <input
+                            type="number"
+                            min="1"
+                            max="99"
+                            value={specialDiscountPercent}
+                            onChange={(e) => {
+                              const pct = parseInt(e.target.value) || 0;
+                              setSpecialDiscountPercent(pct);
+                              const res = calculatePercentagePromotionalPrice(price, pct);
+                              if (res.valid) setSpecialPrice(res.effectivePrice);
+                              setErrorMsg(null);
+                            }}
+                            className="w-full px-3 py-2 border border-emerald-300 rounded-xl text-sm font-black text-emerald-900 bg-white"
+                          />
+                        </div>
+                      )}
+
+                      {unitOfferType === 'fixed' && (
+                        <div>
+                          <span className="block text-xs text-emerald-900 font-semibold mb-1">Discount Amount ({currency})</span>
+                          <input
+                            type="number"
+                            min="1"
+                            value={unitDiscountAmount}
+                            onChange={(e) => {
+                              const amt = parseInt(e.target.value) || 0;
+                              setUnitDiscountAmount(amt);
+                              const res = calculateFixedPromotionalPrice(price, amt);
+                              if (res.valid) setSpecialPrice(res.effectivePrice);
+                              setErrorMsg(null);
+                            }}
+                            className="w-full px-3 py-2 border border-emerald-300 rounded-xl text-sm font-black text-emerald-900 bg-white"
+                          />
+                        </div>
+                      )}
+
+                      <div>
+                        <span className="block text-xs text-emerald-900 font-semibold mb-1">
+                          {unitOfferType === 'seasonal' ? 'Special Discounted Rate' : 'Calculated Promotional Rate'}
+                        </span>
+                        <div className="relative">
+                          <span className="absolute left-3 top-2.5 text-xs font-bold text-emerald-700">{currency}</span>
+                          <input
+                            type="number"
+                            min="1"
+                            readOnly={unitOfferType !== 'seasonal'}
+                            value={specialPrice}
+                            onChange={(e) => {
+                              const sp = parseInt(e.target.value) || 0;
+                              setSpecialPrice(sp);
+                              if (price > 0 && sp > 0) {
+                                setSpecialDiscountPercent(Math.round(((price - sp) / price) * 100));
+                              }
+                              setErrorMsg(null);
+                            }}
+                            className={`w-full pl-14 pr-3 py-2 border border-emerald-300 rounded-xl text-sm font-black text-emerald-900 ${
+                              unitOfferType === 'seasonal' ? 'bg-white' : 'bg-emerald-100/60'
+                            }`}
+                          />
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <span className="block text-xs text-emerald-900 font-semibold mb-1">Start Date</span>
+                        <input
+                          type="date"
+                          min={
+                            editingId &&
+                            existingUnitSpecialOffer?.startDate &&
+                            unitStartDate === existingUnitSpecialOffer.startDate &&
+                            unitStartDate < getTodayInMaputoIso()
+                              ? existingUnitSpecialOffer.startDate
+                              : getTodayInMaputoIso()
+                          }
+                          value={unitStartDate}
+                          onChange={(e) => {
+                            setUnitStartDate(e.target.value);
+                            setErrorMsg(null);
+                          }}
+                          className="w-full px-3 py-2 border border-emerald-300 rounded-xl text-xs font-semibold text-gray-900 bg-white"
+                        />
+                      </div>
+                      <div>
+                        <span className="block text-xs text-emerald-900 font-semibold mb-1">End Date</span>
+                        <input
+                          type="date"
+                          min={
+                            unitStartDate && unitStartDate > getTodayInMaputoIso()
+                              ? unitStartDate
+                              : getTodayInMaputoIso()
+                          }
+                          value={unitEndDate}
+                          onChange={(e) => {
+                            setUnitEndDate(e.target.value);
+                            setErrorMsg(null);
+                          }}
                           className="w-full px-3 py-2 border border-emerald-300 rounded-xl text-xs font-semibold text-gray-900 bg-white"
                         />
                       </div>

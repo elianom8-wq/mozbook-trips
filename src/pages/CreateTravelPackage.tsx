@@ -64,6 +64,7 @@ import {
   loadPackageDraftState,
   clearPackageDraftState
 } from '../services/packageImageService';
+import { getTodayInMaputoIso, isStrictlyIsoDate } from '../utils/minimumStay';
 
 const QUICK_INCLUDED_PRESETS = [
   'All domestic road transfers in air-conditioned 4x4 vehicles',
@@ -192,12 +193,7 @@ export default function CreateTravelPackage() {
 
   // Departure Scheduling
   const [scheduleType, setScheduleType] = useState<'scheduled_dates' | 'flexible_daily' | 'on_request'>('scheduled_dates');
-  const [departureDates, setDepartureDates] = useState<string[]>([
-    '2026-11-15',
-    '2026-12-01',
-    '2026-12-15',
-    '2027-01-10'
-  ]);
+  const [departureDates, setDepartureDates] = useState<string[]>([]);
   const [newDateInput, setNewDateInput] = useState('');
 
   // Media State & Draft Scoping
@@ -338,7 +334,12 @@ export default function CreateTravelPackage() {
             if (savedDraft.pickupLocation) setPickupLocation(savedDraft.pickupLocation);
             if (savedDraft.dropoffLocation) setDropoffLocation(savedDraft.dropoffLocation);
             if (savedDraft.meetingPointInstructions) setMeetingPointInstructions(savedDraft.meetingPointInstructions);
-            if (savedDraft.departureDates?.length) setDepartureDates(savedDraft.departureDates);
+            if (savedDraft.departureDates?.length) {
+              const todayMaputo = getTodayInMaputoIso();
+              setDepartureDates(
+                savedDraft.departureDates.filter((d: string) => isStrictlyIsoDate(d) && d >= todayMaputo)
+              );
+            }
             if (savedDraft.coverImage) setCoverImage(savedDraft.coverImage);
             if (savedDraft.coverStoragePath) setCoverStoragePath(savedDraft.coverStoragePath);
             if (savedDraft.galleryItems?.length) {
@@ -426,9 +427,16 @@ export default function CreateTravelPackage() {
 
   // Departure Dates Handlers
   const addDepartureDate = () => {
-    if (newDateInput && !departureDates.includes(newDateInput)) {
+    if (!newDateInput) return;
+    const todayMaputo = getTodayInMaputoIso();
+    if (!isStrictlyIsoDate(newDateInput) || newDateInput < todayMaputo) {
+      setErrorMessage(`Departure date (${newDateInput}) cannot be in the past (Africa/Maputo: ${todayMaputo}).`);
+      return;
+    }
+    if (!departureDates.includes(newDateInput)) {
       setDepartureDates([...departureDates, newDateInput].sort());
       setNewDateInput('');
+      setErrorMessage(null);
     }
   };
 
@@ -922,6 +930,12 @@ export default function CreateTravelPackage() {
     }
     if (itinerary.length === 0) {
       setErrorMessage('A travel package must include at least 1 day itinerary.');
+      return;
+    }
+    const todayMaputo = getTodayInMaputoIso();
+    const pastDepartures = departureDates.filter((d) => !isStrictlyIsoDate(d) || d < todayMaputo);
+    if (publishImmediately && pastDepartures.length > 0) {
+      setErrorMessage(`Please remove or update past departure dates before publishing (${pastDepartures.join(', ')}).`);
       return;
     }
     if (publishImmediately && dmcProfile?.status !== 'approved') {
@@ -1639,6 +1653,7 @@ export default function CreateTravelPackage() {
               <div className="flex gap-2 max-w-sm">
                 <input
                   type="date"
+                  min={getTodayInMaputoIso()}
                   value={newDateInput}
                   onChange={(e) => setNewDateInput(e.target.value)}
                   className="w-full px-3 py-2 rounded-xl border border-gray-200 text-xs focus:outline-none focus:ring-2 focus:ring-[#009A60]"

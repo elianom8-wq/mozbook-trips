@@ -31,6 +31,7 @@ import {
   markConversationAsRead,
   getOrCreateConversation
 } from '../services/messagingService';
+import { getTodayInMaputoIso } from '../utils/minimumStay';
 
 type FilterTab = 'all' | 'unread' | 'stays' | 'activities';
 
@@ -342,7 +343,7 @@ export default function Messages() {
     if (diffHours < 24) return `${diffHours}h ago`;
     if (diffDays === 1) return 'Yesterday';
     if (diffDays < 7) return `${diffDays}d ago`;
-    return date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+    return date.toLocaleDateString(undefined, { month: 'short', day: 'numeric', timeZone: 'Africa/Maputo' });
   };
 
   // 1. Unauthenticated Gate
@@ -698,8 +699,8 @@ export default function Messages() {
                     const isFromMe = user && msg.senderId === user.uid;
                     const showDateSeparator =
                       index === 0 ||
-                      new Date(messages[index - 1].createdAt).toDateString() !==
-                        new Date(msg.createdAt).toDateString();
+                      getTodayInMaputoIso(new Date(messages[index - 1].createdAt)) !==
+                        getTodayInMaputoIso(new Date(msg.createdAt));
 
                     return (
                       <React.Fragment key={msg.id}>
@@ -709,7 +710,8 @@ export default function Messages() {
                               {new Date(msg.createdAt).toLocaleDateString(undefined, {
                                 weekday: 'short',
                                 month: 'short',
-                                day: 'numeric'
+                                day: 'numeric',
+                                timeZone: 'Africa/Maputo'
                               })}
                             </span>
                           </div>

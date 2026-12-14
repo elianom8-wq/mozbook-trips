@@ -91,6 +91,8 @@ import LodgeAccommodationManager from '../components/LodgeAccommodationManager';
 import AccommodationUnitManager from '../components/AccommodationUnitManager';
 import { calculateCommission, MOZBOOK_COMMISSION_PERCENT, PARTNER_SHARE_PERCENT } from '../config/platformCommission';
 import { normalizeOptionalHostFee, validateHostFeeInput } from '../utils/listingFees';
+import { validatePromotionDraft } from '../utils/pricingEngine';
+import { getTodayInMaputoIso, isStrictlyIsoDate } from '../utils/minimumStay';
 
 const getAmenityIcon = (iconName: string) => {
   switch (iconName) {
@@ -156,6 +158,7 @@ export default function EditListing() {
 
   const [availableFrom, setAvailableFrom] = useState('');
   const [availableTo, setAvailableTo] = useState('');
+  const [initialAvailableFrom, setInitialAvailableFrom] = useState('');
 
   const [coordinates, setCoordinates] = useState({ lat: -25.9692, lng: 32.5732 });
   const [city, setCity] = useState('Maputo');
@@ -271,6 +274,7 @@ export default function EditListing() {
         const validWindow = getEffectiveListingAvailabilityWindow(listingData);
         setAvailableFrom(validWindow ? validWindow.start : '');
         setAvailableTo(validWindow ? validWindow.end : '');
+        setInitialAvailableFrom(validWindow ? validWindow.start : '');
         const addrDetails = listingData.addressDetails;
         setCity(listingData.city || addrDetails?.city || 'Maputo');
         setProvince(listingData.province || addrDetails?.province || 'Maputo Cidade');
@@ -340,10 +344,14 @@ export default function EditListing() {
           setSelectedParentCategory((listingData as any).canonicalCategory);
         }
 
-        // Prefer standalone special offer from special_offers collection if found, else listing.specialOffer
-        const offerToUse = (separateOffer && separateOffer.enabled)
-          ? separateOffer
-          : listingData.specialOffer || null;
+        // Prefer standalone special offer if active or deactivated with preserved metadata, else listing.specialOffer
+        const offerToUse = listingData.specialOffer
+          ? (separateOffer && (separateOffer.enabled || separateOffer.deactivatedReason)
+              ? separateOffer
+              : listingData.specialOffer)
+          : (separateOffer && (separateOffer.enabled || separateOffer.deactivatedReason)
+              ? separateOffer
+              : null);
         
         setSpecialOffer(offerToUse);
         setLoading(false);
@@ -499,6 +507,7 @@ export default function EditListing() {
       setTimeout(() => setSaveSuccessMessage(null), 6000);
     } catch (err: any) {
       console.error('Failed to remove special offer:', err);
+      setSubmitError(err?.message || 'Failed to remove special offer.');
     }
   };
 
@@ -543,9 +552,19 @@ export default function EditListing() {
       return;
     }
 
-    if (specialOffer?.enabled && specialOffer.isSeasonal && specialOffer.seasonalTag === 'Other' && !specialOffer.customSeasonName?.trim()) {
-      setSubmitError('Please provide a custom seasonal name for your special offer.');
-      return;
+    if (specialOffer?.enabled) {
+      if (specialOffer.isSeasonal && specialOffer.seasonalTag === 'Other' && !specialOffer.customSeasonName?.trim()) {
+        setSubmitError('Please provide a custom seasonal name for your special offer.');
+        return;
+      }
+      const promoCheck = validatePromotionDraft({
+        regularPrice: price,
+        offer: specialOffer,
+      });
+      if (!promoCheck.valid) {
+        setSubmitError(promoCheck.error || 'Please fix the invalid special offer configuration before saving.');
+        return;
+      }
     }
 
     if (minNights !== undefined && (getConfiguredMinNights(minNights) === null || !Number.isInteger(minNights) || minNights < 1)) {
@@ -574,9 +593,24 @@ export default function EditListing() {
       return;
     }
 
-    if (availableFrom && availableTo && availableTo <= availableFrom) {
-      setSubmitError('Available To date must be after Available From date.');
-      return;
+    if (availableFrom && availableTo) {
+      const todayMaputo = getTodayInMaputoIso();
+      if (!isStrictlyIsoDate(availableFrom) || !isStrictlyIsoDate(availableTo)) {
+        setSubmitError('Availability window dates must be valid calendar dates (YYYY-MM-DD).');
+        return;
+      }
+      if (availableFrom !== initialAvailableFrom && availableFrom < todayMaputo) {
+        setSubmitError(`Available From date (${availableFrom}) cannot be in the past (${todayMaputo} Africa/Maputo).`);
+        return;
+      }
+      if (availableTo < todayMaputo) {
+        setSubmitError(`Available To date (${availableTo}) cannot be in the past (${todayMaputo} Africa/Maputo).`);
+        return;
+      }
+      if (availableTo <= availableFrom) {
+        setSubmitError('Available To date must be after Available From date.');
+        return;
+      }
     }
 
     setIsSubmitting(true);
@@ -643,7 +677,7 @@ export default function EditListing() {
         hasConfiguredBookingWindow: Boolean(availableFrom && availableTo),
         coordinates,
         nearbyPlaces,
-        specialOffer: specialOffer && specialOffer.enabled ? specialOffer : null,
+        specialOffer: specialOffer ?? null,
         isMultiUnit: isMultiUnitActive,
         accommodations: isMultiUnitActive ? accommodations : [],
         totalLodgeUnits: isMultiUnitActive ? calculateTotalLodgeUnits(accommodations) : undefined
@@ -656,7 +690,7 @@ export default function EditListing() {
       }
 
       // 2. Manage promotional information in separate collection (Requirement 11)
-      if (specialOffer && specialOffer.enabled) {
+      if (specialOffer) {
         await saveListingSpecialOffer(id, specialOffer);
       } else {
         await removeListingSpecialOffer(id);
@@ -1153,6 +1187,13 @@ export default function EditListing() {
                     <input
                       type="date"
                       value={availableFrom}
+                      min={
+                        initialAvailableFrom &&
+                        initialAvailableFrom < getTodayInMaputoIso() &&
+                        availableFrom === initialAvailableFrom
+                          ? initialAvailableFrom
+                          : getTodayInMaputoIso()
+                      }
                       onChange={(e) => setAvailableFrom(e.target.value)}
                       className="w-full px-3 py-2 bg-white border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-[#009A60] focus:outline-none"
                     />
@@ -1165,6 +1206,7 @@ export default function EditListing() {
                     <input
                       type="date"
                       value={availableTo}
+                      min={availableFrom && availableFrom > getTodayInMaputoIso() ? availableFrom : getTodayInMaputoIso()}
                       onChange={(e) => setAvailableTo(e.target.value)}
                       className="w-full px-3 py-2 bg-white border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-[#009A60] focus:outline-none"
                     />

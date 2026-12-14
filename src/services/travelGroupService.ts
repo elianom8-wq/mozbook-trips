@@ -24,6 +24,7 @@ import {
   GroupParticipantType,
   ShareSettlementStatus
 } from '../types/travelGroup';
+import { addDaysToIsoDate, getTodayInMaputoIso, isStrictlyIsoDate } from '../utils/minimumStay';
 
 // Local storage fallback keys for offline persistence and resilient state
 const STORAGE_GROUPS_KEY = 'mozbook_travel_groups_cache';
@@ -40,8 +41,8 @@ const INITIAL_DEMO_GROUPS: TravelGroup[] = [
     ownerEmail: 'edson@mozbook.mz',
     name: 'Tofo Weekend Explorers',
     destination: 'Tofo, Inhambane',
-    startDate: '2026-12-12',
-    endDate: '2026-12-15',
+    startDate: addDaysToIsoDate(getTodayInMaputoIso(), 7),
+    endDate: addDaysToIsoDate(getTodayInMaputoIso(), 10),
     description: 'Annual dive and coastal getaway with friends! Ocean safari, fresh seafood in Barra, and relaxing at the beach lodge.',
     status: 'upcoming',
     membersCount: 4,
@@ -93,9 +94,9 @@ const INITIAL_DEMO_MEMBERS: GroupMember[] = [
   }
 ];
 
-// Helper to determine status based on dates
+// Helper to determine status based on dates in Africa/Maputo
 export function calculateGroupStatus(startDate: string, endDate: string): TravelGroupStatus {
-  const now = new Date().toISOString().split('T')[0];
+  const now = getTodayInMaputoIso();
   if (endDate < now) return 'completed';
   if (startDate <= now && endDate >= now) return 'active';
   return 'upcoming';
@@ -128,9 +129,23 @@ export const travelGroupService = {
     owner: { uid: string; displayName?: string | null; email?: string | null; photoURL?: string | null },
     dto: CreateGroupDTO
   ): Promise<TravelGroup> {
+    const todayMaputo = getTodayInMaputoIso();
+    const startDate = typeof dto.startDate === 'string' ? dto.startDate.trim() : '';
+    const endDate = typeof dto.endDate === 'string' ? dto.endDate.trim() : '';
+
+    if (!isStrictlyIsoDate(startDate) || !isStrictlyIsoDate(endDate)) {
+      throw new Error('Travel group start and end dates must be valid calendar dates (YYYY-MM-DD).');
+    }
+    if (startDate < todayMaputo) {
+      throw new Error(`Start date (${startDate}) cannot be earlier than today (${todayMaputo} Africa/Maputo).`);
+    }
+    if (endDate < startDate) {
+      throw new Error('End date must be on or after the start date.');
+    }
+
     const groupId = 'tg_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
     const now = new Date().toISOString();
-    const status = calculateGroupStatus(dto.startDate, dto.endDate);
+    const status = calculateGroupStatus(startDate, endDate);
 
     const group: TravelGroup = {
       id: groupId,
@@ -139,8 +154,8 @@ export const travelGroupService = {
       ownerEmail: owner.email || undefined,
       name: dto.name.trim(),
       destination: dto.destination.trim(),
-      startDate: dto.startDate,
-      endDate: dto.endDate,
+      startDate,
+      endDate,
       description: dto.description?.trim() || '',
       status,
       membersCount: 1,
@@ -221,18 +236,34 @@ export const travelGroupService = {
       throw new Error('Only the Group Owner can edit this travel group');
     }
 
+    const todayMaputo = getTodayInMaputoIso();
+    const nextStartDate = data.startDate !== undefined ? String(data.startDate).trim() : existing.startDate;
+    const nextEndDate = data.endDate !== undefined ? String(data.endDate).trim() : existing.endDate;
+
+    if (data.startDate !== undefined || data.endDate !== undefined) {
+      if (!isStrictlyIsoDate(nextStartDate) || !isStrictlyIsoDate(nextEndDate)) {
+        throw new Error('Travel group start and end dates must be valid calendar dates (YYYY-MM-DD).');
+      }
+      if (data.startDate !== undefined && nextStartDate < todayMaputo) {
+        throw new Error(`Start date (${nextStartDate}) cannot be earlier than today (${todayMaputo} Africa/Maputo).`);
+      }
+      if (data.endDate !== undefined && nextEndDate < todayMaputo) {
+        throw new Error(`End date (${nextEndDate}) cannot be earlier than today (${todayMaputo} Africa/Maputo).`);
+      }
+      if (nextEndDate < nextStartDate) {
+        throw new Error('End date must be on or after the start date.');
+      }
+    }
+
     const now = new Date().toISOString();
     const updated: TravelGroup = {
       ...existing,
       name: data.name !== undefined ? data.name.trim() : existing.name,
       destination: data.destination !== undefined ? data.destination.trim() : existing.destination,
-      startDate: data.startDate !== undefined ? data.startDate : existing.startDate,
-      endDate: data.endDate !== undefined ? data.endDate : existing.endDate,
+      startDate: nextStartDate,
+      endDate: nextEndDate,
       description: data.description !== undefined ? data.description.trim() : existing.description,
-      status: calculateGroupStatus(
-        data.startDate || existing.startDate, 
-        data.endDate || existing.endDate
-      ),
+      status: calculateGroupStatus(nextStartDate, nextEndDate),
       updatedAt: now,
     };
 

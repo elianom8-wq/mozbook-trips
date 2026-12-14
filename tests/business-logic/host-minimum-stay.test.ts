@@ -6,6 +6,7 @@ import {
   parseIsoDateToUtcMs,
   calculateStayNights,
   addDaysToIsoDate,
+  getTodayInMaputoIso,
   validateStayMinimumDuration,
 } from '../../src/utils/minimumStay';
 import {
@@ -119,14 +120,18 @@ describe('Host-Controlled Minimum Stay — Global Requirement', () => {
       const nowIso = new Date(now).toISOString();
       const expIso = new Date(now + 15 * 60 * 1000).toISOString();
 
+      const d0 = addDaysToIsoDate(getTodayInMaputoIso(), 2);
+      const d1 = addDaysToIsoDate(d0, 1);
+      const d2 = addDaysToIsoDate(d0, 2);
+
       expect(() =>
         reserveStayInventoryInMemory(
           {
             listingId: 'prop_min_4',
             listingTitle: 'Bazaruto Villa',
             hostId: 'host_1',
-            startDate: '2026-12-10',
-            endDate: '2026-12-12',
+            startDate: d0,
+            endDate: d2,
             nights: 2,
             adults: 2,
             children: 0,
@@ -139,7 +144,7 @@ describe('Host-Controlled Minimum Stay — Global Requirement', () => {
             status: 'published',
             minNights: 4,
           },
-          ['2026-12-10', '2026-12-11'],
+          [d0, d1],
           'bk_short_1',
           'MB-STAY-111111',
           now,
@@ -155,14 +160,16 @@ describe('Host-Controlled Minimum Stay — Global Requirement', () => {
       const now = Date.now();
       const nowIso = new Date(now).toISOString();
       const expIso = new Date(now + 15 * 60 * 1000).toISOString();
+      const d0 = addDaysToIsoDate(getTodayInMaputoIso(), 2);
+      const d1 = addDaysToIsoDate(d0, 1);
 
       const booking = reserveStayInventoryInMemory(
         {
           listingId: 'prop_no_min',
           listingTitle: 'Maputo City Studio',
           hostId: 'host_2',
-          startDate: '2026-12-10',
-          endDate: '2026-12-11',
+          startDate: d0,
+          endDate: d1,
           nights: 1,
           adults: 1,
           children: 0,
@@ -175,7 +182,7 @@ describe('Host-Controlled Minimum Stay — Global Requirement', () => {
           status: 'published',
           minNights: null,
         },
-        ['2026-12-10'],
+        [d0],
         'bk_one_night',
         'MB-STAY-222222',
         now,
@@ -241,13 +248,18 @@ describe('Host-Controlled Minimum Stay — Global Requirement', () => {
         }) as any
       );
 
+      const d0 = addDaysToIsoDate(getTodayInMaputoIso(), 2);
+      const d1 = addDaysToIsoDate(d0, 1);
+      const d3 = addDaysToIsoDate(d0, 3);
+      const d5 = addDaysToIsoDate(d0, 5);
+
       await expect(
         reserveStayInventory({
           listingId: 'villa_5_nights',
           listingTitle: 'Tofo Cliff Villa',
           hostId: 'host_villa_5',
-          startDate: '2026-12-10',
-          endDate: '2026-12-13',
+          startDate: d0,
+          endDate: d3,
           nights: 3,
           adults: 2,
           children: 0,
@@ -270,8 +282,8 @@ describe('Host-Controlled Minimum Stay — Global Requirement', () => {
         listingId: 'villa_5_nights',
         listingTitle: 'Tofo Cliff Villa',
         hostId: 'host_villa_5',
-        startDate: '2026-12-10',
-        endDate: '2026-12-15',
+        startDate: d0,
+        endDate: d5,
         nights: 5,
         adults: 2,
         children: 0,
@@ -301,8 +313,8 @@ describe('Host-Controlled Minimum Stay — Global Requirement', () => {
         listingId: 'flat_no_min',
         listingTitle: 'Polana Flat',
         hostId: 'host_no_min',
-        startDate: '2026-12-10',
-        endDate: '2026-12-11',
+        startDate: d0,
+        endDate: d1,
         nights: 1,
         adults: 1,
         children: 0,

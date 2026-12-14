@@ -22,25 +22,99 @@ import {
 import { calculateCommission } from '../config/platformCommission';
 import { OperatorInventoryDebit } from '../types/payment';
 import { checkHostVerificationStatus, sanitizeFirestorePayload } from './listingService';
-import { stripInternalFinancialFields } from '../utils/listingFees';
+import {
+  stripInternalFinancialFields,
+  validateHostFeeInput,
+} from '../utils/listingFees';
+import {
+  deactivatePromotionForBasePriceChange,
+  validatePromotionDraft,
+} from '../utils/pricingEngine';
+import {
+  evaluatePromotion,
+  PromotionEvaluationOptions,
+  PromotionEvaluationResult,
+} from '../utils/pricingEngine';
 
 const STORAGE_KEY_ACTIVITIES = 'mozbook_activities_trips';
 const STORAGE_KEY_BOOKINGS = 'mozbook_activity_bookings';
 const STORAGE_KEY_OPERATOR_DEBITS = 'mozbook_operator_inventory_debits';
 
-export function isActivityOfferActive(offer?: import('../types/activityTrip').SpecialOfferConfig | null): boolean {
-  if (!offer || !offer.enabled) return false;
-  // If dates are provided, ensure current date falls within range
-  if (offer.startDate && offer.endDate) {
-    const now = new Date();
-    now.setHours(0, 0, 0, 0);
-    const start = new Date(offer.startDate);
-    start.setHours(0, 0, 0, 0);
-    const end = new Date(offer.endDate);
-    end.setHours(23, 59, 59, 999);
-    if (now < start || now > end) return false;
+export function getActivityRegularBasePrice(
+  activity: Pick<ActivityTrip, 'pricingType' | 'priceAdult' | 'priceGroup' | 'pricePerBooking'> & { price?: number; pricePerPersonMzn?: number }
+): number {
+  if (activity.pricingType === 'per_group') {
+    return Number(activity.priceGroup || activity.price || activity.priceAdult || 0);
   }
-  return (offer.specialPrice !== undefined && offer.specialPrice > 0) || (offer.discountPercent !== undefined && offer.discountPercent > 0);
+  if (
+    activity.pricingType === 'per_booking' ||
+    (activity.pricingType as string) === 'per_day' ||
+    (activity.pricingType as string) === 'per_vehicle' ||
+    (activity.pricingType as string) === 'per_trip'
+  ) {
+    return Number(activity.pricePerBooking || activity.price || activity.priceAdult || 0);
+  }
+  return Number(activity.priceAdult || activity.pricePerPersonMzn || activity.price || 0);
+}
+
+export function isActivityOfferActive(
+  offer?: import('../types/activityTrip').SpecialOfferConfig | null,
+  regularPrice?: number,
+  options?: PromotionEvaluationOptions
+): boolean {
+  if (!offer || !offer.enabled) return false;
+  const refRegular =
+    typeof regularPrice === 'number'
+      ? regularPrice
+      : Number(offer.originalPrice);
+  return evaluatePromotion({
+    regularPrice: refRegular,
+    offer,
+    now: options?.now,
+    referenceTodayIso: options?.referenceTodayIso,
+  }).isActive;
+}
+
+export function getEffectiveActivityOfferPrice(
+  activity: Pick<ActivityTrip, 'pricingType' | 'priceAdult' | 'priceGroup' | 'pricePerBooking' | 'specialOffer'>,
+  options?: PromotionEvaluationOptions
+): {
+  currentPrice: number;
+  originalPrice: number;
+  hasActiveOffer: boolean;
+  discountPercent?: number;
+  discountAmount?: number;
+  offerName?: string;
+  seasonalTag?: string;
+  evaluation: PromotionEvaluationResult;
+} {
+  const regularPrice = getActivityRegularBasePrice(activity);
+  const evaluation = evaluatePromotion({
+    regularPrice,
+    offer: activity.specialOffer,
+    now: options?.now,
+    referenceTodayIso: options?.referenceTodayIso,
+  });
+
+  if (evaluation.isActive) {
+    return {
+      currentPrice: evaluation.effectivePrice,
+      originalPrice: evaluation.regularPrice,
+      hasActiveOffer: true,
+      discountPercent: evaluation.discountPercent > 0 ? evaluation.discountPercent : undefined,
+      discountAmount: evaluation.discountAmount > 0 ? evaluation.discountAmount : undefined,
+      offerName: evaluation.offerName,
+      seasonalTag: evaluation.seasonalTag,
+      evaluation,
+    };
+  }
+
+  return {
+    currentPrice: evaluation.regularPrice,
+    originalPrice: evaluation.regularPrice,
+    hasActiveOffer: false,
+    evaluation,
+  };
 }
 
 export function getLocalOperatorDebits(): OperatorInventoryDebit[] {
@@ -611,16 +685,21 @@ export async function getActivityTripById(id: string): Promise<ActivityTrip | nu
   return match || null;
 }
 
+function resolveActivityBasePriceForPromo(data: Partial<ActivityTrip>): number {
+  if (data.pricingType === 'per_group') {
+    return Number(data.priceGroup || data.priceAdult || 0);
+  }
+  if (data.pricingType === 'per_booking') {
+    return Number(data.pricePerBooking || data.priceAdult || 0);
+  }
+  return Number(data.priceAdult || 0);
+}
+
 /**
- * Create a new Activity or Trip
- * Authoritative Firestore write:
- * - Requires authenticated user
- * - Queries checkHostVerificationStatus(hostId)
- * - Auto-publishes ONLY if host is verified and not suspended
- * - Sets status to 'pending' if host is unverified/pending/rejected
- * - Throws if host is suspended
- * - Throws immediately on Firestore persistence failure (no silent false-success fallback)
- * - Returns the authoritative Firestore record with docRef.id
+ * Create a new Activity or Trip with Authoritative Verification Enforcement & Backend Validation
+ * - Validates enabled specialOffer and partnerServiceFee via canonical pricing rules
+ * - Attempts authoritative POST /api/activities first (throwing immediately on 4xx rejection)
+ * - Falls back to Firestore SDK only when network/server is unreachable (e.g. offline unit tests)
  */
 export async function createActivityTrip(
   data: Omit<ActivityTrip, 'id' | 'createdAt' | 'updatedAt'>
@@ -628,6 +707,59 @@ export async function createActivityTrip(
   const currentUser = auth.currentUser;
   if (!currentUser) {
     throw new Error('Authentication required: You must be logged in to create an experience.');
+  }
+
+  if (Object.prototype.hasOwnProperty.call(data, 'partnerServiceFee')) {
+    const feeCheck = validateHostFeeInput(data.partnerServiceFee, 'Partner Service Fee');
+    if (feeCheck.ok === false) {
+      throw new Error(feeCheck.error);
+    }
+  }
+
+  if (data.specialOffer?.enabled) {
+    const promoCheck = validatePromotionDraft({
+      regularPrice: resolveActivityBasePriceForPromo(data),
+      offer: data.specialOffer,
+    });
+    if (!promoCheck.valid) {
+      throw new Error(promoCheck.error || 'Invalid special offer configuration.');
+    }
+  }
+
+  if (typeof fetch !== 'undefined' && typeof (currentUser as any).getIdToken === 'function') {
+    try {
+      const idToken = await currentUser.getIdToken();
+      if (idToken) {
+        const res = await fetch('/api/activities', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${idToken}`,
+          },
+          body: JSON.stringify(stripInternalFinancialFields(data)),
+        });
+
+        if (res.ok) {
+          const resJson = await res.json();
+          const created = resJson.activity as ActivityTrip;
+          const local = getLocalActivities();
+          saveLocalActivities([created, ...local.filter(i => i.id !== created.id)]);
+          return created;
+        }
+
+        if (res.status >= 400 && res.status < 500) {
+          const errJson = await res.json().catch(() => ({}));
+          const apiError = new Error(errJson.error || `Experience creation rejected (HTTP ${res.status})`);
+          (apiError as any).isClientRejection = true;
+          throw apiError;
+        }
+      }
+    } catch (apiErr: any) {
+      if (apiErr?.isClientRejection) {
+        throw apiErr;
+      }
+      // Network/offline unit test fallback continues below
+    }
   }
 
   const hostId = data.hostId || currentUser.uid;
@@ -675,7 +807,7 @@ export async function createActivityTrip(
 }
 
 /**
- * Update an Activity or Trip
+ * Update an Activity or Trip with Authoritative Backend Validation
  */
 export async function updateActivityTrip(
   id: string,
@@ -688,11 +820,102 @@ export async function updateActivityTrip(
     throw new Error('Cannot update unsynced local draft in Firestore. Please submit a new listing.');
   }
 
+  if (Object.prototype.hasOwnProperty.call(updates, 'partnerServiceFee')) {
+    const feeCheck = validateHostFeeInput(updates.partnerServiceFee, 'Partner Service Fee');
+    if (feeCheck.ok === false) {
+      throw new Error(feeCheck.error);
+    }
+  }
+
+  if (
+    updates.specialOffer?.enabled &&
+    (updates.priceAdult !== undefined ||
+      updates.priceGroup !== undefined ||
+      updates.pricePerBooking !== undefined ||
+      updates.specialOffer.originalPrice !== undefined)
+  ) {
+    const approxBase =
+      updates.priceAdult !== undefined ||
+      updates.priceGroup !== undefined ||
+      updates.pricePerBooking !== undefined
+        ? resolveActivityBasePriceForPromo(updates)
+        : Number(updates.specialOffer.originalPrice);
+    const preCheck = validatePromotionDraft({
+      regularPrice: approxBase,
+      offer: updates.specialOffer,
+    });
+    if (!preCheck.valid) {
+      throw new Error(preCheck.error || 'Invalid special offer configuration.');
+    }
+  }
+
+  if (auth.currentUser && typeof fetch !== 'undefined' && typeof (auth.currentUser as any).getIdToken === 'function') {
+    try {
+      const idToken = await auth.currentUser.getIdToken();
+      if (idToken) {
+        const res = await fetch(`/api/activities/${id}`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${idToken}`,
+          },
+          body: JSON.stringify(stripInternalFinancialFields(updates)),
+        });
+
+        if (res.ok) {
+          const resJson = await res.json();
+          const updatedRecord = resJson.activity as ActivityTrip;
+          const local = getLocalActivities();
+          saveLocalActivities([updatedRecord, ...local.filter(i => i.id !== id)]);
+          return updatedRecord;
+        }
+
+        if (res.status >= 400 && res.status < 500) {
+          const errJson = await res.json().catch(() => ({}));
+          const apiError = new Error(errJson.error || `Experience update rejected (HTTP ${res.status})`);
+          (apiError as any).isClientRejection = true;
+          throw apiError;
+        }
+      }
+    } catch (apiErr: any) {
+      if (apiErr?.isClientRejection) {
+        throw apiErr;
+      }
+      // Network/offline unit test fallback continues below
+    }
+  }
+
   const now = new Date().toISOString();
   const docRef = doc(db, 'activities_trips', id);
+  const existingSnap = await getDoc(docRef);
+  const existingData = existingSnap.exists() ? (existingSnap.data() as Partial<ActivityTrip>) : null;
+  const effectiveUpdates: Partial<ActivityTrip> = { ...updates };
+
+  if (existingData) {
+    const prevBase = resolveActivityBasePriceForPromo(existingData);
+    const nextBase = resolveActivityBasePriceForPromo({ ...existingData, ...effectiveUpdates });
+    if (Object.prototype.hasOwnProperty.call(effectiveUpdates, 'specialOffer')) {
+      if (effectiveUpdates.specialOffer?.enabled) {
+        const check = validatePromotionDraft({
+          regularPrice: nextBase,
+          offer: effectiveUpdates.specialOffer,
+        });
+        if (!check.valid) {
+          throw new Error(check.error || 'Invalid special offer configuration.');
+        }
+      }
+    } else if (prevBase !== nextBase && existingData.specialOffer?.enabled) {
+      effectiveUpdates.specialOffer = deactivatePromotionForBasePriceChange(
+        existingData.specialOffer,
+        prevBase,
+        nextBase
+      ) || undefined;
+    }
+  }
+
   const sanitizedUpdates = sanitizeFirestorePayload(
     stripInternalFinancialFields({
-      ...updates,
+      ...effectiveUpdates,
       updatedAt: serverTimestamp()
     })
   );
@@ -702,11 +925,11 @@ export async function updateActivityTrip(
   const idx = local.findIndex(i => i.id === id);
   let updatedRecord: ActivityTrip;
   if (idx >= 0) {
-    updatedRecord = { ...local[idx], ...updates, updatedAt: now };
+    updatedRecord = { ...local[idx], ...effectiveUpdates, updatedAt: now };
     local[idx] = updatedRecord;
     saveLocalActivities(local);
   } else {
-    updatedRecord = { id, updatedAt: now, ...updates } as ActivityTrip;
+    updatedRecord = { id, updatedAt: now, ...effectiveUpdates } as ActivityTrip;
     saveLocalActivities([updatedRecord, ...local]);
   }
 

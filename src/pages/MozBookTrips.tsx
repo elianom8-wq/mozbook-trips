@@ -33,13 +33,24 @@ import {
 import { 
   getActivitiesTrips, 
   createActivityBooking,
-  getRemainingCapacity
+  getRemainingCapacity,
+  getEffectiveActivityOfferPrice
 } from '../services/activityTripService';
 import CheckoutSummaryModal from '../components/CheckoutSummaryModal';
 import { permissionService } from '../services/permissionService';
 import PermissionPromptModal from '../components/PermissionPromptModal';
 import { useAuth } from '../context/AuthContext';
 import { travelGroupService } from '../services/travelGroupService';
+import {
+  calculateCustomerExperiencePriceBreakdown,
+  PARTNER_SERVICE_FEE_BASIS_LABELS,
+} from '../utils/listingFees';
+import {
+  addDaysToIsoDate,
+  getTodayInMaputoIso,
+  validateExperienceBookingDate,
+} from '../utils/minimumStay';
+import { formatPromotionBadgeLabel } from '../utils/pricingEngine';
 
 export default function MozBookTrips() {
   const [searchParams] = useSearchParams();
@@ -59,11 +70,9 @@ export default function MozBookTrips() {
 
   // Booking Form State
   const [bookingActivity, setBookingActivity] = useState<ActivityTrip | null>(null);
-  const [bookingDate, setBookingDate] = useState<string>(() => {
-    const tomorrow = new Date();
-    tomorrow.setDate(tomorrow.getDate() + 1);
-    return tomorrow.toISOString().split('T')[0];
-  });
+  const [bookingDate, setBookingDate] = useState<string>(() =>
+    addDaysToIsoDate(getTodayInMaputoIso(), 1)
+  );
   const [bookingTime, setBookingTime] = useState<string>('09:00');
   const [adults, setAdults] = useState<number>(2);
   const [children, setChildren] = useState<number>(0);
@@ -75,6 +84,7 @@ export default function MozBookTrips() {
   const [confirmedBooking, setConfirmedBooking] = useState<ActivityBooking | null>(null);
   const [showCheckoutModal, setShowCheckoutModal] = useState(false);
   const [isBookingSubmitting, setIsBookingSubmitting] = useState(false);
+  const [bookingError, setBookingError] = useState<string | null>(null);
   const [capacityInfo, setCapacityInfo] = useState<{ maxCapacity: number; bookedCount: number; remainingCapacity: number }>({
     maxCapacity: 12,
     bookedCount: 0,
@@ -188,7 +198,14 @@ export default function MozBookTrips() {
   });
 
   const handleOpenBooking = (act: ActivityTrip) => {
+    const todayMaputo = getTodayInMaputoIso();
+    const upcomingSpecific =
+      act.scheduleType === 'specific_dates' && Array.isArray(act.specificDates)
+        ? act.specificDates.filter((d) => d >= todayMaputo).sort()[0]
+        : undefined;
     setBookingActivity(act);
+    setBookingDate(upcomingSpecific || addDaysToIsoDate(todayMaputo, 1));
+    setBookingError(null);
     setAdults(2);
     setChildren(0);
     setBookingTime(act.startTimes?.[0] || '09:00');
@@ -199,6 +216,20 @@ export default function MozBookTrips() {
   const handleConfirmBooking = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!bookingActivity || !contactName.trim() || !contactPhone.trim()) return;
+    setBookingError(null);
+
+    const dateCheck = validateExperienceBookingDate({
+      date: bookingDate,
+      offeringType: bookingActivity.type,
+      scheduleType: bookingActivity.scheduleType,
+      specificDates: bookingActivity.specificDates,
+      departureDates: bookingActivity.departureDates,
+      blockedDates: bookingActivity.blockedDates,
+    });
+    if (!dateCheck.valid) {
+      setBookingError(dateCheck.error || 'Please choose an eligible today or future date in Africa/Maputo.');
+      return;
+    }
 
     let currentUser = user;
     if (!currentUser) {
@@ -213,7 +244,7 @@ export default function MozBookTrips() {
     }
 
     if (!currentUser) {
-      alert('Please sign in to confirm your booking.');
+      setBookingError('Please sign in to confirm your booking.');
       return;
     }
 
@@ -221,30 +252,20 @@ export default function MozBookTrips() {
     
     // Safety capacity check
     if (capacityInfo.remainingCapacity > 0 && totalGuests > capacityInfo.remainingCapacity) {
-      alert(`Sorry, only ${capacityInfo.remainingCapacity} spaces remain available for this date/time.`);
+      setBookingError(`Sorry, only ${capacityInfo.remainingCapacity} spaces remain available for this date/time.`);
       return;
     }
 
     setIsBookingSubmitting(true);
     try {
-      // Calculate Price
-      let baseTotal = 0;
-      const effectiveAdultPrice = (bookingActivity.specialOffer?.enabled && bookingActivity.specialOffer.specialPrice)
-        ? bookingActivity.specialOffer.specialPrice
-        : bookingActivity.priceAdult;
-
-      const effectiveChildPrice = bookingActivity.priceChild || Math.round(effectiveAdultPrice * 0.6);
-
-      if (bookingActivity.pricingType === 'per_person') {
-        baseTotal = (effectiveAdultPrice * adults) + (effectiveChildPrice * children);
-      } else if (bookingActivity.pricingType === 'per_group') {
-        baseTotal = bookingActivity.priceGroup || effectiveAdultPrice;
-      } else {
-        baseTotal = bookingActivity.pricePerBooking || effectiveAdultPrice;
-      }
-
-      const pickupCost = (includePickup && bookingActivity.pickup?.fee) ? bookingActivity.pickup.fee : 0;
-      const finalTotal = baseTotal + pickupCost;
+      // Calculate Price using canonical experience price breakdown engine
+      const priceBreakdown = calculateCustomerExperiencePriceBreakdown({
+        offering: bookingActivity,
+        adults,
+        children,
+        totalGuests,
+        pickupRequested: includePickup && Boolean(bookingActivity.pickup?.offered),
+      });
 
       const newBooking = await createActivityBooking({
         activityId: bookingActivity.id,
@@ -262,7 +283,11 @@ export default function MozBookTrips() {
         children,
         totalGuests,
         pricingType: bookingActivity.pricingType,
-        totalMzn: Math.round(finalTotal),
+        baseRateTotal: priceBreakdown.baseTotal,
+        pickupFee: priceBreakdown.pickupFee,
+        partnerServiceFee: priceBreakdown.partnerServiceFee,
+        partnerServiceFeeBasis: priceBreakdown.partnerServiceFeeBasis || undefined,
+        totalMzn: priceBreakdown.totalPayable,
         pickupRequested: includePickup && Boolean(bookingActivity.pickup?.offered),
         pickupNotes: pickupNotes.trim(),
         status: 'pending',
@@ -304,8 +329,9 @@ export default function MozBookTrips() {
       setConfirmedBooking(newBooking);
       setBookingActivity(null);
       setShowCheckoutModal(true);
-    } catch (err) {
+    } catch (err: any) {
       console.error('Booking failed:', err);
+      setBookingError(err?.message || 'Unable to complete booking. Please verify your date and try again.');
     } finally {
       setIsBookingSubmitting(false);
     }
@@ -622,9 +648,8 @@ export default function MozBookTrips() {
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
             {filteredActivities.map((activity) => {
-              const effectivePrice = (activity.specialOffer?.enabled && activity.specialOffer.specialPrice)
-                ? activity.specialOffer.specialPrice
-                : activity.priceAdult;
+              const offerPricing = getEffectiveActivityOfferPrice(activity);
+              const effectivePrice = offerPricing.currentPrice;
 
               return (
                 <div
@@ -657,9 +682,9 @@ export default function MozBookTrips() {
                       </div>
 
                       <div className="absolute top-3 right-3 flex items-center gap-1.5">
-                        {activity.specialOffer?.enabled && (
+                        {offerPricing.hasActiveOffer && (
                           <span className="bg-amber-500 text-white px-2.5 py-1 rounded-full text-xs font-bold shadow-xs">
-                            {activity.specialOffer.seasonalTag || `${activity.specialOffer.discountPercent}% OFF`}
+                            {formatPromotionBadgeLabel(offerPricing.evaluation) || 'SPECIAL RATE'}
                           </span>
                         )}
                         <span className="bg-white/95 backdrop-blur-md text-gray-900 px-2.5 py-1 rounded-full text-xs font-bold flex items-center gap-1 shadow-xs">
@@ -752,15 +777,15 @@ export default function MozBookTrips() {
                       </span>
                       <div className="flex items-baseline gap-1.5">
                         <span className="text-lg font-black text-gray-900">
-                          {effectivePrice.toLocaleString()} MZN
+                          {(effectivePrice ?? 0).toLocaleString()} MZN
                         </span>
-                        {activity.specialOffer?.enabled && activity.specialOffer.specialPrice && (
+                        {offerPricing.hasActiveOffer && (
                           <span className="text-xs text-gray-400 line-through">
-                            {activity.priceAdult.toLocaleString()} MZN
+                            {(offerPricing.originalPrice ?? 0).toLocaleString()} MZN
                           </span>
                         )}
                         <span className="text-xs text-gray-500 font-medium">
-                          (~${Math.round(effectivePrice / 65)})
+                          (~${Math.round((effectivePrice ?? 0) / 65)})
                         </span>
                       </div>
                     </div>
@@ -851,6 +876,12 @@ export default function MozBookTrips() {
             )}
 
             <form onSubmit={handleConfirmBooking} className="space-y-4">
+              {bookingError && (
+                <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs font-semibold text-rose-800 flex items-start gap-2">
+                  <AlertCircle size={15} className="text-rose-600 shrink-0 mt-0.5" />
+                  <span>{bookingError}</span>
+                </div>
+              )}
               
               {/* Date & Start Time */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -861,9 +892,12 @@ export default function MozBookTrips() {
                   <input
                     type="date"
                     required
-                    min={new Date().toISOString().split('T')[0]}
+                    min={getTodayInMaputoIso()}
                     value={bookingDate}
-                    onChange={(e) => setBookingDate(e.target.value)}
+                    onChange={(e) => {
+                      setBookingDate(e.target.value);
+                      setBookingError(null);
+                    }}
                     className="w-full px-3.5 py-2.5 bg-gray-50 border border-gray-300 rounded-xl text-xs font-medium text-gray-900 focus:outline-none focus:ring-2 focus:ring-[#009A60]"
                   />
                 </div>
@@ -1022,39 +1056,61 @@ export default function MozBookTrips() {
 
               {/* Price Calculation Summary */}
               {(() => {
-                const effPrice = (bookingActivity.specialOffer?.enabled && bookingActivity.specialOffer.specialPrice)
-                  ? bookingActivity.specialOffer.specialPrice
-                  : bookingActivity.priceAdult;
-                const effChild = bookingActivity.priceChild || Math.round(effPrice * 0.6);
-                let baseCalc = 0;
-                if (bookingActivity.pricingType === 'per_person') {
-                  baseCalc = (effPrice * adults) + (effChild * children);
-                } else if (bookingActivity.pricingType === 'per_group') {
-                  baseCalc = bookingActivity.priceGroup || effPrice;
-                } else {
-                  baseCalc = bookingActivity.pricePerBooking || effPrice;
-                }
-                const pickupAdd = (includePickup && bookingActivity.pickup?.fee) ? bookingActivity.pickup.fee : 0;
-                const grandTotal = baseCalc + pickupAdd;
+                const modalBreakdown = calculateCustomerExperiencePriceBreakdown({
+                  offering: bookingActivity,
+                  adults,
+                  children,
+                  totalGuests: adults + children,
+                  pickupRequested: includePickup && Boolean(bookingActivity.pickup?.offered),
+                });
 
                 return (
                   <div className="bg-[#e6f7f0] border border-[#a4e4c7] rounded-2xl p-4 space-y-2">
                     <div className="flex items-center justify-between text-xs text-gray-700">
-                      <span>Experience Rate ({bookingActivity.pricingType === 'per_person' ? `${adults} Adults, ${children} Children` : 'Fixed / Group'})</span>
-                      <span className="font-semibold">{baseCalc.toLocaleString()} MZN</span>
+                      <span>
+                        Experience Rate (
+                        {bookingActivity.pricingType === 'per_person'
+                          ? `${adults} × ${modalBreakdown.effectiveAdultPrice.toLocaleString()} MZN${
+                              children > 0
+                                ? ` + ${children} × ${modalBreakdown.effectiveChildPrice.toLocaleString()} MZN`
+                                : ''
+                            }`
+                          : 'Fixed / Group'}
+                        )
+                      </span>
+                      <span className="font-semibold">{(modalBreakdown.baseTotal ?? 0).toLocaleString()} MZN</span>
                     </div>
+                    {bookingActivity.pricingType === 'per_person' && children > 0 && (
+                      <p className="text-[11px] text-emerald-900/80">
+                        {bookingActivity.priceChild !== undefined && bookingActivity.priceChild !== null
+                          ? `Fixed host child rate: MZN ${modalBreakdown.effectiveChildPrice.toLocaleString()} per child.`
+                          : `Automatic child rate (60% of adult rate): MZN ${modalBreakdown.effectiveChildPrice.toLocaleString()} per child.`}
+                      </p>
+                    )}
 
-                    {includePickup && bookingActivity.pickup?.fee ? (
+                    {modalBreakdown.pickupFee > 0 && (
                       <div className="flex items-center justify-between text-xs text-gray-700">
                         <span>Pickup Transfer Fee</span>
-                        <span className="font-semibold">{bookingActivity.pickup.fee.toLocaleString()} MZN</span>
+                        <span className="font-semibold">{(modalBreakdown.pickupFee ?? 0).toLocaleString()} MZN</span>
                       </div>
-                    ) : null}
+                    )}
+
+                    {modalBreakdown.partnerServiceFee > 0 && (
+                      <div className="flex items-center justify-between text-xs text-gray-700">
+                        <span>
+                          Partner Service Fee
+                          {modalBreakdown.partnerServiceFeeBasis && PARTNER_SERVICE_FEE_BASIS_LABELS[modalBreakdown.partnerServiceFeeBasis]
+                            ? ` (${PARTNER_SERVICE_FEE_BASIS_LABELS[modalBreakdown.partnerServiceFeeBasis]})`
+                            : ''}
+                        </span>
+                        <span className="font-semibold">{(modalBreakdown.partnerServiceFee ?? 0).toLocaleString()} MZN</span>
+                      </div>
+                    )}
 
                     <div className="border-t border-[#a4e4c7] pt-2 flex items-center justify-between">
                       <span className="font-bold text-sm text-gray-900">Total Amount</span>
                       <span className="font-black text-base text-[#008250]">
-                        {grandTotal.toLocaleString()} MZN
+                        {(modalBreakdown.totalPayable ?? 0).toLocaleString()} MZN
                       </span>
                     </div>
                   </div>
@@ -1097,6 +1153,11 @@ export default function MozBookTrips() {
             location: confirmedBooking.city,
             startDate: confirmedBooking.date,
             endDate: confirmedBooking.date,
+            baseRateTotal: confirmedBooking.baseRateTotal,
+            pickupFee: confirmedBooking.pickupFee,
+            singleSupplementFee: confirmedBooking.singleSupplementFee,
+            partnerServiceFee: confirmedBooking.partnerServiceFee,
+            partnerServiceFeeBasis: confirmedBooking.partnerServiceFeeBasis,
             totalGuests: confirmedBooking.totalGuests,
             adults: confirmedBooking.adults,
             children: confirmedBooking.children,

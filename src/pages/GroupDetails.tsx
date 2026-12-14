@@ -47,6 +47,7 @@ import {
 } from '../types/travelGroup';
 import ContactPickerModal from '../components/ContactPickerModal';
 import { ContactInfo } from '../services/permissionService';
+import { formatIsoDateCalendar, getTodayInMaputoIso, isStrictlyIsoDate } from '../utils/minimumStay';
 
 export default function GroupDetails() {
   const { id } = useParams<{ id: string }>();
@@ -319,10 +320,38 @@ export default function GroupDetails() {
     e.preventDefault();
     if (!group) return;
     setEditError('');
+
+    const todayMaputo = getTodayInMaputoIso();
+    const datesUnchanged =
+      editFormData.startDate === group.startDate && editFormData.endDate === group.endDate;
+    const isHistoricalDates = group.startDate < todayMaputo && datesUnchanged;
+
+    if (!isHistoricalDates) {
+      if (!isStrictlyIsoDate(editFormData.startDate) || !isStrictlyIsoDate(editFormData.endDate)) {
+        setEditError('Please enter valid YYYY-MM-DD calendar dates.');
+        return;
+      }
+      if (editFormData.startDate < todayMaputo) {
+        setEditError(`Start date cannot be earlier than today (${todayMaputo} Africa/Maputo).`);
+        return;
+      }
+      if (editFormData.endDate < editFormData.startDate) {
+        setEditError('End date must be on or after the start date.');
+        return;
+      }
+    }
+
     setSavingEdit(true);
 
     try {
-      const updated = await travelGroupService.updateTravelGroup(group.id, editFormData, currentUserId);
+      const payloadToSave: Partial<CreateGroupDTO> = isHistoricalDates
+        ? {
+            name: editFormData.name,
+            destination: editFormData.destination,
+            description: editFormData.description,
+          }
+        : editFormData;
+      const updated = await travelGroupService.updateTravelGroup(group.id, payloadToSave, currentUserId);
       setGroup(updated);
       setShowEditModal(false);
     } catch (err: any) {
@@ -392,10 +421,8 @@ export default function GroupDetails() {
   const formatDateDisplay = (startStr: string, endStr: string) => {
     if (!startStr) return '';
     try {
-      const s = new Date(startStr);
-      const e = new Date(endStr);
-      const sFormatted = s.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
-      const eFormatted = e.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
+      const sFormatted = formatIsoDateCalendar(startStr, { day: 'numeric', month: 'short' });
+      const eFormatted = formatIsoDateCalendar(endStr, { day: 'numeric', month: 'short', year: 'numeric' });
       return `${sFormatted} – ${eFormatted}`;
     } catch {
       return `${startStr} to ${endStr}`;
@@ -1672,8 +1699,20 @@ export default function GroupDetails() {
                   <input
                     type="date"
                     required
+                    min={
+                      group && group.startDate < getTodayInMaputoIso() && editFormData.startDate === group.startDate
+                        ? group.startDate
+                        : getTodayInMaputoIso()
+                    }
                     value={editFormData.startDate}
-                    onChange={(e) => setEditFormData({ ...editFormData, startDate: e.target.value })}
+                    onChange={(e) => {
+                      const nextStart = e.target.value;
+                      setEditFormData((prev) => ({
+                        ...prev,
+                        startDate: nextStart,
+                        endDate: prev.endDate && nextStart && prev.endDate < nextStart ? nextStart : prev.endDate,
+                      }));
+                    }}
                     className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs focus:ring-2 focus:ring-emerald-500"
                   />
                 </div>
@@ -1684,6 +1723,13 @@ export default function GroupDetails() {
                   <input
                     type="date"
                     required
+                    min={
+                      group && group.endDate < getTodayInMaputoIso() && editFormData.endDate === group.endDate
+                        ? group.endDate
+                        : editFormData.startDate && editFormData.startDate > getTodayInMaputoIso()
+                        ? editFormData.startDate
+                        : getTodayInMaputoIso()
+                    }
                     value={editFormData.endDate}
                     onChange={(e) => setEditFormData({ ...editFormData, endDate: e.target.value })}
                     className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs focus:ring-2 focus:ring-emerald-500"

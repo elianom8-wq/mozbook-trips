@@ -38,6 +38,7 @@ import {
 import { initializeApp as initAdminApp, getApps as getAdminApps, App as AdminApp } from 'firebase-admin/app';
 import { getFirestore as getAdminFirestore, Firestore as AdminFirestore, FieldValue as AdminFieldValue } from 'firebase-admin/firestore';
 import { isShowcaseListingId } from '../data/mockListings';
+import { getTodayInMaputoIso, isStrictlyIsoDate } from '../utils/minimumStay';
 
 let adminAppInstance: AdminApp | null = null;
 let adminDbInstance: AdminFirestore | null = null;
@@ -209,6 +210,26 @@ export async function createPaymentIntent(
   // 4. Validate that booking is not already paid
   if (booking.paymentStatus === 'paid') {
     throw new PaySuiteError('This reservation has already been paid and settled.', 400);
+  }
+
+  // 4b. Global Africa/Maputo booking date guard (never allow payment for past/invalid dates)
+  const bookingStartDateRaw = booking.startDate || booking.checkInDate || booking.date;
+  const bookingStartDate = typeof bookingStartDateRaw === 'string' ? bookingStartDateRaw.trim() : '';
+  if (!bookingStartDate || !isStrictlyIsoDate(bookingStartDate) || bookingStartDate < getTodayInMaputoIso()) {
+    throw new PaySuiteError(
+      `Cannot initiate payment for a reservation with a past or invalid start date (${bookingStartDate || 'missing'}).`,
+      400
+    );
+  }
+
+  // 4c. Validate unpaid reservation hold has not expired (unless protected by active in-flight window)
+  const { inspectBookingHoldState } = await import('./inventoryService');
+  const holdState = await inspectBookingHoldState(bookingId, resolvedCategory, booking, Date.now());
+  if (!holdState.isActive) {
+    throw new PaySuiteError(
+      'Your reservation hold has expired. Please create a new reservation to confirm availability.',
+      400
+    );
   }
 
   // 5. Authoritative amount extraction (STRICT SECURITY: Ignore any client amount!)
@@ -850,6 +871,34 @@ export async function processPaySuiteWebhook(
 
   // 11. Authoritative State Transition: Successful Payment
   if (isPaymentSuccessEvent) {
+    // Enforce global Africa/Maputo start-date rule and active hold/in-flight check before confirming
+    const bookingStartDateRaw = booking.startDate || booking.checkInDate || booking.date;
+    const bookingStartDate = typeof bookingStartDateRaw === 'string' ? bookingStartDateRaw.trim() : '';
+    if (!bookingStartDate || !isStrictlyIsoDate(bookingStartDate) || bookingStartDate < getTodayInMaputoIso()) {
+      console.error(`${logPrefix} Booking '${matchedPayment.bookingId}' has past or invalid start date '${bookingStartDate}'. Rejecting payment confirmation.`);
+      return {
+        success: false,
+        statusCode: 400,
+        error: `Cannot confirm payment for reservation with past or invalid start date (${bookingStartDate || 'missing'}).`
+      };
+    }
+
+    const { inspectBookingHoldState } = await import('./inventoryService');
+    const holdState = await inspectBookingHoldState(
+      matchedPayment.bookingId,
+      matchedPayment.bookingCategory || 'stay',
+      booking,
+      Date.now()
+    );
+    if (!holdState.isActive) {
+      console.error(`${logPrefix} Hold expired for booking '${matchedPayment.bookingId}' (${holdState.reason}). Rejecting confirmation.`);
+      return {
+        success: false,
+        statusCode: 409,
+        error: 'Cannot confirm payment: reservation inventory hold has expired.'
+      };
+    }
+
     console.log(`${logPrefix} Executing authoritative settlement transition for payment '${paymentDocId}'...`);
     const settledAt = paid_at || new Date().toISOString();
     const txnRef = transaction_id || paysuiteId || lookupPaymentId;

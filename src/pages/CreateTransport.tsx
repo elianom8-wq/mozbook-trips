@@ -449,9 +449,9 @@ export default function CreateTransport() {
       }
 
       navigate('/partner/dashboard?tab=transport', { replace: true });
-    } catch (err) {
+    } catch (err: any) {
       console.error('Failed to save transport service:', err);
-      alert('Error saving transport service. Please verify your details.');
+      alert(err?.message || 'Error saving transport service. Please verify your details.');
     } finally {
       setSubmitting(false);
     }

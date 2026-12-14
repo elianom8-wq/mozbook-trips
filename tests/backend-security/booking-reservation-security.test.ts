@@ -204,7 +204,7 @@ describe('Booking Reservation Security & Integrity Tests (Prompt 30)', () => {
           activityTitle: 'Bazaruto Dhow Safari',
           activityType: 'activity',
           hostId: 'host_wild_ocean',
-          date: '2026-11-20',
+          date: addDaysToIsoDate(getTodayInMaputoIso(), 7),
           totalGuests: 2,
           customerUserId: 'test_guest_alice',
           customerName: 'Alice Traveler',
@@ -227,6 +227,30 @@ describe('Booking Reservation Security & Integrity Tests (Prompt 30)', () => {
       expect(memoryBookings.size).toBe(0);
 
       // 3. CRITICAL: Must NOT consume capacity in memoryExperienceSlots
+      expect(memoryExperienceSlots.size).toBe(0);
+    });
+
+    it('rejects experience reservation with 400 when date is before today in Africa/Maputo', async () => {
+      await expect(
+        reserveExperienceInventory({
+          activityId: 'act_live_test_safari',
+          activityTitle: 'Bazaruto Dhow Safari',
+          activityType: 'activity',
+          hostId: 'host_wild_ocean',
+          date: addDaysToIsoDate(getTodayInMaputoIso(), -1),
+          totalGuests: 2,
+          customerUserId: 'test_guest_alice',
+          customerName: 'Alice Traveler',
+          customerEmail: 'alice@example.com',
+          customerPhone: '+258841234567',
+          totalMzn: 5000
+        })
+      ).rejects.toMatchObject({
+        name: 'InventoryError',
+        statusCode: 400,
+      });
+
+      expect(memoryBookings.size).toBe(0);
       expect(memoryExperienceSlots.size).toBe(0);
     });
 

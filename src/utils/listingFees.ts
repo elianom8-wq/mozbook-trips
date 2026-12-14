@@ -10,6 +10,8 @@
  *    MozBookings commission (15%) or partner earnings (85%) fields.
  */
 
+import { evaluatePromotion, PromotionalOfferInput } from './pricingEngine';
+
 export type BedAndBreakfastGuestBasis = 'adults_only' | 'adults_and_children';
 
 export const DEFAULT_BED_AND_BREAKFAST_GUEST_BASIS: BedAndBreakfastGuestBasis = 'adults_only';
@@ -360,6 +362,8 @@ export function calculatePartnerServiceFee(params: {
 
 export interface CustomerExperiencePriceBreakdown {
   pricingType: string;
+  effectiveAdultPrice: number;
+  effectiveChildPrice: number;
   baseTotal: number;
   pickupFee: number;
   singleSupplementFee: number;
@@ -383,9 +387,10 @@ export function calculateCustomerExperiencePriceBreakdown(params: {
     priceGroup?: number | null;
     pricePerBooking?: number | null;
     pricePerPersonMzn?: number | null;
+    childPriceMzn?: number | null;
     singleSupplementMzn?: number | null;
     durationDays?: number | null;
-    specialOffer?: { enabled?: boolean; specialPrice?: number | null } | null;
+    specialOffer?: PromotionalOfferInput | null;
     pickup?: { offered?: boolean; fee?: number | null } | null;
     partnerServiceFee?: number | null;
     partnerServiceFeeBasis?: PartnerServiceFeeBasis | null;
@@ -396,6 +401,8 @@ export function calculateCustomerExperiencePriceBreakdown(params: {
   pickupRequested?: boolean;
   includeSingleSupplement?: boolean;
   days?: number;
+  now?: Date;
+  referenceTodayIso?: string;
 }): CustomerExperiencePriceBreakdown {
   const { offering } = params;
   const adultsCount = Math.max(
@@ -408,31 +415,57 @@ export function calculateCustomerExperiencePriceBreakdown(params: {
       ? Math.max(0, Math.floor(Number(params.totalGuests) || 0))
       : adultsCount + childrenCount;
 
-  const effectiveAdultPrice =
-    offering.specialOffer?.enabled &&
-    offering.specialOffer.specialPrice &&
-    Number(offering.specialOffer.specialPrice) > 0
-      ? Number(offering.specialOffer.specialPrice)
-      : Number(offering.priceAdult ?? offering.pricePerPersonMzn ?? offering.price ?? 0);
+  const pricingType = offering.pricingType || 'per_person';
+  const regularAdultPrice = Number(offering.priceAdult ?? offering.pricePerPersonMzn ?? offering.price ?? 0);
+  const adultPromoEval = evaluatePromotion({
+    regularPrice: regularAdultPrice,
+    offer: offering.specialOffer,
+    now: params.now,
+    referenceTodayIso: params.referenceTodayIso,
+  });
+  const effectiveAdultPrice = adultPromoEval.effectivePrice;
 
-  const effectiveChildPrice =
+  // Explicit child pricing policy: if host configured priceChild/childPriceMzn, charge that fixed host rate;
+  // otherwise derive child rate at 60% of the effective (promotional or regular) adult rate.
+  const configuredChildPrice =
     offering.priceChild !== undefined && offering.priceChild !== null
-      ? Number(offering.priceChild)
+      ? offering.priceChild
+      : offering.childPriceMzn;
+  const effectiveChildPrice =
+    configuredChildPrice !== undefined && configuredChildPrice !== null
+      ? Math.max(0, Number(configuredChildPrice))
       : Math.round(effectiveAdultPrice * 0.6);
 
-  const pricingType = offering.pricingType || 'per_person';
   let baseTotal = 0;
 
   if (pricingType === 'per_person') {
     baseTotal = effectiveAdultPrice * adultsCount + effectiveChildPrice * childrenCount;
   } else if (pricingType === 'per_group') {
-    baseTotal = Number(offering.priceGroup || offering.price || effectiveAdultPrice);
+    const regularGroupPrice = Number(offering.priceGroup || offering.price || regularAdultPrice);
+    baseTotal = evaluatePromotion({
+      regularPrice: regularGroupPrice,
+      offer: offering.specialOffer,
+      now: params.now,
+      referenceTodayIso: params.referenceTodayIso,
+    }).effectivePrice;
   } else if (pricingType === 'per_day') {
     const safeDays = Math.max(1, Math.floor(Number(params.days ?? 1) || 1));
-    baseTotal =
-      Number(offering.pricePerBooking || offering.price || effectiveAdultPrice) * safeDays;
+    const regularDayPrice = Number(offering.pricePerBooking || offering.price || regularAdultPrice);
+    const effectiveDayPrice = evaluatePromotion({
+      regularPrice: regularDayPrice,
+      offer: offering.specialOffer,
+      now: params.now,
+      referenceTodayIso: params.referenceTodayIso,
+    }).effectivePrice;
+    baseTotal = effectiveDayPrice * safeDays;
   } else {
-    baseTotal = Number(offering.pricePerBooking || offering.price || effectiveAdultPrice);
+    const regularBookingPrice = Number(offering.pricePerBooking || offering.price || regularAdultPrice);
+    baseTotal = evaluatePromotion({
+      regularPrice: regularBookingPrice,
+      offer: offering.specialOffer,
+      now: params.now,
+      referenceTodayIso: params.referenceTodayIso,
+    }).effectivePrice;
   }
 
   const pickupFee =
@@ -463,6 +496,8 @@ export function calculateCustomerExperiencePriceBreakdown(params: {
 
   return {
     pricingType,
+    effectiveAdultPrice,
+    effectiveChildPrice,
     baseTotal: roundedBase,
     pickupFee,
     singleSupplementFee,

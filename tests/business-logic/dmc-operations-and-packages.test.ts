@@ -36,9 +36,90 @@ const mockLocalStorage = createMockStorage();
 // @ts-ignore
 globalThis.localStorage = mockLocalStorage;
 
+const mockDmcActivities: Record<string, any> = {};
+const mockDmcUsers: Record<string, any> = {
+  dmc_host_777: { uid: 'dmc_host_777', verificationStatus: 'verified', isHostVerified: true },
+};
+
+vi.mock('../../src/firebase', () => ({
+  db: { _isMock: true },
+  auth: {
+    currentUser: {
+      uid: 'dmc_host_777',
+      email: 'dmc777@mozbook.mz',
+      getIdToken: vi.fn(async () => 'mock_dmc_token'),
+    },
+  },
+}));
+
+vi.mock('firebase/firestore', () => ({
+  collection: vi.fn((_db, collName) => ({ collName })),
+  doc: vi.fn((_db, collName, id) => ({ collName, id })),
+  addDoc: vi.fn(async () => ({ id: 'unused' })),
+  setDoc: vi.fn(async () => {}),
+  updateDoc: vi.fn(async () => {}),
+  deleteDoc: vi.fn(async () => {}),
+  getDoc: vi.fn(async () => ({ exists: () => false, data: () => null })),
+  getDocs: vi.fn(async (q: any) => {
+    if (q?.collName === 'activities_trips') {
+      const docs = Object.values(mockDmcActivities).map((a: any) => ({
+        id: a.id,
+        data: () => a,
+      }));
+      return { empty: docs.length === 0, size: docs.length, docs };
+    }
+    return { empty: true, size: 0, docs: [] };
+  }),
+  query: vi.fn((collRef) => ({ collName: collRef.collName })),
+  where: vi.fn((field, op, val) => ({ field, op, val })),
+  serverTimestamp: vi.fn(() => new Date().toISOString()),
+  orderBy: vi.fn(),
+}));
+
+globalThis.fetch = vi.fn(async (url: any, opts: any) => {
+  const urlStr = String(url);
+  const method = String(opts?.method || 'GET').toUpperCase();
+  const body = opts?.body ? JSON.parse(opts.body) : {};
+  const adminDb = {
+    collection: (name: string) => ({
+      doc: (id?: string) => {
+        const docId = id || 'act_' + Math.random().toString(36).substring(2, 9);
+        const store = name === 'users' ? mockDmcUsers : mockDmcActivities;
+        return {
+          id: docId,
+          get: async () => ({ exists: Boolean(store[docId]), data: () => store[docId], id: docId }),
+          set: async (data: any) => {
+            store[docId] = { ...data, id: docId };
+          },
+          update: async (updates: any) => {
+            store[docId] = { ...store[docId], ...updates };
+          },
+        };
+      },
+    }),
+  };
+
+  if (urlStr === '/api/activities' && method === 'POST') {
+    const { handleActivityTripCreate } = await import('../../src/server/listingAuthorization');
+    const result = await handleActivityTripCreate({
+      data: body,
+      user: { uid: 'dmc_host_777', email: 'dmc777@mozbook.mz' },
+      adminDb,
+    });
+    return {
+      ok: result.statusCode >= 200 && result.statusCode < 300,
+      status: result.statusCode,
+      json: async () => result.body,
+    } as any;
+  }
+
+  return { ok: false, status: 404, json: async () => ({ success: false, error: 'Not found' }) } as any;
+});
+
 describe('MozBook — Travel / DMC (Destination Management Company) Business Logic', () => {
   beforeEach(() => {
     mockLocalStorage.clear();
+    for (const k of Object.keys(mockDmcActivities)) delete mockDmcActivities[k];
     vi.clearAllMocks();
   });
 

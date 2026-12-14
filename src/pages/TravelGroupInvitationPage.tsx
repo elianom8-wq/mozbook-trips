@@ -17,6 +17,7 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { travelGroupService } from '../services/travelGroupService';
 import { EnrichedInvitation } from '../types/travelGroup';
+import { formatIsoDateCalendar, parseIsoDateToUtcMs } from '../utils/minimumStay';
 
 export default function TravelGroupInvitationPage() {
   const { token: routeToken } = useParams<{ token?: string }>();
@@ -135,11 +136,9 @@ export default function TravelGroupInvitationPage() {
   const formatDateRange = (startStr?: string, endStr?: string) => {
     if (!startStr) return '';
     try {
-      const s = new Date(startStr);
-      const sFormatted = s.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
+      const sFormatted = formatIsoDateCalendar(startStr, { day: 'numeric', month: 'short' });
       if (!endStr) return sFormatted;
-      const e = new Date(endStr);
-      const eFormatted = e.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
+      const eFormatted = formatIsoDateCalendar(endStr, { day: 'numeric', month: 'short', year: 'numeric' });
       return `${sFormatted} – ${eFormatted}`;
     } catch {
       return `${startStr} to ${endStr || ''}`;
@@ -149,7 +148,9 @@ export default function TravelGroupInvitationPage() {
   const calculateDays = (startStr?: string, endStr?: string) => {
     if (!startStr || !endStr) return null;
     try {
-      const diff = new Date(endStr).getTime() - new Date(startStr).getTime();
+      const startMs = parseIsoDateToUtcMs(startStr) ?? new Date(startStr).getTime();
+      const endMs = parseIsoDateToUtcMs(endStr) ?? new Date(endStr).getTime();
+      const diff = endMs - startMs;
       const days = Math.round(diff / (1000 * 60 * 60 * 24)) + 1;
       return days > 0 ? `${days} days` : null;
     } catch {

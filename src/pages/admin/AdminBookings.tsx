@@ -35,6 +35,7 @@ import {
 import AdminLayout from '../../components/admin/AdminLayout';
 import { adminService } from '../../services/adminService';
 import { AdminUnifiedBooking, AdminBookingCategory } from '../../types/admin';
+import { formatIsoDateCalendar, getTodayInMaputoIso, isStrictlyIsoDate } from '../../utils/minimumStay';
 
 export default function AdminBookings() {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -207,6 +208,12 @@ export default function AdminBookings() {
     e.preventDefault();
     if (!actionTarget || !newDateInput) return;
 
+    const todayMaputo = getTodayInMaputoIso();
+    if (!isStrictlyIsoDate(newDateInput) || newDateInput < todayMaputo) {
+      setActionError(`Reschedule date must be today or a future calendar date (${todayMaputo} Africa/Maputo).`);
+      return;
+    }
+
     setIsSubmittingAction(true);
     setActionError(null);
 
@@ -322,9 +329,17 @@ export default function AdminBookings() {
   const formatDate = (isoString?: string) => {
     if (!isoString) return '—';
     try {
+      if (isStrictlyIsoDate(isoString)) {
+        return formatIsoDateCalendar(isoString, {
+          day: '2-digit',
+          month: 'short',
+          year: 'numeric',
+        });
+      }
       const d = new Date(isoString);
       if (isNaN(d.getTime())) return isoString;
       return d.toLocaleDateString('en-GB', {
+        timeZone: 'Africa/Maputo',
         day: '2-digit',
         month: 'short',
         year: 'numeric'
@@ -1308,6 +1323,7 @@ export default function AdminBookings() {
                   <input
                     type="date"
                     required
+                    min={getTodayInMaputoIso()}
                     value={newDateInput}
                     onChange={(e) => setNewDateInput(e.target.value)}
                     className="w-full bg-slate-950 border border-slate-800 focus:border-teal-500 rounded-xl p-2.5 text-xs text-white outline-none"

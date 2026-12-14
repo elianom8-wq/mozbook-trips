@@ -15,10 +15,98 @@ import {
 let mockUsersDoc: Record<string, any> = {};
 let mockVerificationsDoc: Record<string, any> = {};
 let mockListingsColl: Record<string, any> = {};
+let mockAuthUid = 'test_host_pending_1';
 
-// Mock fetch for backend API tests
+function buildTestAdminDb() {
+  return {
+    collection: (name: string) => ({
+      doc: (id?: string) => {
+        const docId = id || 'doc_' + Math.random().toString(36).substring(2, 9);
+        const getStore = () => {
+          if (name === 'users') return mockUsersDoc;
+          if (name === 'verifications') return mockVerificationsDoc;
+          return mockListingsColl;
+        };
+        return {
+          id: docId,
+          get: async () => {
+            const store = getStore();
+            const d = store[docId];
+            return { exists: Boolean(d), data: () => d, id: docId };
+          },
+          set: async (data: any) => {
+            getStore()[docId] = { ...data, id: docId };
+          },
+          update: async (updates: any) => {
+            const store = getStore();
+            store[docId] = { ...store[docId], ...updates };
+          },
+        };
+      },
+    }),
+  };
+}
+
+// Mock fetch routing through authoritative listing backend semantics
 globalThis.fetch = vi.fn(async (url: any, opts: any) => {
-  throw new Error('Fetch offline in unit test; falling back to direct client batch');
+  const urlStr = String(url);
+  const method = String(opts?.method || 'GET').toUpperCase();
+  const body = opts?.body ? JSON.parse(opts.body) : {};
+  const adminDb = buildTestAdminDb();
+
+  if (urlStr === '/api/listings' && method === 'POST') {
+    const userDoc = await adminDb.collection('users').doc(mockAuthUid).get();
+    const udata = userDoc.exists ? userDoc.data() : {};
+    const isVerified = udata?.verificationStatus === 'verified' || udata?.isHostVerified === true;
+    const hasPhotos =
+      (Array.isArray(body.images) && body.images.length > 0) ||
+      (Array.isArray(body.labeledImages) && body.labeledImages.length > 0);
+    const isComplete = Boolean(
+      body.title?.trim() &&
+        (body.location?.trim() || body.city?.trim()) &&
+        typeof body.price === 'number' &&
+        body.price > 0 &&
+        hasPhotos
+    );
+    let targetStatus = body.status || 'published';
+    if (targetStatus === 'draft' || !isComplete) {
+      targetStatus = 'draft';
+    } else if (!isVerified) {
+      targetStatus = 'pending';
+    }
+    const ref = adminDb.collection('listings').doc();
+    const payload = {
+      ...body,
+      id: ref.id,
+      hostId: mockAuthUid,
+      status: targetStatus,
+      isHostVerified: isVerified,
+    };
+    await ref.set(payload);
+    return {
+      ok: true,
+      status: 201,
+      json: async () => ({ success: true, id: ref.id, status: targetStatus, isHostVerified: isVerified, listing: payload }),
+    } as any;
+  }
+
+  const patchMatch = urlStr.match(/^\/api\/listings\/([^/]+)$/);
+  if (patchMatch && method === 'PATCH') {
+    const { handleHostListingPatch } = await import('../../src/server/listingAuthorization');
+    const result = await handleHostListingPatch({
+      listingId: patchMatch[1],
+      updates: body,
+      user: { uid: mockAuthUid, email: 'test_host@mozbook.mz' },
+      adminDb,
+    });
+    return {
+      ok: result.statusCode >= 200 && result.statusCode < 300,
+      status: result.statusCode,
+      json: async () => result.body,
+    } as any;
+  }
+
+  return { ok: false, status: 404, json: async () => ({ success: false, error: 'Not found' }) } as any;
 });
 
 // Mock Firebase client auth & db
@@ -27,7 +115,9 @@ vi.mock('../../src/firebase', () => {
     db: { _isMock: true },
     auth: {
       currentUser: {
-        uid: 'test_host_pending_1',
+        get uid() {
+          return mockAuthUid;
+        },
         email: 'test_host@mozbook.mz',
         displayName: 'MozBook Pending Host',
         getIdToken: vi.fn(async () => 'mock_jwt_token')
@@ -160,6 +250,7 @@ describe('Host Verification, Listing Setup & Automatic Publication Lifecycle', (
     mockUsersDoc = {};
     mockVerificationsDoc = {};
     mockListingsColl = {};
+    mockAuthUid = 'test_host_pending_1';
     vi.clearAllMocks();
   });
 
@@ -189,6 +280,7 @@ describe('Host Verification, Listing Setup & Automatic Publication Lifecycle', (
   // 2. Allow Full Listing Setup While Pending
   it('2. Allows host to set up full listing information while pending, saving as pending publication', async () => {
     const hostId = 'host_pending_42';
+    mockAuthUid = hostId;
     mockUsersDoc[hostId] = { uid: hostId, verificationStatus: 'pending' };
     mockVerificationsDoc['verif_42'] = { id: 'verif_42', userId: hostId, status: 'pending' };
 
@@ -266,6 +358,7 @@ describe('Host Verification, Listing Setup & Automatic Publication Lifecycle', (
   // 4. Incomplete Listings Saved as Drafts
   it('4. Incomplete listings without photos or required fields are saved as drafts, not pending', async () => {
     const hostId = 'host_pending_42';
+    mockAuthUid = hostId;
     mockUsersDoc[hostId] = { uid: hostId, verificationStatus: 'pending' };
 
     // Incomplete listing: missing photos
@@ -285,6 +378,7 @@ describe('Host Verification, Listing Setup & Automatic Publication Lifecycle', (
   // 5. Unauthorized Publication Guard
   it('5. Prevents unverified host from setting status to published via client-side update', async () => {
     const hostId = 'host_pending_42';
+    mockAuthUid = hostId;
     mockUsersDoc[hostId] = { uid: hostId, verificationStatus: 'pending' };
     mockListingsColl['listing_test'] = {
       id: 'listing_test',

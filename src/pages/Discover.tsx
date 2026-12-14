@@ -30,13 +30,14 @@ import {
   Sun
 } from 'lucide-react';
 import { motion } from 'motion/react';
-import { Listing, subscribeToListings, isOfferActive, getEffectivePrice } from '../services/listingService';
+import { Listing, subscribeToListings, getEffectivePrice } from '../services/listingService';
 import { ActivityTrip } from '../types/activityTrip';
-import { getActivitiesTrips, isActivityOfferActive } from '../services/activityTripService';
+import { getActivitiesTrips, getEffectiveActivityOfferPrice } from '../services/activityTripService';
 import { useSearch } from '../context/SearchContext';
 import ListingCard from '../components/ListingCard';
 import MozambiqueInteractiveMap from '../components/MozambiqueInteractiveMap';
-import { getDisplayAvailabilityText } from '../utils/minimumStay';
+import { getDisplayAvailabilityText, getTodayInMaputoIso, parseIsoDateToUtcMs } from '../utils/minimumStay';
+import { formatPromotionBadgeLabel } from '../utils/pricingEngine';
 
 // ----------------------------------------------------------------------
 // Mozambique Provinces (Official 11 first-order divisions)
@@ -480,32 +481,29 @@ export default function Discover() {
       bookLabel: string;
     }
 
-    const now = new Date();
-    now.setHours(0, 0, 0, 0);
+    const todayIso = getTodayInMaputoIso();
+    const todayMs = parseIsoDateToUtcMs(todayIso) ?? Date.now();
 
     // 1. Gather valid active offers from Stays (Listings)
     const stayDeals: DealItem[] = listings
       .filter((l) => matchesProvince(l.province, l.location, l.city))
-      .filter((l) => isOfferActive(l.specialOffer))
-      .map((l) => {
-        const pricing = getEffectivePrice(l);
+      .map((l) => ({ listing: l, pricing: getEffectivePrice(l) }))
+      .filter(({ pricing }) => pricing.hasActiveOffer && Boolean(pricing))
+      .map(({ listing: l, pricing }) => {
         const offer = l.specialOffer!;
         let daysRemaining: number | undefined;
         let isUrgent = false;
 
-        if (offer.endDate) {
-          const end = new Date(offer.endDate);
-          const diffMs = end.getTime() - now.getTime();
-          const diffDays = Math.ceil(diffMs / (1000 * 60 * 60 * 24));
+        const endMs = parseIsoDateToUtcMs(offer.endDate);
+        if (endMs !== null) {
+          const diffDays = Math.round((endMs - todayMs) / (1000 * 60 * 60 * 24));
           if (diffDays >= 0) {
             daysRemaining = diffDays;
             if (diffDays <= 14) isUrgent = true;
           }
         }
 
-        const discountBadge = pricing.discountPercent 
-          ? `${pricing.discountPercent}% OFF` 
-          : 'SPECIAL OFFER';
+        const discountBadge = formatPromotionBadgeLabel(pricing.evaluation) || 'SPECIAL RATE';
 
         return {
           id: `stay-${l.id}`,
@@ -535,33 +533,23 @@ export default function Discover() {
         if (selectedProvince === 'all') return true;
         return matchesProvince(undefined, a.city, a.city);
       })
-      .filter((a) => isActivityOfferActive(a.specialOffer))
-      .map((a) => {
+      .map((a) => ({ activity: a, pricing: getEffectiveActivityOfferPrice(a) }))
+      .filter(({ pricing }) => pricing.hasActiveOffer)
+      .map(({ activity: a, pricing }) => {
         const offer = a.specialOffer!;
-        const origPrice = a.priceAdult || 0;
-        let curPrice = offer.specialPrice || origPrice;
-        let discPercent = offer.discountPercent;
-
-        if (discPercent && (!offer.specialPrice || offer.specialPrice <= 0) && origPrice > 0) {
-          curPrice = Math.round(origPrice * (1 - discPercent / 100));
-        } else if (origPrice > 0 && curPrice > 0 && curPrice < origPrice && !discPercent) {
-          discPercent = Math.max(1, Math.round(((origPrice - curPrice) / origPrice) * 100));
-        }
-
         let daysRemaining: number | undefined;
         let isUrgent = false;
 
-        if (offer.endDate) {
-          const end = new Date(offer.endDate);
-          const diffMs = end.getTime() - now.getTime();
-          const diffDays = Math.ceil(diffMs / (1000 * 60 * 60 * 24));
+        const endMs = parseIsoDateToUtcMs(offer.endDate);
+        if (endMs !== null) {
+          const diffDays = Math.round((endMs - todayMs) / (1000 * 60 * 60 * 24));
           if (diffDays >= 0) {
             daysRemaining = diffDays;
             if (diffDays <= 14) isUrgent = true;
           }
         }
 
-        const discountBadge = discPercent ? `${discPercent}% OFF` : 'SPECIAL OFFER';
+        const discountBadge = formatPromotionBadgeLabel(pricing.evaluation) || 'SPECIAL RATE';
 
         return {
           id: `exp-${a.id}`,
@@ -570,15 +558,15 @@ export default function Discover() {
           image: a.coverImage || (a.images && a.images[0]) || 'https://images.unsplash.com/photo-1544551763-46a013bb70d5?auto=format&fit=crop&w=1200&q=80',
           locationText: a.city || 'Mozambique',
           rating: a.rating,
-          offerName: offer.offerName || (offer.seasonalTag ? `${offer.seasonalTag} Special` : undefined),
+          offerName: pricing.offerName || (pricing.seasonalTag ? `${pricing.seasonalTag} Special` : undefined),
           badgeText: isUrgent && daysRemaining !== undefined && daysRemaining <= 7 
             ? `${daysRemaining === 0 ? 'Ends Today' : `${daysRemaining}d left`} • ${discountBadge}` 
             : discountBadge,
           isUrgent,
           daysRemaining,
-          currentPrice: curPrice,
-          originalPrice: origPrice,
-          priceSubtext: 'per person',
+          currentPrice: pricing.currentPrice,
+          originalPrice: pricing.originalPrice,
+          priceSubtext: a.pricingType === 'per_group' ? 'per group' : a.pricingType === 'per_booking' ? 'per booking' : 'per person',
           bookUrl: `/trips?select=${a.id}`,
           bookLabel: 'Book Experience'
         };
@@ -1081,9 +1069,22 @@ export default function Discover() {
                     <div className="mt-4 pt-3 border-t border-gray-100 flex items-center justify-between">
                       <div>
                         <span className="text-[10px] text-gray-400 block font-semibold">From</span>
-                        <span className="text-sm font-black text-gray-900">
-                          {act.priceAdult?.toLocaleString()} MZN
-                        </span>
+                        {(() => {
+                          const actPricing = getEffectiveActivityOfferPrice(act);
+                          const actPrice = actPricing.currentPrice || act.priceAdult || 0;
+                          return (
+                            <div className="flex items-baseline gap-1.5">
+                              <span className="text-sm font-black text-gray-900">
+                                {(actPrice ?? 0).toLocaleString()} MZN
+                              </span>
+                              {actPricing.hasActiveOffer && (
+                                <span className="text-[11px] text-gray-400 line-through">
+                                  {(actPricing.originalPrice ?? 0).toLocaleString()} MZN
+                                </span>
+                              )}
+                            </div>
+                          );
+                        })()}
                       </div>
                       <Link
                         to={`/trips?select=${act.id}`}
@@ -1181,11 +1182,11 @@ export default function Discover() {
                         <div>
                           <div className="flex items-baseline gap-1.5">
                             <span className="text-base font-black text-gray-900">
-                              {deal.currentPrice.toLocaleString()} MZN
+                              {(deal.currentPrice ?? 0).toLocaleString()} MZN
                             </span>
                             {deal.originalPrice > deal.currentPrice && (
                               <span className="text-xs text-gray-400 line-through">
-                                {deal.originalPrice.toLocaleString()} MZN
+                                {(deal.originalPrice ?? 0).toLocaleString()} MZN
                               </span>
                             )}
                           </div>

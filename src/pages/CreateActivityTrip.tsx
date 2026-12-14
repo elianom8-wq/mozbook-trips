@@ -49,6 +49,12 @@ import {
   updateActivityTrip, 
   getActivityTripById 
 } from '../services/activityTripService';
+import { addDaysToIsoDate, getTodayInMaputoIso, isStrictlyIsoDate } from '../utils/minimumStay';
+import {
+  calculatePercentagePromotionalPrice,
+  getPromotionStatusInMaputo,
+  validatePromotionDraft,
+} from '../utils/pricingEngine';
 
 // Preset sample photos for Mozambique experiences
 const PRESET_PHOTOS = [
@@ -136,19 +142,35 @@ export default function CreateActivityTrip() {
   // Pricing
   const [pricingType, setPricingType] = useState<PricingType>('per_person');
   const [priceAdult, setPriceAdult] = useState<number>(4500);
-  const [priceChild, setPriceChild] = useState<number>(2500);
+  const [priceChild, setPriceChild] = useState<number | undefined>(2500);
   const [priceGroup, setPriceGroup] = useState<number>(24000);
   const [groupMaxGuests, setGroupMaxGuests] = useState<number>(8);
   const [pricePerBooking, setPricePerBooking] = useState<number>(18000);
 
-  // Special Offers & Seasonal Pricing
+  // Special Offers & Seasonal Pricing (Host-Controlled Activation)
+  const [hasConfiguredSpecialOffer, setHasConfiguredSpecialOffer] = useState<boolean>(false);
   const [specialOfferEnabled, setSpecialOfferEnabled] = useState<boolean>(false);
+  const [specialOfferType, setSpecialOfferType] = useState<'percentage' | 'seasonal'>('percentage');
   const [specialOfferName, setSpecialOfferName] = useState<string>('Summer Coastal Special');
+  const [specialOriginalPrice, setSpecialOriginalPrice] = useState<number>(4500);
   const [specialDiscountPercent, setSpecialDiscountPercent] = useState<number>(15);
   const [specialPrice, setSpecialPrice] = useState<number>(3825);
   const [specialTag, setSpecialTag] = useState<string>('Early Bird Special');
-  const [specialStartDate, setSpecialStartDate] = useState<string>('');
-  const [specialEndDate, setSpecialEndDate] = useState<string>('');
+  const [specialStartDate, setSpecialStartDate] = useState<string>(() => getTodayInMaputoIso());
+  const [specialEndDate, setSpecialEndDate] = useState<string>(() => addDaysToIsoDate(getTodayInMaputoIso(), 30));
+  const [specialDeactivatedReason, setSpecialDeactivatedReason] = useState<string | undefined>(undefined);
+  const [specialDeactivatedAt, setSpecialDeactivatedAt] = useState<string | undefined>(undefined);
+  const [specialDeactivatedFromPrice, setSpecialDeactivatedFromPrice] = useState<number | undefined>(undefined);
+  const [specialDeactivatedToPrice, setSpecialDeactivatedToPrice] = useState<number | undefined>(undefined);
+  const [specialActivationError, setSpecialActivationError] = useState<string>('');
+  const activeBaseRateForPromo =
+    pricingType === 'per_group'
+      ? (priceGroup || 0)
+      : pricingType === 'per_booking'
+      ? (pricePerBooking || 0)
+      : (priceAdult || 0);
+  const prevBaseRateRef = useRef<number>(activeBaseRateForPromo);
+  const skipNextBaseRateDeactivationRef = useRef<boolean>(false);
 
   // Inclusions & Exclusions
   const [included, setIncluded] = useState<string[]>([
@@ -244,18 +266,45 @@ export default function CreateActivityTrip() {
           setMinGuests(item.minGuests || 1);
           setPricingType(item.pricingType || 'per_person');
           setPriceAdult(item.priceAdult || 3000);
-          setPriceChild(item.priceChild || 1500);
+          setPriceChild(
+            item.priceChild !== undefined && item.priceChild !== null
+              ? Number(item.priceChild)
+              : undefined
+          );
           setPriceGroup(item.priceGroup || 15000);
           setGroupMaxGuests(item.groupMaxGuests || 8);
           setPricePerBooking(item.pricePerBooking || 10000);
-          if (item.specialOffer) {
+          const loadedBase =
+            item.pricingType === 'per_group'
+              ? (item.priceGroup || item.priceAdult || 0)
+              : item.pricingType === 'per_booking'
+              ? (item.pricePerBooking || item.priceAdult || 0)
+              : (item.priceAdult || 0);
+          skipNextBaseRateDeactivationRef.current = true;
+          prevBaseRateRef.current = loadedBase;
+
+          if (item.specialOffer && (item.specialOffer.enabled || item.specialOffer.offerName || item.specialOffer.originalPrice || item.specialOffer.deactivatedReason)) {
+            setHasConfiguredSpecialOffer(true);
             setSpecialOfferEnabled(item.specialOffer.enabled || false);
+            setSpecialOfferType(item.specialOffer.offerType === 'seasonal' ? 'seasonal' : 'percentage');
             setSpecialOfferName(item.specialOffer.offerName || '');
+            setSpecialOriginalPrice(
+              typeof item.specialOffer.originalPrice === 'number' && item.specialOffer.originalPrice > 0
+                ? item.specialOffer.originalPrice
+                : loadedBase
+            );
             setSpecialDiscountPercent(item.specialOffer.discountPercent || 0);
             setSpecialPrice(item.specialOffer.specialPrice || 0);
             setSpecialTag(item.specialOffer.seasonalTag || '');
             setSpecialStartDate(item.specialOffer.startDate || '');
             setSpecialEndDate(item.specialOffer.endDate || '');
+            setSpecialDeactivatedReason(item.specialOffer.deactivatedReason || undefined);
+            setSpecialDeactivatedAt(item.specialOffer.deactivatedAt || undefined);
+            setSpecialDeactivatedFromPrice(item.specialOffer.deactivatedFromPrice);
+            setSpecialDeactivatedToPrice(item.specialOffer.deactivatedToPrice);
+          } else {
+            setHasConfiguredSpecialOffer(false);
+            setSpecialOriginalPrice(loadedBase);
           }
           setIncluded(item.included || []);
           setNotIncluded(item.notIncluded || []);
@@ -280,6 +329,30 @@ export default function CreateActivityTrip() {
       });
     }
   }, [id]);
+
+  // Host-controlled promotion deactivation on base rate change:
+  // Never mutate discount/originalPrice or auto-reactivate on restore/field edits.
+  useEffect(() => {
+    if (skipNextBaseRateDeactivationRef.current) {
+      skipNextBaseRateDeactivationRef.current = false;
+      prevBaseRateRef.current = activeBaseRateForPromo;
+      return;
+    }
+    const prevRate = prevBaseRateRef.current;
+    if (prevRate !== activeBaseRateForPromo) {
+      prevBaseRateRef.current = activeBaseRateForPromo;
+      if (specialOfferEnabled) {
+        setSpecialOfferEnabled(false);
+        setSpecialDeactivatedReason('base_price_changed');
+        setSpecialDeactivatedAt(new Date().toISOString());
+        setSpecialDeactivatedFromPrice(prevRate);
+        setSpecialDeactivatedToPrice(activeBaseRateForPromo);
+        setSpecialActivationError('');
+      } else if (!hasConfiguredSpecialOffer && activeBaseRateForPromo > 0) {
+        setSpecialOriginalPrice(activeBaseRateForPromo);
+      }
+    }
+  }, [activeBaseRateForPromo, specialOfferEnabled, hasConfiguredSpecialOffer]);
 
   // Sync category presets when type toggles
   const handleTypeChange = (newType: ActivityTripType) => {
@@ -331,9 +404,16 @@ export default function CreateActivityTrip() {
   };
 
   const addSpecificDate = () => {
-    if (specificDateInput && !specificDates.includes(specificDateInput)) {
-      setSpecificDates([...specificDates, specificDateInput]);
+    if (!specificDateInput) return;
+    const todayMaputo = getTodayInMaputoIso();
+    if (!isStrictlyIsoDate(specificDateInput) || specificDateInput < todayMaputo) {
+      setErrorMsg(`Specific operating date (${specificDateInput}) cannot be in the past (Africa/Maputo: ${todayMaputo}).`);
+      return;
+    }
+    if (!specificDates.includes(specificDateInput)) {
+      setSpecificDates([...specificDates, specificDateInput].sort());
       setSpecificDateInput('');
+      setErrorMsg('');
     }
   };
 
@@ -395,6 +475,60 @@ export default function CreateActivityTrip() {
       const finalDuration = duration === 'Custom' && customDuration.trim() ? customDuration.trim() : duration;
       const primaryPhoto = coverImage || images[0] || 'https://images.unsplash.com/photo-1544551763-46a013bb70d5?auto=format&fit=crop&w=1200&q=80';
 
+      const activeRegularPrice =
+        pricingType === 'per_group'
+          ? (priceGroup || 0)
+          : pricingType === 'per_booking'
+          ? (pricePerBooking || 0)
+          : (priceAdult || 3000);
+
+      const calculatedSpecialValue =
+        specialOfferType === 'percentage'
+          ? calculatePercentagePromotionalPrice(specialOriginalPrice, specialDiscountPercent).effectivePrice
+          : specialPrice;
+
+      const candidateSpecialOffer = hasConfiguredSpecialOffer
+        ? {
+            enabled: specialOfferEnabled,
+            offerType: specialOfferType,
+            offerName: specialOfferName.trim(),
+            originalPrice: specialOriginalPrice,
+            discountPercent: specialOfferType === 'percentage'
+              ? specialDiscountPercent
+              : (specialOriginalPrice > 0
+                  ? Math.round(((specialOriginalPrice - specialPrice) / specialOriginalPrice) * 100)
+                  : 0),
+            specialPrice: calculatedSpecialValue,
+            startDate: specialStartDate.trim(),
+            endDate: specialEndDate.trim(),
+            seasonalTag: specialTag.trim(),
+            ...(!specialOfferEnabled && specialDeactivatedReason
+              ? {
+                  deactivatedReason: specialDeactivatedReason,
+                  deactivatedAt: specialDeactivatedAt,
+                  deactivatedFromPrice: specialDeactivatedFromPrice,
+                  deactivatedToPrice: specialDeactivatedToPrice,
+                }
+              : {}),
+          }
+        : {
+            enabled: false,
+            offerName: '',
+          };
+
+      if (specialOfferEnabled) {
+        const promoValidation = validatePromotionDraft({
+          regularPrice: activeRegularPrice,
+          offer: candidateSpecialOffer,
+        });
+        if (!promoValidation.valid) {
+          setErrorMsg(promoValidation.error || 'Please fix the invalid special offer configuration.');
+          setCurrentStep(4);
+          setIsSubmitting(false);
+          return;
+        }
+      }
+
       const payload = {
         hostId: user?.uid || 'host_operator',
         hostName: user?.displayName || 'MozBook Certified Host',
@@ -427,23 +561,14 @@ export default function CreateActivityTrip() {
         minGuests: minGuests || 1,
         pricingType,
         priceAdult: priceAdult || 3000,
-        priceChild: priceChild || 0,
+        ...(priceChild !== undefined && Number.isFinite(priceChild) && priceChild >= 0
+          ? { priceChild }
+          : {}),
         priceGroup: priceGroup || 0,
         groupMaxGuests: groupMaxGuests || 8,
         pricePerBooking: pricePerBooking || 0,
         currency: 'MZN',
-        specialOffer: specialOfferEnabled ? {
-          enabled: true,
-          offerName: specialOfferName,
-          discountPercent: specialDiscountPercent,
-          specialPrice: specialPrice || Math.round(priceAdult * (1 - specialDiscountPercent / 100)),
-          startDate: specialStartDate,
-          endDate: specialEndDate,
-          seasonalTag: specialTag
-        } : {
-          enabled: false,
-          offerName: ''
-        },
+        specialOffer: candidateSpecialOffer,
         images: images.length > 0 ? images : [primaryPhoto],
         coverImage: primaryPhoto,
         videos,
@@ -476,9 +601,9 @@ export default function CreateActivityTrip() {
 
       const targetTab = type === 'trip' ? 'trips' : 'activities';
       navigate(`/partner/dashboard?tab=${targetTab}`);
-    } catch (err) {
+    } catch (err: any) {
       console.error('Error saving activity/trip:', err);
-      setErrorMsg('Failed to save experience. Please check your network and try again.');
+      setErrorMsg(err?.message || 'Failed to save experience. Please check your configuration and try again.');
     } finally {
       setIsSubmitting(false);
     }
@@ -1055,6 +1180,7 @@ export default function CreateActivityTrip() {
                   <div className="flex gap-2">
                     <input
                       type="date"
+                      min={getTodayInMaputoIso()}
                       value={specificDateInput}
                       onChange={(e) => setSpecificDateInput(e.target.value)}
                       className="px-3 py-2 border border-gray-300 rounded-xl text-xs"
@@ -1228,14 +1354,24 @@ export default function CreateActivityTrip() {
                   </div>
                   <div className="space-y-1">
                     <label className="text-xs font-bold text-gray-800">
-                      Child Price (MZN, under 12)
+                      Child Price (MZN, under 12 — optional)
                     </label>
                     <input
                       type="number"
-                      value={priceChild || ''}
-                      onChange={(e) => setPriceChild(Number(e.target.value))}
+                      min={0}
+                      placeholder="Auto 60% of adult rate if blank"
+                      value={priceChild !== undefined ? priceChild : ''}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setPriceChild(val === '' ? undefined : Math.max(0, Number(val)));
+                      }}
                       className="w-full px-3 py-2 bg-white border border-gray-300 rounded-xl text-sm font-black text-gray-900"
                     />
+                    <span className="text-[11px] text-gray-500 block">
+                      {priceChild !== undefined
+                        ? `Fixed child rate: MZN ${priceChild.toLocaleString()} (does not scale with adult promo).`
+                        : `Automatic child rate: 60% of active adult rate (MZN ${Math.round((priceAdult || 0) * 0.6).toLocaleString()}).`}
+                    </span>
                   </div>
                 </div>
               )}
@@ -1289,11 +1425,18 @@ export default function CreateActivityTrip() {
 
             {/* Special Offers & Seasonal Pricing */}
             <div className="pt-4 border-t border-gray-100 space-y-4">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-3">
                 <div>
                   <h3 className="text-sm font-bold text-gray-900 flex items-center gap-1.5">
                     <Tag className="text-[#009A60]" size={16} />
                     <span>Special Offers & Seasonal Pricing</span>
+                    {hasConfiguredSpecialOffer && (
+                      <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                        specialOfferEnabled ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'
+                      }`}>
+                        {specialOfferEnabled ? 'Active' : 'Inactive (Saved)'}
+                      </span>
+                    )}
                   </h3>
                   <p className="text-xs text-gray-500">
                     Offer early bird discounts, low-season specials, or seasonal promotions.
@@ -1303,66 +1446,252 @@ export default function CreateActivityTrip() {
                   <input
                     type="checkbox"
                     checked={specialOfferEnabled}
-                    onChange={(e) => setSpecialOfferEnabled(e.target.checked)}
+                    onChange={(e) => {
+                      const nextEnabled = e.target.checked;
+                      setSpecialActivationError('');
+                      const baseRate = activeBaseRateForPromo;
+                      if (nextEnabled) {
+                        if (!hasConfiguredSpecialOffer) {
+                          setHasConfiguredSpecialOffer(true);
+                          setSpecialOriginalPrice(baseRate);
+                          setSpecialPrice(calculatePercentagePromotionalPrice(baseRate, specialDiscountPercent).effectivePrice);
+                          if (!specialStartDate) setSpecialStartDate(getTodayInMaputoIso());
+                          if (!specialEndDate) setSpecialEndDate(addDaysToIsoDate(getTodayInMaputoIso(), 30));
+                        }
+                        const origToCheck = hasConfiguredSpecialOffer ? specialOriginalPrice : baseRate;
+                        const calcPrice = specialOfferType === 'percentage'
+                          ? calculatePercentagePromotionalPrice(origToCheck, specialDiscountPercent).effectivePrice
+                          : specialPrice;
+                        const check = validatePromotionDraft({
+                          regularPrice: baseRate,
+                          offer: {
+                            enabled: true,
+                            offerType: specialOfferType,
+                            offerName: specialOfferName,
+                            originalPrice: origToCheck,
+                            discountPercent: specialDiscountPercent,
+                            specialPrice: calcPrice,
+                            startDate: specialStartDate || getTodayInMaputoIso(),
+                            endDate: specialEndDate || addDaysToIsoDate(getTodayInMaputoIso(), 30),
+                            seasonalTag: specialTag,
+                          },
+                        });
+                        if (!check.valid) {
+                          setSpecialOfferEnabled(false);
+                          setSpecialActivationError(
+                            check.error || 'Review your original price, discount, and dates before activating.'
+                          );
+                          return;
+                        }
+                        setSpecialOfferEnabled(true);
+                        setSpecialDeactivatedReason(undefined);
+                        setSpecialDeactivatedAt(undefined);
+                        setSpecialDeactivatedFromPrice(undefined);
+                        setSpecialDeactivatedToPrice(undefined);
+                      } else {
+                        setSpecialOfferEnabled(false);
+                        if (hasConfiguredSpecialOffer) {
+                          setSpecialDeactivatedReason('host_disabled');
+                          setSpecialDeactivatedAt(new Date().toISOString());
+                        }
+                      }
+                    }}
                     className="sr-only peer"
                   />
                   <div className="w-11 h-6 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-[#009A60]"></div>
                 </label>
               </div>
 
-              {specialOfferEnabled && (
-                <div className="bg-amber-50/60 border border-amber-200 rounded-2xl p-4 space-y-4 animate-fade-in text-xs">
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div className="space-y-1">
-                      <label className="font-bold text-gray-800">Special Offer Title</label>
-                      <input
-                        type="text"
-                        placeholder="e.g. Summer Marine Special"
-                        value={specialOfferName}
-                        onChange={(e) => setSpecialOfferName(e.target.value)}
-                        className="w-full px-3 py-2 bg-white border border-gray-300 rounded-xl"
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <label className="font-bold text-gray-800">Seasonal Badge Tag</label>
-                      <input
-                        type="text"
-                        placeholder="e.g. Whale Season or 15% OFF"
-                        value={specialTag}
-                        onChange={(e) => setSpecialTag(e.target.value)}
-                        className="w-full px-3 py-2 bg-white border border-gray-300 rounded-xl"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-3">
-                    <div className="space-y-1">
-                      <label className="font-bold text-gray-800">Discount Percent (%)</label>
-                      <input
-                        type="number"
-                        min={1}
-                        max={90}
-                        value={specialDiscountPercent}
-                        onChange={(e) => {
-                          const pct = Number(e.target.value);
-                          setSpecialDiscountPercent(pct);
-                          setSpecialPrice(Math.round(priceAdult * (1 - pct / 100)));
-                        }}
-                        className="w-full px-3 py-2 bg-white border border-gray-300 rounded-xl font-bold"
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <label className="font-bold text-gray-800">Discounted Net Price (MZN)</label>
-                      <input
-                        type="number"
-                        value={specialPrice}
-                        onChange={(e) => setSpecialPrice(Number(e.target.value))}
-                        className="w-full px-3 py-2 bg-white border border-gray-300 rounded-xl font-black text-[#009A60]"
-                      />
-                    </div>
-                  </div>
+              {specialActivationError && (
+                <div className="p-3 bg-rose-50 border border-rose-300 rounded-xl text-xs text-rose-800 font-semibold flex items-start gap-2">
+                  <AlertCircle size={15} className="text-rose-600 shrink-0 mt-0.5" />
+                  <span>{specialActivationError}</span>
                 </div>
               )}
+
+              {(hasConfiguredSpecialOffer || specialOfferEnabled) && (() => {
+                const activeRegularPrice = activeBaseRateForPromo;
+                const hasBaseMismatch = activeRegularPrice > 0 && specialOriginalPrice !== activeRegularPrice;
+                const candidatePreview = {
+                  enabled: true,
+                  offerType: specialOfferType,
+                  offerName: specialOfferName,
+                  originalPrice: specialOriginalPrice,
+                  discountPercent: specialDiscountPercent,
+                  specialPrice:
+                    specialOfferType === 'percentage'
+                      ? calculatePercentagePromotionalPrice(specialOriginalPrice, specialDiscountPercent).effectivePrice
+                      : specialPrice,
+                  startDate: specialStartDate,
+                  endDate: specialEndDate,
+                  seasonalTag: specialTag,
+                };
+                const draftCheck = validatePromotionDraft({
+                  regularPrice: activeRegularPrice,
+                  offer: candidatePreview,
+                });
+                const dateInfo = getPromotionStatusInMaputo(specialStartDate, specialEndDate);
+
+                return (
+                  <div className="bg-amber-50/60 border border-amber-200 rounded-2xl p-4 space-y-4 animate-fade-in text-xs">
+                    {!specialOfferEnabled && specialDeactivatedReason === 'base_price_changed' && (
+                      <div className="p-3 bg-amber-100/90 border border-amber-300 rounded-xl space-y-2">
+                        <p className="font-bold text-amber-950">
+                          Promotion automatically deactivated because your base price changed
+                          {typeof specialDeactivatedFromPrice === 'number' && typeof specialDeactivatedToPrice === 'number'
+                            ? ` (MZN ${specialDeactivatedFromPrice.toLocaleString()} → MZN ${specialDeactivatedToPrice.toLocaleString()})`
+                            : ''}.
+                        </p>
+                        <p className="text-amber-900">
+                          Your promotion configuration has been preserved inactive. Update the original price or discount and toggle activation back on when ready.
+                        </p>
+                      </div>
+                    )}
+
+                    {hasBaseMismatch && (
+                      <div className="p-3 bg-amber-100/80 border border-amber-300 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <p className="font-semibold text-amber-950">
+                          Offer original price (MZN {specialOriginalPrice.toLocaleString()}) differs from your active base rate (MZN {activeRegularPrice.toLocaleString()}).
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSpecialOriginalPrice(activeRegularPrice);
+                            if (specialOfferType === 'percentage') {
+                              setSpecialPrice(calculatePercentagePromotionalPrice(activeRegularPrice, specialDiscountPercent).effectivePrice);
+                            }
+                            setSpecialActivationError('');
+                          }}
+                          className="px-3 py-1.5 bg-amber-800 hover:bg-amber-900 text-white rounded-lg font-bold shrink-0"
+                        >
+                          Update Original Price to MZN {activeRegularPrice.toLocaleString()}
+                        </button>
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div className="space-y-1">
+                        <label className="font-bold text-gray-800">Special Offer Title</label>
+                        <input
+                          type="text"
+                          placeholder="e.g. Summer Marine Special"
+                          value={specialOfferName}
+                          onChange={(e) => setSpecialOfferName(e.target.value)}
+                          className="w-full px-3 py-2 bg-white border border-gray-300 rounded-xl"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="font-bold text-gray-800">Seasonal Badge Tag</label>
+                        <input
+                          type="text"
+                          placeholder="e.g. Whale Season or 15% OFF"
+                          value={specialTag}
+                          onChange={(e) => setSpecialTag(e.target.value)}
+                          className="w-full px-3 py-2 bg-white border border-gray-300 rounded-xl"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      <div className="space-y-1">
+                        <label className="font-bold text-gray-800">Offer Type</label>
+                        <select
+                          value={specialOfferType}
+                          onChange={(e) => {
+                            const nextType = e.target.value === 'seasonal' ? 'seasonal' : 'percentage';
+                            setSpecialOfferType(nextType);
+                            if (nextType === 'percentage') {
+                              setSpecialPrice(calculatePercentagePromotionalPrice(specialOriginalPrice, specialDiscountPercent).effectivePrice);
+                            }
+                          }}
+                          className="w-full px-3 py-2 bg-white border border-gray-300 rounded-xl font-semibold"
+                        >
+                          <option value="percentage">Percentage Discount (%)</option>
+                          <option value="seasonal">Direct Promotional Price (MZN)</option>
+                        </select>
+                      </div>
+                      <div className="space-y-1">
+                        <label className="font-bold text-gray-800">Discount Percent (%)</label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={99}
+                          disabled={specialOfferType === 'seasonal'}
+                          value={specialDiscountPercent}
+                          onChange={(e) => {
+                            const pct = Number(e.target.value);
+                            setSpecialOfferType('percentage');
+                            setSpecialDiscountPercent(pct);
+                            const math = calculatePercentagePromotionalPrice(specialOriginalPrice, pct);
+                            setSpecialPrice(math.valid ? math.effectivePrice : 0);
+                          }}
+                          className="w-full px-3 py-2 bg-white border border-gray-300 rounded-xl font-bold disabled:bg-gray-100"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="font-bold text-gray-800">Promotional Price (MZN)</label>
+                        <input
+                          type="number"
+                          min={1}
+                          value={specialOfferType === 'percentage' ? calculatePercentagePromotionalPrice(specialOriginalPrice, specialDiscountPercent).effectivePrice : specialPrice}
+                          onChange={(e) => {
+                            const nextSpecial = Number(e.target.value);
+                            setSpecialOfferType('seasonal');
+                            setSpecialPrice(nextSpecial);
+                            if (specialOriginalPrice > 0 && nextSpecial > 0 && nextSpecial < specialOriginalPrice) {
+                              setSpecialDiscountPercent(Math.round(((specialOriginalPrice - nextSpecial) / specialOriginalPrice) * 100));
+                            }
+                          }}
+                          className="w-full px-3 py-2 bg-white border border-gray-300 rounded-xl font-black text-[#009A60]"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div className="space-y-1">
+                        <label className="font-bold text-gray-800">Offer Start Date *</label>
+                        <input
+                          type="date"
+                          required
+                          min={
+                            isEditing && specialStartDate && specialStartDate < getTodayInMaputoIso()
+                              ? specialStartDate
+                              : getTodayInMaputoIso()
+                          }
+                          value={specialStartDate}
+                          onChange={(e) => setSpecialStartDate(e.target.value)}
+                          className="w-full px-3 py-2 bg-white border border-gray-300 rounded-xl font-medium"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="font-bold text-gray-800">Offer End Date *</label>
+                        <input
+                          type="date"
+                          required
+                          min={
+                            specialStartDate && specialStartDate > getTodayInMaputoIso()
+                              ? specialStartDate
+                              : getTodayInMaputoIso()
+                          }
+                          value={specialEndDate}
+                          onChange={(e) => setSpecialEndDate(e.target.value)}
+                          className="w-full px-3 py-2 bg-white border border-gray-300 rounded-xl font-medium"
+                        />
+                      </div>
+                    </div>
+
+                    {!draftCheck.valid ? (
+                      <div className="p-2.5 bg-rose-50 border border-rose-300 rounded-xl text-rose-700 font-semibold">
+                        {draftCheck.error}
+                      </div>
+                    ) : (
+                      <div className="text-[11px] text-emerald-800 font-medium">
+                        Status ({dateInfo.status}): {dateInfo.reason}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
 
           </div>

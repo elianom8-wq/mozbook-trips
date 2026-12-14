@@ -35,6 +35,8 @@ import {
 import AdminLayout from '../../components/admin/AdminLayout';
 import { adminService } from '../../services/adminService';
 import { AdminActivityTrip } from '../../types/admin';
+import { getActivityRegularBasePrice } from '../../services/activityTripService';
+import { evaluatePromotion } from '../../utils/pricingEngine';
 
 export default function AdminActivities() {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -631,7 +633,17 @@ export default function AdminActivities() {
                   {filteredActivities.map((item) => {
                     const st = (item.status || '').toLowerCase();
                     const isPublished = st === 'published' || st === 'active';
-                    const hasSpecialOffer = item.specialOffer && item.specialOffer.enabled;
+                    const baseRegular = getActivityRegularBasePrice({
+                      pricingType: (item.pricingType || 'per_person') as any,
+                      priceAdult: item.priceAdult || 0,
+                      priceGroup: item.priceGroup,
+                      pricePerBooking: item.pricePerBooking,
+                    });
+                    const promoEval = evaluatePromotion({
+                      regularPrice: baseRegular,
+                      offer: item.specialOffer,
+                    });
+                    const hasSpecialOffer = promoEval.isActive;
 
                     return (
                       <tr
@@ -762,20 +774,20 @@ export default function AdminActivities() {
 
                         {/* Price */}
                         <td className="py-3.5 px-4 font-mono">
-                          {hasSpecialOffer && item.specialOffer?.specialPrice ? (
+                          {hasSpecialOffer ? (
                             <div>
                               <div className="flex items-center gap-1.5">
                                 <span className="line-through text-slate-500 text-[10px]">
-                                  MZN {item.priceAdult.toLocaleString()}
+                                  MZN {promoEval.regularPrice.toLocaleString()}
                                 </span>
-                                {item.specialOffer.discountPercent && (
+                                {promoEval.discountPercent > 0 && (
                                   <span className="px-1.5 py-0.2 rounded bg-amber-400 text-slate-950 font-black text-[9px]">
-                                    {item.specialOffer.discountPercent}% OFF
+                                    {promoEval.discountPercent}% OFF
                                   </span>
                                 )}
                               </div>
                               <span className="text-teal-400 font-bold text-xs">
-                                MZN {item.specialOffer.specialPrice.toLocaleString()}
+                                MZN {promoEval.effectivePrice.toLocaleString()}
                               </span>
                             </div>
                           ) : (
@@ -786,6 +798,11 @@ export default function AdminActivities() {
                               <span className="text-[9px] text-slate-500 block">
                                 {item.pricingType ? item.pricingType.replace('_', ' ') : 'per person'}
                               </span>
+                              {item.specialOffer?.enabled && (
+                                <span className="text-[9px] text-amber-400 block">
+                                  Offer {promoEval.status === 'invalid' ? 'needs review' : promoEval.status}
+                                </span>
+                              )}
                             </div>
                           )}
                         </td>
@@ -1196,16 +1213,40 @@ export default function AdminActivities() {
                     </div>
 
                     {/* Special Offer Breakdown */}
-                    {selectedItem.specialOffer && selectedItem.specialOffer.enabled ? (
-                      <div className="p-3.5 bg-teal-950/30 border border-teal-500/30 rounded-xl space-y-2">
+                    {selectedItem.specialOffer && selectedItem.specialOffer.enabled ? (() => {
+                      const modalPromoEval = evaluatePromotion({
+                        regularPrice: getActivityRegularBasePrice({
+                          pricingType: (selectedItem.pricingType || 'per_person') as any,
+                          priceAdult: selectedItem.priceAdult || 0,
+                          priceGroup: selectedItem.priceGroup,
+                          pricePerBooking: selectedItem.pricePerBooking,
+                        }),
+                        offer: selectedItem.specialOffer,
+                      });
+                      return (
+                      <div className={`p-3.5 rounded-xl space-y-2 border ${
+                        modalPromoEval.isActive
+                          ? 'bg-teal-950/30 border-teal-500/30'
+                          : 'bg-amber-950/30 border-amber-500/30'
+                      }`}>
                         <div className="flex items-center justify-between">
-                          <span className="text-teal-400 font-bold uppercase text-[11px] flex items-center gap-1.5">
+                          <span className={`font-bold uppercase text-[11px] flex items-center gap-1.5 ${
+                            modalPromoEval.isActive ? 'text-teal-400' : 'text-amber-300'
+                          }`}>
                             <Sparkles size={14} />
-                            <span>Special Promotional Offer Active</span>
+                            <span>
+                              {modalPromoEval.isActive
+                                ? 'Special Promotional Offer Active'
+                                : `Configured Offer (${modalPromoEval.status === 'invalid' ? 'Needs Review — Regular Price Applied' : modalPromoEval.status})`}
+                            </span>
                           </span>
-                          {selectedItem.specialOffer.discountPercent && (
+                          {modalPromoEval.isActive && modalPromoEval.discountPercent > 0 ? (
                             <span className="px-2 py-0.5 rounded bg-amber-400 text-slate-950 font-black text-[10px]">
-                              {selectedItem.specialOffer.discountPercent}% OFF
+                              {modalPromoEval.discountPercent}% OFF
+                            </span>
+                          ) : (
+                            <span className="px-2 py-0.5 rounded bg-slate-800 text-amber-300 font-bold text-[10px] uppercase">
+                              {modalPromoEval.status}
                             </span>
                           )}
                         </div>
@@ -1215,9 +1256,9 @@ export default function AdminActivities() {
                             <span className="text-slate-200 font-bold">{selectedItem.specialOffer.offerName || 'Promotion'}</span>
                           </div>
                           <div>
-                            <span className="text-slate-500 text-[10px] block">Special Price:</span>
+                            <span className="text-slate-500 text-[10px] block">Effective Rate:</span>
                             <span className="text-teal-400 font-bold">
-                              MZN {selectedItem.specialOffer.specialPrice?.toLocaleString()}
+                              MZN {modalPromoEval.effectivePrice.toLocaleString()}
                             </span>
                           </div>
                           <div>
@@ -1227,8 +1268,14 @@ export default function AdminActivities() {
                             </span>
                           </div>
                         </div>
+                        {!modalPromoEval.isActive && (
+                          <p className="text-[10px] text-amber-200/80">
+                            {modalPromoEval.reason}
+                          </p>
+                        )}
                       </div>
-                    ) : (
+                      );
+                    })() : (
                       <div className="p-2.5 bg-slate-900/60 rounded-xl text-slate-500 text-[11px]">
                         No active promotional discounts or seasonal pricing configured for this experience.
                       </div>

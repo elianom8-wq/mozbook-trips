@@ -75,6 +75,7 @@ import {
 } from '../services/activityTripService';
 import { DmcProfile } from '../types/dmc';
 import { getDmcProfile, getHostTravelPackages } from '../services/dmcService';
+import { getTodayInMaputoIso, isStrictlyIsoDate } from '../utils/minimumStay';
 
 type DashboardTab = 'overview' | 'accommodations' | 'activities' | 'trips' | 'transport' | 'bookings' | 'clients' | 'earnings' | 'account';
 
@@ -209,6 +210,7 @@ export default function PartnerDashboard() {
   const [bookingSearchQuery, setBookingSearchQuery] = useState('');
   const [statusActionLoading, setStatusActionLoading] = useState<string | null>(null);
   const [actionSuccessMsg, setActionSuccessMsg] = useState<string | null>(null);
+  const [actionErrorMsg, setActionErrorMsg] = useState<string | null>(null);
 
   // Seasonal Offers Annual Review Modal State (FIX #6)
   const [seasonalReviewModal, setSeasonalReviewModal] = useState<{
@@ -221,6 +223,8 @@ export default function PartnerDashboard() {
   const [editSeasonalStartDate, setEditSeasonalStartDate] = useState<string>('');
   const [editSeasonalEndDate, setEditSeasonalEndDate] = useState<string>('');
   const [seasonalReviewSuccess, setSeasonalReviewSuccess] = useState<string | null>(null);
+  const [seasonalReviewError, setSeasonalReviewError] = useState<string | null>(null);
+  const [confirmSeasonalActivate, setConfirmSeasonalActivate] = useState<boolean>(true);
   const [seasonalReminderSent, setSeasonalReminderSent] = useState<string | null>(null);
 
   // Computed list of seasonal offers eligible and due for annual review
@@ -667,7 +671,9 @@ export default function PartnerDashboard() {
     setEditSeasonalPrice(offer.specialPrice);
     setEditSeasonalStartDate(projection.projectedStartDate);
     setEditSeasonalEndDate(projection.projectedEndDate);
+    setConfirmSeasonalActivate(Boolean(offer.enabled));
     setSeasonalReviewSuccess(null);
+    setSeasonalReviewError(null);
   };
 
   // Deep-link direct review screen handler (FIX #6 Requirement D)
@@ -687,15 +693,21 @@ export default function PartnerDashboard() {
     e.preventDefault();
     if (!seasonalReviewModal || !seasonalReviewModal.listing.id) return;
     setConfirmingSeasonal(true);
+    setSeasonalReviewError(null);
     try {
       const { listing, offer, projection } = seasonalReviewModal;
+      const isDirectSeasonalPrice = offer.offerType === 'seasonal';
       const success = await confirmSeasonalOffer(
         listing.id,
         offer,
         projection.upcomingYear,
         editSeasonalStartDate,
         editSeasonalEndDate,
-        editSeasonalPrice
+        isDirectSeasonalPrice ? editSeasonalPrice : offer.specialPrice,
+        {
+          listingBasePrice: listing.price,
+          explicitActivate: confirmSeasonalActivate,
+        }
       );
       if (success) {
         setSeasonalReviewSuccess(`Promotion confirmed and updated for ${projection.seasonName} ${projection.upcomingYear}!`);
@@ -705,9 +717,10 @@ export default function PartnerDashboard() {
               ...l,
               specialOffer: {
                 ...l.specialOffer,
+                enabled: confirmSeasonalActivate,
                 startDate: editSeasonalStartDate,
                 endDate: editSeasonalEndDate,
-                specialPrice: editSeasonalPrice,
+                specialPrice: isDirectSeasonalPrice ? editSeasonalPrice : l.specialOffer.specialPrice,
                 targetYear: projection.upcomingYear,
                 recurrenceStatus: 'confirmed',
                 lastConfirmedAt: new Date().toISOString()
@@ -723,6 +736,7 @@ export default function PartnerDashboard() {
       }
     } catch (err: any) {
       console.error('Failed to confirm seasonal offer:', err);
+      setSeasonalReviewError(err?.message || 'Unable to confirm seasonal promotion. Please review the listing base price and dates.');
     } finally {
       setConfirmingSeasonal(false);
     }
@@ -788,8 +802,10 @@ export default function PartnerDashboard() {
       setActionSuccessMsg(`Transport service set to ${nextStatus}.`);
       setTimeout(() => setActionSuccessMsg(null), 3000);
       setTransports(transports.map(t => t.id === transportId ? { ...t, status: nextStatus } : t));
-    } catch (err) {
+    } catch (err: any) {
       console.error('Failed to toggle transport status:', err);
+      setActionErrorMsg(err?.message || 'Failed to update transport service status.');
+      setTimeout(() => setActionErrorMsg(null), 5000);
     }
   };
 
@@ -804,8 +820,10 @@ export default function PartnerDashboard() {
       setActionSuccessMsg('Vehicle operational status updated.');
       setTimeout(() => setActionSuccessMsg(null), 3000);
       setTransports(transports.map(t => t.id === transportId ? { ...t, vehicles: updatedVehicles } : t));
-    } catch (err) {
+    } catch (err: any) {
       console.error('Failed to update vehicle status:', err);
+      setActionErrorMsg(err?.message || 'Failed to update vehicle operational status.');
+      setTimeout(() => setActionErrorMsg(null), 5000);
     }
   };
 
@@ -1069,6 +1087,12 @@ export default function PartnerDashboard() {
           <div className="bg-emerald-50 border border-emerald-300 text-[#008250] px-4 py-3 rounded-2xl text-xs font-bold flex items-center gap-2">
             <CheckCircle2 size={16} />
             <span>{actionSuccessMsg}</span>
+          </div>
+        )}
+        {actionErrorMsg && (
+          <div className="bg-rose-50 border border-rose-300 text-rose-800 px-4 py-3 rounded-2xl text-xs font-bold flex items-center gap-2">
+            <AlertCircle size={16} />
+            <span>{actionErrorMsg}</span>
           </div>
         )}
 
@@ -2817,7 +2841,12 @@ export default function PartnerDashboard() {
                       {operatorDebitsList.map((debit) => (
                         <tr key={debit.id} className="hover:bg-rose-50/30 transition-colors">
                           <td className="py-3 px-2 text-gray-500 whitespace-nowrap">
-                            {new Date(debit.createdAt).toLocaleDateString()}
+                            {new Date(debit.createdAt).toLocaleDateString('en-GB', {
+                              day: '2-digit',
+                              month: 'short',
+                              year: 'numeric',
+                              timeZone: 'Africa/Maputo'
+                            })}
                           </td>
                           <td className="py-3 px-2 font-mono font-bold text-gray-900">
                             {debit.bookingRef}
@@ -3146,6 +3175,7 @@ export default function PartnerDashboard() {
                 <div className="flex gap-2">
                   <input
                     type="date"
+                    min={getTodayInMaputoIso()}
                     value={newBlockedDate}
                     onChange={(e) => setNewBlockedDate(e.target.value)}
                     className="flex-1 px-3.5 py-2 rounded-xl border border-gray-300 text-xs focus:ring-2 focus:ring-[#009A60] focus:outline-hidden"
@@ -3153,7 +3183,13 @@ export default function PartnerDashboard() {
                   <button
                     type="button"
                     onClick={() => {
+                      const todayMaputo = getTodayInMaputoIso();
                       if (!newBlockedDate) return;
+                      if (!isStrictlyIsoDate(newBlockedDate) || newBlockedDate < todayMaputo) {
+                        setActionErrorMsg(`Blocked date must be today or a future date (${todayMaputo} Africa/Maputo).`);
+                        setTimeout(() => setActionErrorMsg(null), 5000);
+                        return;
+                      }
                       if (!inventoryModalItem.blockedDates.includes(newBlockedDate)) {
                         setInventoryModalItem({
                           ...inventoryModalItem,
@@ -3416,7 +3452,7 @@ export default function PartnerDashboard() {
                   <input
                     type="date"
                     required
-                    min={new Date().toISOString().split('T')[0]}
+                    min={getTodayInMaputoIso()}
                     value={rescheduleDate}
                     onChange={(e) => setRescheduleDate(e.target.value)}
                     className="w-full px-3.5 py-2 rounded-xl border border-gray-300 text-xs font-semibold focus:ring-2 focus:ring-amber-500"
@@ -3529,9 +3565,9 @@ export default function PartnerDashboard() {
                       </span>
                     </div>
                     <div>
-                      <span className="text-gray-500 block">Base Price:</span>
+                      <span className="text-gray-500 block">Current Listing Base Price:</span>
                       <span className="font-semibold text-gray-900">
-                        MZN {seasonalReviewModal.offer.originalPrice?.toLocaleString()} / night
+                        MZN {seasonalReviewModal.listing.price?.toLocaleString()} / night
                       </span>
                     </div>
                     <div>
@@ -3543,6 +3579,18 @@ export default function PartnerDashboard() {
                   </div>
                 </div>
 
+                {seasonalReviewError && (
+                  <div className="p-3 bg-rose-50 border border-rose-300 rounded-xl text-xs text-rose-800 font-semibold">
+                    {seasonalReviewError}
+                  </div>
+                )}
+
+                {seasonalReviewModal.offer.originalPrice !== seasonalReviewModal.listing.price && (
+                  <div className="p-3 bg-amber-50 border border-amber-300 rounded-xl text-xs text-amber-900 font-medium">
+                    Note: Offer original price (MZN {seasonalReviewModal.offer.originalPrice?.toLocaleString()}) differs from the current listing price (MZN {seasonalReviewModal.listing.price?.toLocaleString()}). Edit the listing&apos;s Special Offer settings to update the base price before activating.
+                  </div>
+                )}
+
                 {/* Important Review Policy Notice */}
                 <div className="p-4 bg-emerald-50/70 border border-emerald-200/80 rounded-2xl text-xs space-y-1.5 text-emerald-950">
                   <span className="font-bold block flex items-center gap-1.5 text-[#008250]">
@@ -3550,7 +3598,7 @@ export default function PartnerDashboard() {
                     <span>Annual Review Confirmation Policy</span>
                   </span>
                   <p className="text-[11px] text-emerald-800 leading-relaxed">
-                    Seasonal promotions do not auto-publish without owner approval. Review the projected upcoming dates and nightly rate below. You can adjust the dates or price before confirming.
+                    Seasonal promotions do not auto-publish without owner approval. Review the projected upcoming dates and rate below before confirming.
                   </p>
                 </div>
 
@@ -3565,8 +3613,15 @@ export default function PartnerDashboard() {
                       <input
                         type="date"
                         required
+                        min={getTodayInMaputoIso()}
                         value={editSeasonalStartDate}
-                        onChange={(e) => setEditSeasonalStartDate(e.target.value)}
+                        onChange={(e) => {
+                          const nextStart = e.target.value;
+                          setEditSeasonalStartDate(nextStart);
+                          if (editSeasonalEndDate && nextStart && editSeasonalEndDate < nextStart) {
+                            setEditSeasonalEndDate(nextStart);
+                          }
+                        }}
                         className="w-full px-3 py-2 border border-gray-300 rounded-xl text-xs font-medium focus:ring-2 focus:ring-[#009A60] focus:outline-none"
                       />
                     </div>
@@ -3575,6 +3630,11 @@ export default function PartnerDashboard() {
                       <input
                         type="date"
                         required
+                        min={
+                          editSeasonalStartDate && editSeasonalStartDate > getTodayInMaputoIso()
+                            ? editSeasonalStartDate
+                            : getTodayInMaputoIso()
+                        }
                         value={editSeasonalEndDate}
                         onChange={(e) => setEditSeasonalEndDate(e.target.value)}
                         className="w-full px-3 py-2 border border-gray-300 rounded-xl text-xs font-medium focus:ring-2 focus:ring-[#009A60] focus:outline-none"
@@ -3586,23 +3646,43 @@ export default function PartnerDashboard() {
                   </p>
                 </div>
 
-                {/* Editable Nightly Special Price */}
+                {/* Nightly Promotional Rate */}
                 <div>
                   <label className="block text-xs font-bold text-gray-800 uppercase tracking-wider mb-1.5">
                     Confirmed Promotional Rate (MZN / Night) *
                   </label>
-                  <input
-                    type="number"
-                    min="1"
-                    required
-                    value={editSeasonalPrice}
-                    onChange={(e) => setEditSeasonalPrice(Number(e.target.value))}
-                    className="w-full px-3 py-2 border border-gray-300 rounded-xl text-sm font-semibold focus:ring-2 focus:ring-[#009A60] focus:outline-none"
-                  />
+                  {seasonalReviewModal.offer.offerType === 'seasonal' ? (
+                    <input
+                      type="number"
+                      min="1"
+                      required
+                      value={editSeasonalPrice}
+                      onChange={(e) => setEditSeasonalPrice(Number(e.target.value))}
+                      className="w-full px-3 py-2 border border-gray-300 rounded-xl text-sm font-semibold focus:ring-2 focus:ring-[#009A60] focus:outline-none"
+                    />
+                  ) : (
+                    <div className="px-3 py-2 bg-gray-100 border border-gray-200 rounded-xl text-sm font-bold text-gray-800">
+                      MZN {seasonalReviewModal.offer.specialPrice?.toLocaleString()} ({seasonalReviewModal.offer.offerType === 'percentage' ? `${seasonalReviewModal.offer.discountPercent}% OFF` : `MZN ${seasonalReviewModal.offer.discountAmount?.toLocaleString()} OFF`})
+                    </div>
+                  )}
                   <span className="text-[11px] text-gray-500 mt-1 block">
-                    Original listing price is MZN {seasonalReviewModal.offer.originalPrice?.toLocaleString()}.
+                    {seasonalReviewModal.offer.offerType === 'seasonal'
+                      ? `Current regular listing price is MZN ${seasonalReviewModal.listing.price?.toLocaleString()}.`
+                      : 'Percentage and fixed-amount discount rates are preserved exactly as configured; edit the listing to alter the discount.'}
                   </span>
                 </div>
+
+                <label className="flex items-start gap-2.5 p-3 rounded-xl bg-gray-50 border border-gray-200 cursor-pointer text-xs">
+                  <input
+                    type="checkbox"
+                    checked={confirmSeasonalActivate}
+                    onChange={(e) => setConfirmSeasonalActivate(e.target.checked)}
+                    className="mt-0.5 w-4 h-4 text-[#009A60] rounded border-gray-300 focus:ring-[#009A60]"
+                  />
+                  <span className="text-gray-800 font-medium">
+                    Activate promotion for customers during the confirmed {seasonalReviewModal.projection.upcomingYear} dates (leave unchecked to confirm dates while keeping promotion inactive).
+                  </span>
+                </label>
 
                 {/* Modal Actions */}
                 <div className="pt-4 border-t border-gray-100 flex items-center justify-between gap-2 flex-wrap">
@@ -3638,7 +3718,13 @@ export default function PartnerDashboard() {
                       className="px-5 py-2 bg-[#009A60] hover:bg-[#008250] text-white text-xs font-bold rounded-xl shadow-xs transition-colors cursor-pointer disabled:opacity-50 flex items-center gap-1.5"
                     >
                       <CheckCircle2 size={14} />
-                      <span>{confirmingSeasonal ? 'Confirming...' : `Confirm & Activate for ${seasonalReviewModal.projection.upcomingYear}`}</span>
+                      <span>
+                        {confirmingSeasonal
+                          ? 'Saving...'
+                          : confirmSeasonalActivate
+                          ? `Confirm & Activate for ${seasonalReviewModal.projection.upcomingYear}`
+                          : `Save Dates (Keep Inactive)`}
+                      </span>
                     </button>
                   </div>
                 </div>

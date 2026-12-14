@@ -40,6 +40,7 @@ import {
 } from "./src/server/inventoryService";
 import { parseAndValidateTd3Mrz } from "./src/utils/mrzParser";
 import { calculateCommission } from "./src/config/platformCommission";
+import { getConfiguredMinNights, getTodayInMaputoIso, parseIsoDateToUtcMs } from "./src/utils/minimumStay";
 import {
   createOcrPayloadSizeGuard,
   createOcrRateLimitMiddleware,
@@ -58,7 +59,13 @@ import { isShowcaseListingId } from "./src/data/mockListings";
 import {
   handleHostListingPatch,
   handleAdminListingPatch,
+  handleSaveListingSpecialOffer,
+  handleActivityTripCreate,
+  handleActivityTripPatch,
+  validateAvailabilityWindowUpdate,
+  syncStandaloneSpecialOfferForListing,
 } from "./src/server/listingAuthorization";
+import { validatePromotionDraft } from "./src/utils/pricingEngine";
 import {
   validateHostFeeInput,
   validateBedAndBreakfastGuestBasis,
@@ -968,8 +975,44 @@ async function startServer() {
       }
 
       const listingData = stripInternalFinancialFields(req.body || {});
+      delete listingData.id;
+      delete listingData.hostId;
+      delete listingData.isHostVerified;
+      delete listingData.createdAt;
+      delete listingData.updatedAt;
+      delete listingData.updatedByAdmin;
+
       const hostId = user.uid;
       const adminDb = getPrivilegedFirestore();
+
+      if (Object.prototype.hasOwnProperty.call(listingData, 'price')) {
+        const parsedPrice = Number(listingData.price);
+        if (!Number.isFinite(parsedPrice) || parsedPrice < 0 || (listingData.status !== 'draft' && parsedPrice <= 0)) {
+          res.status(400).json({ success: false, error: "Regular price must be greater than zero." });
+          return;
+        }
+        listingData.price = parsedPrice;
+      }
+
+      if (Object.prototype.hasOwnProperty.call(listingData, 'minNights')) {
+        if (listingData.minNights === null || listingData.minNights === '' || listingData.minNights === undefined) {
+          listingData.minNights = null;
+        } else {
+          const normalized = getConfiguredMinNights(Number(listingData.minNights));
+          if (normalized === null) {
+            res.status(400).json({ success: false, error: "Minimum stay must be null or a positive integer (>= 1 night)." });
+            return;
+          }
+          listingData.minNights = normalized;
+        }
+      }
+
+      const availabilityCheck = validateAvailabilityWindowUpdate(listingData, {}, { requireFutureStart: true });
+      if (availabilityCheck.ok === false) {
+        res.status(400).json({ success: false, error: availabilityCheck.error });
+        return;
+      }
+      Object.assign(listingData, availabilityCheck.fields);
 
       for (const [feeKey, feeLabel] of [
         ['cleaningFee', 'Cleaning & Hospitality Fee'],
@@ -993,6 +1036,40 @@ async function startServer() {
           return;
         }
         listingData.bedAndBreakfastGuestBasis = basisCheck.value;
+      }
+
+      if (listingData.specialOffer?.enabled) {
+        const promoCheck = validatePromotionDraft({
+          regularPrice: Number(listingData.price),
+          offer: listingData.specialOffer,
+        });
+        if (!promoCheck.valid) {
+          res.status(400).json({
+            success: false,
+            error: promoCheck.error || "Invalid special offer configuration.",
+          });
+          return;
+        }
+      }
+
+      if (Array.isArray(listingData.accommodations)) {
+        for (const unit of listingData.accommodations) {
+          if (unit?.specialOffer?.enabled) {
+            const unitPromoCheck = validatePromotionDraft({
+              regularPrice: Number(unit.price),
+              offer: unit.specialOffer,
+            });
+            if (!unitPromoCheck.valid) {
+              res.status(400).json({
+                success: false,
+                error:
+                  unitPromoCheck.error ||
+                  `Invalid special offer for unit "${unit.name || unit.id || 'Accommodation'}".`,
+              });
+              return;
+            }
+          }
+        }
       }
 
       // Check host verification
@@ -1042,7 +1119,7 @@ async function startServer() {
 
       const serverNow = new Date().toISOString();
       const docRef = adminDb.collection('listings').doc();
-      const payload = {
+      const payload: Record<string, any> = {
         ...listingData,
         id: docRef.id,
         hostId,
@@ -1053,7 +1130,18 @@ async function startServer() {
       };
 
       await docRef.set(payload);
-      res.status(201).json({ success: true, id: docRef.id, status, isHostVerified: isVerified });
+
+      if (payload.specialOffer) {
+        await syncStandaloneSpecialOfferForListing({
+          adminDb,
+          listingId: docRef.id,
+          hostId,
+          specialOffer: payload.specialOffer,
+          serverNow,
+        });
+      }
+
+      res.status(201).json({ success: true, id: docRef.id, status, isHostVerified: isVerified, listing: payload });
     } catch (err: any) {
       console.error("[API] create listing error:", err);
       res.status(500).json({ success: false, error: err.message || "Failed to create listing." });
@@ -1080,6 +1168,56 @@ async function startServer() {
     } catch (err: any) {
       console.error("[API] update listing error:", err);
       res.status(500).json({ success: false, error: err.message || "Failed to update listing." });
+    }
+  });
+
+  app.put("/api/listings/:id/special-offer", async (req, res) => {
+    try {
+      const user = await authenticateRequest(req);
+      const adminDb = getPrivilegedFirestore();
+      const result = await handleSaveListingSpecialOffer({
+        listingId: req.params.id,
+        offer: req.body === undefined ? null : req.body,
+        user,
+        adminDb,
+      });
+      res.status(result.statusCode).json(result.body);
+    } catch (err: any) {
+      console.error("[API] save listing special offer error:", err);
+      res.status(500).json({ success: false, error: err.message || "Failed to save special offer." });
+    }
+  });
+
+  app.post("/api/activities", async (req, res) => {
+    try {
+      const user = await authenticateRequest(req);
+      const adminDb = getPrivilegedFirestore();
+      const result = await handleActivityTripCreate({
+        data: req.body || {},
+        user,
+        adminDb,
+      });
+      res.status(result.statusCode).json(result.body);
+    } catch (err: any) {
+      console.error("[API] create activity/trip error:", err);
+      res.status(500).json({ success: false, error: err.message || "Failed to create experience." });
+    }
+  });
+
+  app.patch("/api/activities/:id", async (req, res) => {
+    try {
+      const user = await authenticateRequest(req);
+      const adminDb = getPrivilegedFirestore();
+      const result = await handleActivityTripPatch({
+        activityId: req.params.id,
+        updates: req.body || {},
+        user,
+        adminDb,
+      });
+      res.status(result.statusCode).json(result.body);
+    } catch (err: any) {
+      console.error("[API] update activity/trip error:", err);
+      res.status(500).json({ success: false, error: err.message || "Failed to update experience." });
     }
   });
 
@@ -2126,8 +2264,7 @@ async function startServer() {
         return;
       }
 
-      const today = new Date();
-      today.setHours(0, 0, 0, 0);
+      const todayMaputoMs = parseIsoDateToUtcMs(getTodayInMaputoIso());
 
       const ai = getGenAI();
       let extractedResult: any = null;
@@ -2260,10 +2397,10 @@ Output strictly a JSON object matching this schema:
       let expiryStatus: 'valid' | 'expiring_soon' | 'expired' | undefined = undefined;
 
       if (extractedResult.expiryDate) {
-        const expDate = new Date(extractedResult.expiryDate);
-        if (!isNaN(expDate.getTime())) {
-          const diffMs = expDate.getTime() - today.getTime();
-          daysUntilExpiry = Math.ceil(diffMs / (1000 * 60 * 60 * 24));
+        const expMs = parseIsoDateToUtcMs(extractedResult.expiryDate);
+        if (expMs !== null && todayMaputoMs !== null) {
+          const diffMs = expMs - todayMaputoMs;
+          daysUntilExpiry = Math.round(diffMs / (1000 * 60 * 60 * 24));
           if (daysUntilExpiry < 0) {
             isExpired = true;
             expiryStatus = 'expired';

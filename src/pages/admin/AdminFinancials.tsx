@@ -34,6 +34,7 @@ import {
   AdminFinancialTransaction, 
   AdminFinancialTransactionType 
 } from '../../types/admin';
+import { getTodayInMaputoIso } from '../../utils/minimumStay';
 
 export default function AdminFinancials() {
   const { isMaster } = useAuth();
@@ -165,7 +166,7 @@ export default function AdminFinancials() {
     const encodedUri = encodeURI(csvContent);
     const link = document.createElement('a');
     link.setAttribute('href', encodedUri);
-    link.setAttribute('download', `mozbook-financial-ledger-${new Date().toISOString().slice(0, 10)}.csv`);
+    link.setAttribute('download', `mozbook-financial-ledger-${getTodayInMaputoIso()}.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -674,7 +675,8 @@ export default function AdminFinancials() {
                                 month: 'short',
                                 year: 'numeric',
                                 hour: '2-digit',
-                                minute: '2-digit'
+                                minute: '2-digit',
+                                timeZone: 'Africa/Maputo'
                               })}
                             </div>
                           </td>

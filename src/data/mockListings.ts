@@ -1,4 +1,5 @@
 import type { Listing } from '../services/listingService';
+import { addDaysToIsoDate, getTodayInMaputoIso } from '../utils/minimumStay';
 
 export const MOCK_LISTINGS: Listing[] = [
   {
@@ -29,8 +30,8 @@ export const MOCK_LISTINGS: Listing[] = [
       specialPrice: 1600,
       discountPercent: 20,
       offerName: 'Summer Special',
-      startDate: new Date(Date.now() - 7 * 86400000).toISOString().split('T')[0],
-      endDate: new Date(Date.now() + 25 * 86400000).toISOString().split('T')[0],
+      startDate: addDaysToIsoDate(getTodayInMaputoIso(), -7),
+      endDate: addDaysToIsoDate(getTodayInMaputoIso(), 25),
       isSeasonal: true,
       seasonalTag: 'Summer'
     },

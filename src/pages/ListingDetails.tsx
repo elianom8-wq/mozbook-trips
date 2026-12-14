@@ -54,7 +54,8 @@ import {
   Bed,
   Users
 } from 'lucide-react';
-import { getListingById, Listing, NearbyPlace, isOfferActive, formatOfferDateRange, formatPhysicalAddress } from '../services/listingService';
+import { getListingById, Listing, NearbyPlace, formatOfferDateRange, formatPhysicalAddress } from '../services/listingService';
+import { evaluatePromotion, formatPromotionBadgeLabel, getEffectiveListingOfferPrice } from '../utils/pricingEngine';
 import { travelGroupService } from '../services/travelGroupService';
 import { useAuth } from '../context/AuthContext';
 import { AMENITIES_LIST } from '../data/amenities';
@@ -132,6 +133,7 @@ export default function ListingDetails() {
   const [createdBooking, setCreatedBooking] = useState<Booking | null>(null);
   const [bookingError, setBookingError] = useState<string | null>(null);
   const [showCheckoutModal, setShowCheckoutModal] = useState<boolean>(false);
+  const [selectedAccommodationId, setSelectedAccommodationId] = useState<string | null>(null);
 
   useEffect(() => {
     // Only pre-populate booking dates when explicit, valid, non-past search dates are present in URL params.
@@ -151,15 +153,23 @@ export default function ListingDetails() {
       getListingById(id)
         .then(data => {
           setListing(data);
+          const activeUnits = Array.isArray(data?.accommodations)
+            ? data.accommodations.filter((u) => u && u.active !== false)
+            : [];
+          const paramUnitId = searchParams.get('accommodationId');
+          const defaultUnit =
+            (paramUnitId && activeUnits.find((u) => u.id === paramUnitId)) || activeUnits[0] || null;
+          setSelectedAccommodationId(defaultUnit?.id || null);
           setLoading(false);
         })
         .catch(err => {
           console.warn('Could not load listing details:', err);
           setListing(null);
+          setSelectedAccommodationId(null);
           setLoading(false);
         });
     }
-  }, [id]);
+  }, [id, searchParams]);
 
   if (loading) return (
     <div className="max-w-7xl mx-auto px-4 md:px-8 py-8 animate-pulse">
@@ -262,6 +272,17 @@ export default function ListingDetails() {
 
   const amenities = listing.amenities || ['wifi', 'ac', 'pool', 'kitchen'];
   const linkedGroupId = searchParams.get('groupId') || searchParams.get('travelGroupId');
+  const activeAccommodations = Array.isArray(listing.accommodations)
+    ? listing.accommodations.filter((acc) => acc && acc.active !== false)
+    : [];
+  const selectedAccommodation = activeAccommodations.length > 0
+    ? activeAccommodations.find((acc) => acc.id === selectedAccommodationId) || activeAccommodations[0]
+    : null;
+  const activePricingSource = selectedAccommodation
+    ? { price: selectedAccommodation.price, specialOffer: selectedAccommodation.specialOffer }
+    : { price: listing.price, specialOffer: listing.specialOffer };
+  const activeOfferPricing = getEffectiveListingOfferPrice(activePricingSource);
+  const activeBadgeLabel = formatPromotionBadgeLabel(activeOfferPricing.evaluation);
 
   return (
     <main className="max-w-7xl mx-auto px-4 md:px-8 py-8 pb-32 md:pb-36">
@@ -407,7 +428,7 @@ export default function ListingDetails() {
       </div>
 
       {/* Active Special Offer Callout Banner if Available */}
-      {isOfferActive(listing.specialOffer) && listing.specialOffer && (
+      {activeOfferPricing.hasActiveOffer && (
         <div className="mb-6 p-4.5 bg-gradient-to-r from-emerald-600 via-teal-600 to-emerald-700 text-white rounded-2xl shadow-md flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="flex items-center gap-3.5">
             <div className="p-2.5 bg-white/20 rounded-xl shadow-xs shrink-0">
@@ -416,19 +437,22 @@ export default function ListingDetails() {
             <div>
               <div className="flex items-center gap-2 flex-wrap">
                 <span className="font-extrabold text-base md:text-lg">
-                  {listing.specialOffer.offerName || (listing.specialOffer.isSeasonal ? `${listing.specialOffer.customSeasonName || listing.specialOffer.seasonalTag} Special` : 'Special Promotional Offer')}
+                  {activeOfferPricing.offerName || (activeOfferPricing.seasonalTag ? `${activeOfferPricing.seasonalTag} Special` : 'Special Promotional Offer')}
                 </span>
-                <span className="px-2.5 py-0.5 bg-amber-400 text-gray-900 rounded-md font-black text-xs uppercase tracking-wide">
-                  {listing.specialOffer.discountPercent}% OFF
-                </span>
-                {listing.specialOffer.isSeasonal && (
+                {activeBadgeLabel && (
+                  <span className="px-2.5 py-0.5 bg-amber-400 text-gray-900 rounded-md font-black text-xs uppercase tracking-wide">
+                    {activeBadgeLabel}
+                  </span>
+                )}
+                {activeOfferPricing.seasonalTag && activeBadgeLabel !== activeOfferPricing.seasonalTag && (
                   <span className="px-2 py-0.5 bg-white/20 text-white rounded text-[11px] font-bold">
-                    {listing.specialOffer.customSeasonName || listing.specialOffer.seasonalTag}
+                    {activeOfferPricing.seasonalTag}
                   </span>
                 )}
               </div>
               <p className="text-xs text-emerald-100 mt-1">
-                {formatOfferDateRange(listing.specialOffer.startDate, listing.specialOffer.endDate)}
+                {selectedAccommodation ? `${selectedAccommodation.name} · ` : ''}
+                {formatOfferDateRange(activeOfferPricing.evaluation.startDate, activeOfferPricing.evaluation.endDate)}
               </p>
             </div>
           </div>
@@ -436,10 +460,10 @@ export default function ListingDetails() {
           <div className="sm:text-right shrink-0">
             <div className="flex items-baseline sm:justify-end gap-2">
               <span className="line-through text-emerald-200 text-sm font-medium">
-                MZN {listing.price.toLocaleString()}
+                MZN {(activeOfferPricing.originalPrice ?? 0).toLocaleString()}
               </span>
               <span className="text-2xl md:text-3xl font-black text-white">
-                MZN {listing.specialOffer.specialPrice.toLocaleString()}
+                MZN {(activeOfferPricing.currentPrice ?? 0).toLocaleString()}
               </span>
               <span className="text-xs text-emerald-100">/ night</span>
             </div>
@@ -604,8 +628,8 @@ export default function ListingDetails() {
             </p>
           </div>
 
-          {/* Lodge Accommodations & Chalets Breakdown (Only if listing has accommodations) */}
-          {listing.accommodations && listing.accommodations.length > 0 && (
+          {/* Lodge Accommodations & Chalets Breakdown (Only if listing has active accommodations) */}
+          {activeAccommodations.length > 0 && (
             <div className="pb-8 border-b border-gray-200 space-y-5">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                 <div>
@@ -614,7 +638,7 @@ export default function ListingDetails() {
                       {listing.residenceType === 'lodge' ? 'Lodge Accommodation Types' : 'Accommodation Units & Room Types'}
                     </span>
                     <span className="px-2 py-0.5 bg-amber-50 text-amber-800 border border-amber-200 rounded text-[11px] font-bold">
-                      {listing.totalLodgeUnits || listing.accommodations.reduce((sum, a) => sum + (Number(a.units) || 0), 0)} Total Units
+                      {listing.totalLodgeUnits || activeAccommodations.reduce((sum, a) => sum + (Number(a.units) || 0), 0)} Total Units
                     </span>
                   </div>
                   <h3 className="text-xl font-bold text-gray-900 mt-1">
@@ -623,22 +647,28 @@ export default function ListingDetails() {
                   <p className="text-sm text-gray-500">
                     {listing.residenceType === 'lodge' 
                       ? 'Choose from standard rooms, private beachfront chalets, or family chalets at this lodge.' 
-                      : 'Explore the different rooms, suites, chalets, villas or pitches available at this property.'}
+                      : 'Explore and select the unit type you would like to reserve at this property.'}
                   </p>
                 </div>
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {listing.accommodations.map((acc) => {
-                  const effectiveRate = acc.specialOffer && acc.specialOffer.enabled
-                    ? acc.specialOffer.specialPrice
-                    : acc.price;
-                  const hasDeal = effectiveRate < acc.price;
+                {activeAccommodations.map((acc) => {
+                  const unitPromo = evaluatePromotion({
+                    regularPrice: acc.price,
+                    offer: acc.specialOffer,
+                  });
+                  const effectiveRate = unitPromo.effectivePrice;
+                  const hasDeal = unitPromo.isActive;
+                  const unitBadgeLabel = formatPromotionBadgeLabel(unitPromo);
+                  const isSelectedUnit = selectedAccommodation?.id === acc.id;
 
                   return (
                     <div
                       key={acc.id}
-                      className="bg-white rounded-2xl border border-gray-200 overflow-hidden shadow-2xs hover:shadow-xs transition-shadow flex flex-col justify-between"
+                      className={`bg-white rounded-2xl border overflow-hidden shadow-2xs hover:shadow-xs transition-all flex flex-col justify-between ${
+                        isSelectedUnit ? 'border-[#009A60] ring-2 ring-[#009A60]/20' : 'border-gray-200'
+                      }`}
                     >
                       <div>
                         <div className="relative aspect-16/9 bg-gray-100 overflow-hidden">
@@ -668,8 +698,8 @@ export default function ListingDetails() {
                           {hasDeal && (
                             <span className="absolute top-3 right-3 bg-rose-600 text-white text-[11px] font-bold px-2.5 py-0.5 rounded-full shadow-sm flex items-center gap-1">
                               <Tag size={11} />
-                              <span>{acc.specialOffer?.offerName || 'Special'}</span>
-                              {acc.specialOffer?.discountPercent && <span>({acc.specialOffer.discountPercent}% OFF)</span>}
+                              <span>{unitPromo.offerName || unitBadgeLabel || 'Special'}</span>
+                              {unitPromo.offerName && unitBadgeLabel && <span>({unitBadgeLabel})</span>}
                             </span>
                           )}
                         </div>
@@ -692,17 +722,17 @@ export default function ListingDetails() {
                               {hasDeal ? (
                                 <div>
                                   <span className="line-through text-gray-400 text-xs block">
-                                    MZN {acc.price.toLocaleString()}
+                                    MZN {(acc.price ?? 0).toLocaleString()}
                                   </span>
                                   <span className="text-base font-black text-[#009A60]">
-                                    MZN {effectiveRate.toLocaleString()}
+                                    MZN {(effectiveRate ?? 0).toLocaleString()}
                                   </span>
                                   <span className="text-[10px] text-gray-500"> / night</span>
                                 </div>
                               ) : (
                                 <div>
                                   <span className="text-base font-black text-gray-900">
-                                    MZN {acc.price.toLocaleString()}
+                                    MZN {(acc.price ?? 0).toLocaleString()}
                                   </span>
                                   <span className="text-[10px] text-gray-500"> / night</span>
                                 </div>
@@ -732,6 +762,26 @@ export default function ListingDetails() {
                             </div>
                           )}
                         </div>
+                      </div>
+
+                      <div className="px-4 py-3 bg-gray-50/70 border-t border-gray-100 flex items-center justify-between">
+                        <span className="text-xs font-semibold text-gray-600">
+                          {isSelectedUnit ? 'Selected for reservation' : 'Select this unit'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedAccommodationId(acc.id);
+                            setBookingError(null);
+                          }}
+                          className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                            isSelectedUnit
+                              ? 'bg-[#009A60] text-white'
+                              : 'bg-white border border-gray-300 text-gray-800 hover:border-[#009A60] hover:text-[#009A60]'
+                          }`}
+                        >
+                          {isSelectedUnit ? 'Selected' : 'Select Unit'}
+                        </button>
                       </div>
                     </div>
                   );
@@ -908,9 +958,9 @@ export default function ListingDetails() {
         <div className="relative">
           <div className="sticky top-28 border border-gray-200 rounded-2xl p-6 shadow-xl bg-white space-y-5">
             {(() => {
-              const hasDeal = isOfferActive(listing.specialOffer) && !!listing.specialOffer;
-              const activeDeal = hasDeal ? listing.specialOffer : null;
-              const effectiveNightlyRate = activeDeal && activeDeal.specialPrice > 0 ? activeDeal.specialPrice : listing.price;
+              const hasDeal = activeOfferPricing.hasActiveOffer;
+              const regularNightlyRate = activeOfferPricing.originalPrice;
+              const effectiveNightlyRate = activeOfferPricing.currentPrice;
               
               const todayMaputo = getTodayInMaputoIso();
               const dateRangeValidation = validateBookingDateRange({
@@ -938,6 +988,8 @@ export default function ListingDetails() {
               const stayPriceBreakdown = calculateCustomerStayPriceBreakdown({
                 nightlyRate: effectiveNightlyRate,
                 nights: stayNights,
+                adults,
+                children,
                 listing,
               });
               const cleaningFee = stayPriceBreakdown.cleaningFee;
@@ -999,6 +1051,8 @@ export default function ListingDetails() {
                     bedAndBreakfastFee,
                     totalAmount,
                     currency: 'MZN',
+                    accommodationId: selectedAccommodation?.id,
+                    accommodationName: selectedAccommodation?.name,
                     travelGroupId: searchParams.get('groupId') || searchParams.get('travelGroupId') || undefined
                   });
 
@@ -1059,6 +1113,7 @@ export default function ListingDetails() {
                           </span>
                           <h4 className="font-bold text-gray-900 text-sm">
                             {createdBooking.listingTitle}
+                            {createdBooking.accommodationName ? ` — ${createdBooking.accommodationName}` : ''}
                           </h4>
                         </div>
                       </div>
@@ -1151,31 +1206,33 @@ export default function ListingDetails() {
                 <>
                   <div className="flex justify-between items-start">
                     <div>
-                      {activeDeal ? (
+                      {hasDeal ? (
                         <div>
                           <div className="flex items-center gap-2">
                             <span className="line-through text-gray-400 text-sm font-semibold">
-                              MZN {listing.price.toLocaleString()}
+                              MZN {(regularNightlyRate ?? 0).toLocaleString()}
                             </span>
-                            <span className="px-2 py-0.5 bg-emerald-600 text-white text-[10px] font-black rounded uppercase">
-                              {activeDeal.discountPercent}% OFF
-                            </span>
+                            {activeBadgeLabel && (
+                              <span className="px-2 py-0.5 bg-emerald-600 text-white text-[10px] font-black rounded uppercase">
+                                {activeBadgeLabel}
+                              </span>
+                            )}
                           </div>
                           <div className="flex items-baseline gap-1 mt-0.5">
                             <span className="text-3xl font-extrabold text-emerald-700">
-                              MZN {activeDeal.specialPrice.toLocaleString()}
+                              MZN {(effectiveNightlyRate ?? 0).toLocaleString()}
                             </span>
                             <span className="text-gray-500 text-sm"> / night</span>
                           </div>
                           <p className="text-[11px] font-semibold text-[#009A60] mt-1 flex items-center gap-1">
                             <Sparkles size={11} />
-                            <span>{activeDeal.offerName || 'Special Promotional Rate'}</span>
+                            <span>{activeOfferPricing.offerName || activeOfferPricing.seasonalTag || 'Special Promotional Rate'}</span>
                           </p>
                         </div>
                       ) : (
                         <div>
                           <span className="text-3xl font-extrabold text-gray-900">
-                            MZN {listing.price.toLocaleString()}
+                            MZN {(regularNightlyRate ?? 0).toLocaleString()}
                           </span>
                           <span className="text-gray-500 text-sm"> / night</span>
                         </div>
@@ -1186,6 +1243,32 @@ export default function ListingDetails() {
                       <span>{listing.rating ? listing.rating.toFixed(1) : '4.95'}</span>
                     </div>
                   </div>
+
+                  {activeAccommodations.length > 0 && (
+                    <div className="space-y-1">
+                      <label htmlFor="booking-unit-select" className="block text-[10px] font-bold uppercase tracking-wider text-gray-500">
+                        Selected Unit Type
+                      </label>
+                      <select
+                        id="booking-unit-select"
+                        value={selectedAccommodation?.id || ''}
+                        onChange={(e) => {
+                          setSelectedAccommodationId(e.target.value);
+                          setBookingError(null);
+                        }}
+                        className="w-full px-3 py-2.5 bg-gray-50 border border-gray-300 rounded-xl text-xs font-semibold text-gray-900 focus:outline-none focus:ring-2 focus:ring-[#009A60] cursor-pointer"
+                      >
+                        {activeAccommodations.map((acc) => {
+                          const uPromo = evaluatePromotion({ regularPrice: acc.price, offer: acc.specialOffer });
+                          return (
+                            <option key={acc.id} value={acc.id}>
+                              {acc.name} — MZN {(uPromo.effectivePrice ?? 0).toLocaleString()} / night
+                            </option>
+                          );
+                        })}
+                      </select>
+                    </div>
+                  )}
 
                   {/* Minimum Stay Notice */}
                   <div
@@ -1374,13 +1457,13 @@ export default function ListingDetails() {
                         {stayNights > 0 ? (
                           <>
                             <div className="flex justify-between">
-                              <span>MZN {effectiveNightlyRate.toLocaleString()} x {stayNights} {stayNights === 1 ? 'night' : 'nights'}</span>
-                              <span>MZN {(effectiveNightlyRate * stayNights).toLocaleString()}</span>
+                              <span>MZN {(effectiveNightlyRate ?? 0).toLocaleString()} x {stayNights} {stayNights === 1 ? 'night' : 'nights'}</span>
+                              <span>MZN {((effectiveNightlyRate ?? 0) * stayNights).toLocaleString()}</span>
                             </div>
-                            {activeDeal && (
+                            {hasDeal && regularNightlyRate > effectiveNightlyRate && (
                               <div className="flex justify-between text-emerald-700 font-semibold bg-emerald-50 px-2 py-1 rounded">
                                 <span>Promotional savings:</span>
-                                <span>-MZN {((listing.price - effectiveNightlyRate) * stayNights).toLocaleString()}</span>
+                                <span>-MZN {((regularNightlyRate - effectiveNightlyRate) * stayNights).toLocaleString()}</span>
                               </div>
                             )}
                             {cleaningFee > 0 && (
@@ -1398,7 +1481,7 @@ export default function ListingDetails() {
                             {bedAndBreakfastFee > 0 && (
                               <div className="flex justify-between" data-testid="fee-line-bb">
                                 <span>
-                                  Bed & breakfast (MZN {bedAndBreakfastPerNight.toLocaleString()} x {stayNights} {stayNights === 1 ? 'night' : 'nights'})
+                                  Bed & breakfast (MZN {bedAndBreakfastPerNight.toLocaleString()} x {stayPriceBreakdown.bedAndBreakfastEligibleGuests} {stayPriceBreakdown.bedAndBreakfastEligibleGuests === 1 ? 'guest' : 'guests'} x {stayNights} {stayNights === 1 ? 'night' : 'nights'})
                                 </span>
                                 <span>MZN {bedAndBreakfastFee.toLocaleString()}</span>
                               </div>
@@ -1471,7 +1554,9 @@ export default function ListingDetails() {
           booking={{
             id: createdBooking.id,
             bookingRef: createdBooking.bookingRef,
-            title: createdBooking.listingTitle,
+            title: createdBooking.accommodationName
+              ? `${createdBooking.listingTitle || listing.title} — ${createdBooking.accommodationName}`
+              : (createdBooking.listingTitle || listing.title),
             category: 'stay',
             city: createdBooking.listingCity,
             location: createdBooking.listingLocation,
@@ -1483,6 +1568,8 @@ export default function ListingDetails() {
             cleaningFee: createdBooking.cleaningFee,
             serviceFee: createdBooking.serviceFee,
             bedAndBreakfastPerNight: createdBooking.bedAndBreakfastPerNight,
+            bedAndBreakfastGuestBasis: createdBooking.bedAndBreakfastGuestBasis,
+            bedAndBreakfastEligibleGuests: createdBooking.bedAndBreakfastEligibleGuests,
             bedAndBreakfastFee: createdBooking.bedAndBreakfastFee,
             totalGuests: createdBooking.totalGuests,
             adults: createdBooking.adults,

@@ -2,7 +2,8 @@ import React from 'react';
 import { Star, Heart, Tag } from 'lucide-react';
 import { motion } from 'motion/react';
 import { Link } from 'react-router-dom';
-import { SpecialOffer, isOfferActive } from '../services/listingService';
+import { SpecialOffer } from '../services/listingService';
+import { formatPromotionBadgeLabel, getEffectiveListingOfferPrice } from '../utils/pricingEngine';
 import { useOptionalSearch } from '../context/SearchContext';
 import { sanitizeSearchDateRange } from '../utils/minimumStay';
 
@@ -40,8 +41,10 @@ const ListingCard: React.FC<ListingCardProps> = ({
     ? `/listing/${id}?checkIn=${encodeURIComponent(carriedDates.checkIn)}&checkOut=${encodeURIComponent(carriedDates.checkOut)}`
     : `/listing/${id}`;
 
-  const hasActiveDeal = isOfferActive(specialOffer);
+  const pricing = getEffectiveListingOfferPrice({ price, specialOffer });
+  const hasActiveDeal = pricing.hasActiveOffer;
   const offer = hasActiveDeal ? specialOffer : null;
+  const promoBadgeLabel = formatPromotionBadgeLabel(pricing.evaluation);
 
   return (
     <motion.div 
@@ -67,10 +70,10 @@ const ListingCard: React.FC<ListingCardProps> = ({
           )}
 
           {/* Top Right: Special Offer Badge if Active */}
-          {offer && (
+          {hasActiveDeal && offer && (
             <div className="absolute top-3 right-12 bg-gradient-to-r from-emerald-600 to-teal-700 text-white text-[10px] font-extrabold px-2.5 py-1 rounded-full shadow-md flex items-center gap-1">
               <Tag size={10} />
-              <span>{offer.offerName || `${offer.discountPercent}% OFF`}</span>
+              <span>{pricing.offerName || promoBadgeLabel || 'SPECIAL RATE'}</span>
             </div>
           )}
 
@@ -86,7 +89,7 @@ const ListingCard: React.FC<ListingCardProps> = ({
           <h3 className="font-semibold text-gray-900 truncate pr-2">{location}</h3>
           <div className="flex items-center gap-1 shrink-0">
             <Star size={14} fill="currentColor" className="text-gray-900" />
-            <span className="text-sm text-gray-900">{rating.toFixed(1)}</span>
+            <span className="text-sm text-gray-900">{(rating ?? 0).toFixed(1)}</span>
           </div>
         </div>
         
@@ -94,22 +97,24 @@ const ListingCard: React.FC<ListingCardProps> = ({
         <p className="text-gray-500 text-xs mt-0.5">{dates || 'Flexible dates available'}</p>
         
         {/* Pricing line: Strikethrough if active special offer */}
-        {offer && offer.specialPrice > 0 ? (
+        {hasActiveDeal ? (
           <div className="mt-1.5 flex items-baseline gap-2 flex-wrap">
             <span className="line-through text-gray-400 text-xs font-medium">
-              MZN {price.toLocaleString()}
+              MZN {(pricing.originalPrice ?? 0).toLocaleString()}
             </span>
             <span className="font-extrabold text-emerald-700 text-base">
-              MZN {offer.specialPrice.toLocaleString()}
+              MZN {(pricing.currentPrice ?? 0).toLocaleString()}
             </span>
-            <span className="text-[10px] font-extrabold text-white bg-[#009A60] px-1.5 py-0.5 rounded">
-              {offer.discountPercent}% OFF
-            </span>
+            {promoBadgeLabel && (
+              <span className="text-[10px] font-extrabold text-white bg-[#009A60] px-1.5 py-0.5 rounded">
+                {promoBadgeLabel}
+              </span>
+            )}
             <span className="text-gray-600 text-xs">/ night</span>
           </div>
         ) : (
           <p className="mt-1.5">
-            <span className="font-semibold text-gray-900">MZN {price.toLocaleString()}</span>
+            <span className="font-semibold text-gray-900">MZN {(pricing.currentPrice ?? 0).toLocaleString()}</span>
             <span className="text-gray-900 text-sm"> / night</span>
           </p>
         )}

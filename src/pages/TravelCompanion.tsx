@@ -19,6 +19,7 @@ import { travelGroupService } from '../services/travelGroupService';
 import { TravelGroup, GroupInvitation, CreateGroupDTO, TravelGroupStatus } from '../types/travelGroup';
 import ContactPickerModal from '../components/ContactPickerModal';
 import { ContactInfo } from '../services/permissionService';
+import { formatIsoDateCalendar, getTodayInMaputoIso, isStrictlyIsoDate } from '../utils/minimumStay';
 
 export default function TravelCompanion() {
   const { user, login } = useAuth();
@@ -107,6 +108,19 @@ export default function TravelCompanion() {
       setCreateError('Please provide both travel start and end dates');
       return;
     }
+    const todayMaputo = getTodayInMaputoIso();
+    if (!isStrictlyIsoDate(formData.startDate) || !isStrictlyIsoDate(formData.endDate)) {
+      setCreateError('Please enter valid YYYY-MM-DD calendar dates.');
+      return;
+    }
+    if (formData.startDate < todayMaputo) {
+      setCreateError(`Start date cannot be earlier than today (${todayMaputo} Africa/Maputo).`);
+      return;
+    }
+    if (formData.endDate < formData.startDate) {
+      setCreateError('End date must be on or after the start date.');
+      return;
+    }
     if (!user) {
       setCreateError('Please sign in to create a private travel group.');
       return;
@@ -181,10 +195,8 @@ export default function TravelCompanion() {
   const formatDateDisplay = (startStr: string, endStr: string) => {
     if (!startStr) return '';
     try {
-      const s = new Date(startStr);
-      const e = new Date(endStr);
-      const sFormatted = s.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
-      const eFormatted = e.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
+      const sFormatted = formatIsoDateCalendar(startStr, { day: 'numeric', month: 'short' });
+      const eFormatted = formatIsoDateCalendar(endStr, { day: 'numeric', month: 'short', year: 'numeric' });
       return `${sFormatted} – ${eFormatted}`;
     } catch {
       return `${startStr} to ${endStr}`;
@@ -592,8 +604,16 @@ export default function TravelCompanion() {
                   <input
                     type="date"
                     required
+                    min={getTodayInMaputoIso()}
                     value={formData.startDate}
-                    onChange={(e) => setFormData({ ...formData, startDate: e.target.value })}
+                    onChange={(e) => {
+                      const nextStart = e.target.value;
+                      setFormData((prev) => ({
+                        ...prev,
+                        startDate: nextStart,
+                        endDate: prev.endDate && nextStart && prev.endDate < nextStart ? nextStart : prev.endDate,
+                      }));
+                    }}
                     className="w-full px-3 py-2 rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-emerald-500 text-xs sm:text-sm"
                   />
                 </div>
@@ -605,6 +625,7 @@ export default function TravelCompanion() {
                   <input
                     type="date"
                     required
+                    min={formData.startDate && formData.startDate > getTodayInMaputoIso() ? formData.startDate : getTodayInMaputoIso()}
                     value={formData.endDate}
                     onChange={(e) => setFormData({ ...formData, endDate: e.target.value })}
                     className="w-full px-3 py-2 rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-emerald-500 text-xs sm:text-sm"

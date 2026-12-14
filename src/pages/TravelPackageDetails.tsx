@@ -37,6 +37,16 @@ import { getTravelPackageById, createDmcEnquiry } from '../services/dmcService';
 import { createActivityBooking } from '../services/activityTripService';
 import CheckoutSummaryModal from '../components/CheckoutSummaryModal';
 import { ActivityBooking } from '../types/activityTrip';
+import {
+  calculateCustomerExperiencePriceBreakdown,
+  PARTNER_SERVICE_FEE_BASIS_LABELS,
+} from '../utils/listingFees';
+import {
+  formatIsoDateCalendar,
+  getTodayInMaputoIso,
+  validateExperienceBookingDate,
+} from '../utils/minimumStay';
+import { evaluatePromotion, formatPromotionBadgeLabel } from '../utils/pricingEngine';
 
 export default function TravelPackageDetails() {
   const { id } = useParams<{ id: string }>();
@@ -61,6 +71,7 @@ export default function TravelPackageDetails() {
   const [customerPhone, setCustomerPhone] = useState('');
   const [specialRequests, setSpecialRequests] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [bookingError, setBookingError] = useState<string | null>(null);
   const [confirmedBooking, setConfirmedBooking] = useState<ActivityBooking | null>(null);
   const [showCheckoutModal, setShowCheckoutModal] = useState(false);
   const [enquirySuccess, setEnquirySuccess] = useState(false);
@@ -75,8 +86,12 @@ export default function TravelPackageDetails() {
         const item = await getTravelPackageById(id);
         if (item) {
           setPkg(item);
-          if (item.departureDates?.length > 0) {
-            setSelectedDate(item.departureDates[0]);
+          const todayMaputo = getTodayInMaputoIso();
+          const upcoming = (item.departureDates || []).filter((d) => d >= todayMaputo).sort();
+          if (upcoming.length > 0) {
+            setSelectedDate(upcoming[0]);
+          } else {
+            setSelectedDate('');
           }
           // Expand first 2 days by default
           setExpandedDays({ 1: true, 2: true });
@@ -94,15 +109,67 @@ export default function TravelPackageDetails() {
     setExpandedDays(prev => ({ ...prev, [dayNum]: !prev[dayNum] }));
   };
 
-  // Financial calculations
-  const baseTotal = (pkg?.pricePerPersonMzn || 0) * adults;
-  const singleSupplementTotal = includeSingleSupplement ? (pkg?.singleSupplementMzn || 0) : 0;
-  const totalAmountMzn = baseTotal + singleSupplementTotal;
+  const todayMaputo = getTodayInMaputoIso();
+  const configuredDepartureDates = pkg?.departureDates || [];
+  const upcomingDepartureDates = configuredDepartureDates.filter((d) => d >= todayMaputo).sort();
+  const hasExpiredScheduledDeparturesOnly =
+    configuredDepartureDates.length > 0 && upcomingDepartureDates.length === 0;
+
+  // Canonical customer price calculation matching backend & PaySuite
+  const priceBreakdown = pkg
+    ? calculateCustomerExperiencePriceBreakdown({
+        offering: {
+          type: 'dmc_package',
+          pricingType: 'per_person',
+          priceAdult: pkg.pricePerPersonMzn,
+          pricePerPersonMzn: pkg.pricePerPersonMzn,
+          childPriceMzn: pkg.childPriceMzn,
+          singleSupplementMzn: pkg.singleSupplementMzn,
+          durationDays: pkg.durationDays,
+          specialOffer: pkg.specialOffer,
+          partnerServiceFee: pkg.partnerServiceFee,
+          partnerServiceFeeBasis: pkg.partnerServiceFeeBasis,
+        },
+        adults,
+        children: 0,
+        totalGuests: adults,
+        pickupRequested: false,
+        includeSingleSupplement,
+        days: pkg.durationDays,
+      })
+    : null;
+
+  const effectivePerPersonMzn = priceBreakdown?.effectiveAdultPrice ?? (pkg?.pricePerPersonMzn || 0);
+  const promoEvaluation = pkg?.specialOffer
+    ? evaluatePromotion({
+        regularPrice: pkg.pricePerPersonMzn || 0,
+        offer: pkg.specialOffer,
+        referenceTodayIso: todayMaputo,
+      })
+    : null;
+  const promoBadgeLabel = promoEvaluation ? formatPromotionBadgeLabel(promoEvaluation) : null;
+  const baseTotal = priceBreakdown?.baseTotal ?? (pkg?.pricePerPersonMzn || 0) * adults;
+  const singleSupplementTotal = priceBreakdown?.singleSupplementFee ?? 0;
+  const partnerServiceFeeTotal = priceBreakdown?.partnerServiceFee ?? 0;
+  const totalAmountMzn = priceBreakdown?.totalPayable ?? (baseTotal + singleSupplementTotal + partnerServiceFeeTotal);
 
   // Handle Instant Booking
   const handleBookingSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!pkg) return;
+
+    setBookingError(null);
+    const targetDate = selectedDate || todayMaputo;
+    const dateValidation = validateExperienceBookingDate({
+      date: targetDate,
+      offeringType: 'dmc_package',
+      scheduleType: pkg.scheduleType,
+      departureDates: pkg.departureDates,
+    });
+    if (!dateValidation.valid) {
+      setBookingError(dateValidation.error || 'Please choose a valid upcoming departure date.');
+      return;
+    }
 
     setSubmitting(true);
     try {
@@ -116,14 +183,19 @@ export default function TravelPackageDetails() {
         customerName: customerName.trim(),
         customerEmail: customerEmail.trim(),
         customerPhone: customerPhone.trim(),
-        date: selectedDate || new Date().toISOString().split('T')[0],
+        date: targetDate,
         time: '09:00',
         adults,
         children: 0,
         totalGuests: adults,
         pricingType: 'per_person' as const,
+        baseRateTotal: baseTotal,
+        pickupFee: 0,
+        singleSupplementFee: singleSupplementTotal,
+        partnerServiceFee: partnerServiceFeeTotal,
+        partnerServiceFeeBasis: priceBreakdown?.partnerServiceFeeBasis || undefined,
         totalMzn: totalAmountMzn,
-        pickupRequested: true,
+        pickupRequested: false,
         pickupNotes: `Package: ${pkg.title}. Meeting at ${pkg.pickupLocation || 'Airport'}. Requests: ${specialRequests}`,
         status: 'pending' as const,
         paymentStatus: 'unpaid' as const,
@@ -134,9 +206,9 @@ export default function TravelPackageDetails() {
       setConfirmedBooking(created);
       setShowBookingModal(false);
       setShowCheckoutModal(true);
-    } catch (err) {
+    } catch (err: any) {
       console.error('Error creating package booking:', err);
-      alert('Failed to submit reservation. Please try again.');
+      setBookingError(err?.message || 'Failed to submit reservation. Please verify your dates and try again.');
     } finally {
       setSubmitting(false);
     }
@@ -528,15 +600,27 @@ export default function TravelPackageDetails() {
             <div className="sticky top-20 bg-white rounded-3xl border-2 border-[#009A60] shadow-xl p-6 space-y-5">
               
               <div className="border-b border-gray-100 pb-4">
-                <span className="text-xs text-gray-500 font-medium">Starting from</span>
-                <div className="flex items-baseline gap-1 mt-1">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs text-gray-500 font-medium">Starting from</span>
+                  {promoBadgeLabel && (
+                    <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 text-[10px] font-bold uppercase tracking-wider">
+                      {promoBadgeLabel}
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-baseline gap-2 mt-1">
                   <span className="text-3xl font-black text-gray-950">
-                    {pkg.pricePerPersonMzn.toLocaleString()}
+                    {effectivePerPersonMzn.toLocaleString()}
                   </span>
+                  {effectivePerPersonMzn < pkg.pricePerPersonMzn && (
+                    <span className="text-sm font-bold text-gray-400 line-through">
+                      {pkg.pricePerPersonMzn.toLocaleString()}
+                    </span>
+                  )}
                   <span className="text-xs font-bold text-gray-500">MZN / person</span>
                 </div>
                 <div className="text-[11px] text-gray-400 mt-0.5">
-                  (~${Math.round(pkg.pricePerPersonMzn / 64).toLocaleString()} USD)
+                  (~${Math.round(effectivePerPersonMzn / 64).toLocaleString()} USD)
                 </div>
               </div>
 
@@ -545,21 +629,34 @@ export default function TravelPackageDetails() {
                 <label className="block text-xs font-bold text-gray-800">
                   Select Departure Date
                 </label>
-                {pkg.departureDates?.length > 0 ? (
+                {upcomingDepartureDates.length > 0 ? (
                   <select
                     value={selectedDate}
                     onChange={(e) => setSelectedDate(e.target.value)}
                     className="w-full px-3.5 py-2.5 rounded-xl border border-gray-200 text-xs font-bold focus:outline-none focus:ring-2 focus:ring-[#009A60] bg-gray-50"
                   >
-                    {pkg.departureDates.map(d => (
+                    {upcomingDepartureDates.map(d => (
                       <option key={d} value={d}>
-                        Scheduled Departure: {d}
+                        {formatIsoDateCalendar(d, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' })} ({d})
                       </option>
                     ))}
                   </select>
+                ) : hasExpiredScheduledDeparturesOnly ? (
+                  <div className="text-xs text-amber-800 bg-amber-50 p-3 rounded-xl border border-amber-200 font-medium">
+                    All scheduled group departure dates for this package have passed. Request a custom itinerary below to arrange new dates.
+                  </div>
                 ) : (
-                  <div className="text-xs text-gray-500 bg-gray-50 p-2.5 rounded-xl border border-gray-200">
-                    Flexible daily departures on request
+                  <div className="space-y-1.5">
+                    <input
+                      type="date"
+                      min={todayMaputo}
+                      value={selectedDate || todayMaputo}
+                      onChange={(e) => setSelectedDate(e.target.value)}
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-gray-200 text-xs font-bold focus:outline-none focus:ring-2 focus:ring-[#009A60] bg-gray-50"
+                    />
+                    <p className="text-[11px] text-gray-500">
+                      Flexible daily departures available from today ({formatIsoDateCalendar(todayMaputo)}).
+                    </p>
                   </div>
                 )}
               </div>
@@ -607,19 +704,46 @@ export default function TravelPackageDetails() {
               )}
 
               {/* Total Calculation */}
-              <div className="pt-2 border-t border-gray-100 flex items-center justify-between">
-                <span className="text-xs font-bold text-gray-700">Estimated Total:</span>
-                <span className="text-lg font-black text-[#009A60]">
-                  {totalAmountMzn.toLocaleString()} MZN
-                </span>
+              <div className="pt-3 border-t border-gray-100 space-y-1.5 text-xs">
+                <div className="flex items-center justify-between text-gray-600">
+                  <span>{adults} × {effectivePerPersonMzn.toLocaleString()} MZN</span>
+                  <span className="font-semibold text-gray-900">{baseTotal.toLocaleString()} MZN</span>
+                </div>
+                {singleSupplementTotal > 0 && (
+                  <div className="flex items-center justify-between text-gray-600">
+                    <span>Single room supplement</span>
+                    <span className="font-semibold text-gray-900">{singleSupplementTotal.toLocaleString()} MZN</span>
+                  </div>
+                )}
+                {partnerServiceFeeTotal > 0 && (
+                  <div className="flex items-center justify-between text-gray-600">
+                    <span>
+                      Partner service fee
+                      {priceBreakdown?.partnerServiceFeeBasis && PARTNER_SERVICE_FEE_BASIS_LABELS[priceBreakdown.partnerServiceFeeBasis]
+                        ? ` (${PARTNER_SERVICE_FEE_BASIS_LABELS[priceBreakdown.partnerServiceFeeBasis]})`
+                        : ''}
+                    </span>
+                    <span className="font-semibold text-gray-900">{partnerServiceFeeTotal.toLocaleString()} MZN</span>
+                  </div>
+                )}
+                <div className="pt-2 border-t border-gray-100 flex items-center justify-between">
+                  <span className="text-xs font-bold text-gray-700">Estimated Total:</span>
+                  <span className="text-lg font-black text-[#009A60]">
+                    {totalAmountMzn.toLocaleString()} MZN
+                  </span>
+                </div>
               </div>
 
               {/* Action Buttons */}
               <div className="space-y-2.5 pt-2">
                 <button
                   type="button"
-                  onClick={() => setShowBookingModal(true)}
-                  className="w-full py-3.5 px-4 rounded-xl bg-[#009A60] hover:bg-[#008250] text-white text-xs font-black uppercase tracking-wider shadow-md hover:shadow-lg transition-all flex items-center justify-center gap-2"
+                  disabled={hasExpiredScheduledDeparturesOnly}
+                  onClick={() => {
+                    setBookingError(null);
+                    setShowBookingModal(true);
+                  }}
+                  className="w-full py-3.5 px-4 rounded-xl bg-[#009A60] hover:bg-[#008250] disabled:bg-gray-300 disabled:cursor-not-allowed text-white text-xs font-black uppercase tracking-wider shadow-md hover:shadow-lg transition-all flex items-center justify-center gap-2"
                 >
                   <CreditCard size={15} />
                   <span>Reserve This Package</span>
@@ -660,14 +784,42 @@ export default function TravelPackageDetails() {
             </div>
 
             <form onSubmit={handleBookingSubmit} className="space-y-4 text-xs">
-              <div className="p-3.5 bg-emerald-50 rounded-xl border border-emerald-100 flex items-center justify-between">
-                <div>
-                  <span className="font-bold text-emerald-950 block">{adults} Travelers • Departure {selectedDate || 'Upcoming'}</span>
-                  <span className="text-[11px] text-emerald-800">{pkg.durationDays} Days / {pkg.durationNights} Nights</span>
+              {bookingError && (
+                <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-rose-800 font-semibold flex items-start gap-2">
+                  <AlertCircle size={15} className="text-rose-600 shrink-0 mt-0.5" />
+                  <span>{bookingError}</span>
                 </div>
-                <div className="text-base font-black text-[#009A60]">
-                  {totalAmountMzn.toLocaleString()} MZN
+              )}
+              <div className="p-3.5 bg-emerald-50 rounded-xl border border-emerald-100 space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <span className="font-bold text-emerald-950 block">{adults} Travelers • Departure {selectedDate || todayMaputo}</span>
+                    <span className="text-[11px] text-emerald-800">{pkg.durationDays} Days / {pkg.durationNights} Nights</span>
+                  </div>
+                  <div className="text-base font-black text-[#009A60]">
+                    {totalAmountMzn.toLocaleString()} MZN
+                  </div>
                 </div>
+                {(singleSupplementTotal > 0 || partnerServiceFeeTotal > 0) && (
+                  <div className="text-[11px] text-emerald-800 pt-1 border-t border-emerald-200/70 space-y-0.5">
+                    <div className="flex justify-between">
+                      <span>Base package ({adults} × {effectivePerPersonMzn.toLocaleString()} MZN)</span>
+                      <span>{baseTotal.toLocaleString()} MZN</span>
+                    </div>
+                    {singleSupplementTotal > 0 && (
+                      <div className="flex justify-between">
+                        <span>Single room supplement</span>
+                        <span>{singleSupplementTotal.toLocaleString()} MZN</span>
+                      </div>
+                    )}
+                    {partnerServiceFeeTotal > 0 && (
+                      <div className="flex justify-between">
+                        <span>Partner service fee</span>
+                        <span>{partnerServiceFeeTotal.toLocaleString()} MZN</span>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div>
@@ -956,6 +1108,10 @@ export default function TravelPackageDetails() {
             category: 'trip',
             city: confirmedBooking.city,
             startDate: confirmedBooking.date,
+            baseRateTotal: confirmedBooking.baseRateTotal,
+            singleSupplementFee: confirmedBooking.singleSupplementFee,
+            partnerServiceFee: confirmedBooking.partnerServiceFee,
+            partnerServiceFeeBasis: confirmedBooking.partnerServiceFeeBasis,
             totalGuests: confirmedBooking.totalGuests,
             adults: confirmedBooking.adults,
             children: confirmedBooking.children,

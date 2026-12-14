@@ -36,6 +36,7 @@ import {
   getEffectiveListingAvailabilityWindow,
   getTodayInMaputoIso,
 } from '../../utils/minimumStay';
+import { evaluatePromotion } from '../../utils/pricingEngine';
 
 export default function AdminProperties() {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -600,7 +601,11 @@ export default function AdminProperties() {
                   {filteredProperties.map((p) => {
                     const st = (p.status || '').toLowerCase();
                     const isPublished = st === 'published' || st === 'active';
-                    const hasSpecialOffer = p.specialOffer && p.specialOffer.enabled;
+                    const promoEval = evaluatePromotion({
+                      regularPrice: Number(p.price || 0),
+                      offer: p.specialOffer,
+                    });
+                    const hasSpecialOffer = promoEval.isActive;
 
                     return (
                       <tr
@@ -701,20 +706,27 @@ export default function AdminProperties() {
                             <div>
                               <div className="flex items-center gap-1.5">
                                 <span className="line-through text-slate-500 text-[10px]">
-                                  MZN {p.price.toLocaleString()}
+                                  MZN {promoEval.regularPrice.toLocaleString()}
                                 </span>
                                 <span className="px-1.5 py-0.2 rounded bg-amber-400 text-slate-950 font-black text-[9px]">
-                                  {p.specialOffer.discountPercent}% OFF
+                                  {promoEval.discountPercent}% OFF
                                 </span>
                               </div>
                               <span className="text-emerald-400 font-bold text-xs">
-                                MZN {p.specialOffer.specialPrice.toLocaleString()}
+                                MZN {promoEval.effectivePrice.toLocaleString()}
                               </span>
                             </div>
                           ) : (
-                            <span className="text-white font-bold text-xs">
-                              MZN {p.price.toLocaleString()}
-                            </span>
+                            <div>
+                              <span className="text-white font-bold text-xs">
+                                MZN {p.price.toLocaleString()}
+                              </span>
+                              {p.specialOffer?.enabled && (
+                                <span className="block text-[9px] text-amber-400">
+                                  Offer {promoEval.status === 'invalid' ? 'needs review' : promoEval.status}
+                                </span>
+                              )}
+                            </div>
                           )}
                         </td>
 
@@ -1011,16 +1023,37 @@ export default function AdminProperties() {
                     </div>
 
                     {/* Special Offer / Seasonal Pricing Details */}
-                    {selectedProperty.specialOffer && selectedProperty.specialOffer.enabled ? (
-                      <div className="p-3.5 bg-emerald-950/30 border border-emerald-500/30 rounded-xl space-y-2">
+                    {selectedProperty.specialOffer && selectedProperty.specialOffer.enabled ? (() => {
+                      const modalPromoEval = evaluatePromotion({
+                        regularPrice: Number(selectedProperty.price || 0),
+                        offer: selectedProperty.specialOffer,
+                      });
+                      return (
+                      <div className={`p-3.5 rounded-xl space-y-2 border ${
+                        modalPromoEval.isActive
+                          ? 'bg-emerald-950/30 border-emerald-500/30'
+                          : 'bg-amber-950/30 border-amber-500/30'
+                      }`}>
                         <div className="flex items-center justify-between">
-                          <span className="text-emerald-400 font-bold uppercase text-[11px] flex items-center gap-1.5">
+                          <span className={`font-bold uppercase text-[11px] flex items-center gap-1.5 ${
+                            modalPromoEval.isActive ? 'text-emerald-400' : 'text-amber-300'
+                          }`}>
                             <Sparkles size={14} />
-                            <span>Special Promotional Offer Active</span>
+                            <span>
+                              {modalPromoEval.isActive
+                                ? 'Special Promotional Offer Active'
+                                : `Configured Offer (${modalPromoEval.status === 'invalid' ? 'Needs Review — Regular Price Applied' : modalPromoEval.status})`}
+                            </span>
                           </span>
-                          <span className="px-2 py-0.5 rounded bg-amber-400 text-slate-950 font-black text-[10px]">
-                            {selectedProperty.specialOffer.discountPercent}% OFF
-                          </span>
+                          {modalPromoEval.isActive ? (
+                            <span className="px-2 py-0.5 rounded bg-amber-400 text-slate-950 font-black text-[10px]">
+                              {modalPromoEval.discountPercent}% OFF
+                            </span>
+                          ) : (
+                            <span className="px-2 py-0.5 rounded bg-slate-800 text-amber-300 font-bold text-[10px] uppercase">
+                              {modalPromoEval.status}
+                            </span>
+                          )}
                         </div>
                         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px]">
                           <div>
@@ -1028,20 +1061,26 @@ export default function AdminProperties() {
                             <span className="text-slate-200 font-bold">{selectedProperty.specialOffer.offerName || 'Promotion'}</span>
                           </div>
                           <div>
-                            <span className="text-slate-500 text-[10px] block">Discounted Rate:</span>
+                            <span className="text-slate-500 text-[10px] block">Effective Rate:</span>
                             <span className="text-emerald-400 font-bold">
-                              MZN {selectedProperty.specialOffer.specialPrice.toLocaleString()} / night
+                              MZN {modalPromoEval.effectivePrice.toLocaleString()} / night
                             </span>
                           </div>
                           <div>
                             <span className="text-slate-500 text-[10px] block">Schedule Range:</span>
                             <span className="text-slate-300">
-                              {selectedProperty.specialOffer.startDate} to {selectedProperty.specialOffer.endDate}
+                              {selectedProperty.specialOffer.startDate || 'Missing'} to {selectedProperty.specialOffer.endDate || 'Missing'}
                             </span>
                           </div>
                         </div>
+                        {!modalPromoEval.isActive && (
+                          <p className="text-[10px] text-amber-200/80">
+                            {modalPromoEval.reason}
+                          </p>
+                        )}
                       </div>
-                    ) : (
+                      );
+                    })() : (
                       <div className="p-2.5 bg-slate-900/60 rounded-xl text-slate-500 text-[11px]">
                         No active promotional discounts or seasonal rates configured for this listing.
                       </div>

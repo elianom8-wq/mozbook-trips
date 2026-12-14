@@ -94,6 +94,7 @@ import {
 } from '../data/canonicalAccommodationTaxonomy';
 import { calculateCommission, MOZBOOK_COMMISSION_PERCENT, PARTNER_SHARE_PERCENT } from '../config/platformCommission';
 import { validateHostFeeInput } from '../utils/listingFees';
+import { validatePromotionDraft } from '../utils/pricingEngine';
 
 // Icon resolver for amenities
 const getAmenityIcon = (iconName: string) => {
@@ -167,6 +168,7 @@ export default function CreateListing() {
 
   // Special Offers & Seasonal Pricing
   const [specialOffer, setSpecialOffer] = useState<SpecialOffer | null>(null);
+  const [promoDraftVersion, setPromoDraftVersion] = useState<number>(0);
 
   // Multi-Unit Accommodation State (Stage 3E Generalized Multi-Unit)
   const [accommodations, setAccommodations] = useState<LodgeAccommodation[]>([]);
@@ -388,7 +390,10 @@ export default function CreateListing() {
       if (typeof existing.bedAndBreakfastFeeInput === 'string') {
         setBedAndBreakfastFeeInput(existing.bedAndBreakfastFeeInput);
       }
-      if (existing.specialOffer !== undefined) setSpecialOffer(existing.specialOffer);
+      if (existing.specialOffer !== undefined) {
+        setSpecialOffer(existing.specialOffer);
+        setPromoDraftVersion((v) => v + 1);
+      }
       if (Array.isArray(existing.accommodations)) setAccommodations(existing.accommodations);
       if (typeof existing.isMultiUnit === 'boolean') setIsMultiUnit(existing.isMultiUnit);
       if (typeof existing.availableFrom === 'string' && typeof existing.availableTo === 'string') {
@@ -542,6 +547,7 @@ export default function CreateListing() {
     setServiceFeeInput('');
     setBedAndBreakfastFeeInput('');
     setSpecialOffer(null);
+    setPromoDraftVersion((v) => v + 1);
     setAccommodations([]);
     setIsMultiUnit(false);
     setResidenceType('beachfront residence');
@@ -835,9 +841,19 @@ export default function CreateListing() {
       return;
     }
 
-    if (specialOffer?.enabled && specialOffer.isSeasonal && specialOffer.seasonalTag === 'Other' && !specialOffer.customSeasonName?.trim()) {
-      setSubmitError('Please provide a custom seasonal name for your special offer.');
-      return;
+    if (specialOffer?.enabled) {
+      if (specialOffer.isSeasonal && specialOffer.seasonalTag === 'Other' && !specialOffer.customSeasonName?.trim()) {
+        setSubmitError('Please provide a custom seasonal name for your special offer.');
+        return;
+      }
+      const promoCheck = validatePromotionDraft({
+        regularPrice: price,
+        offer: specialOffer,
+      });
+      if (!promoCheck.valid) {
+        setSubmitError(promoCheck.error || 'Please fix the invalid special offer configuration before submitting.');
+        return;
+      }
     }
 
     if (minNights !== undefined && (getConfiguredMinNights(minNights) === null || !Number.isInteger(minNights) || minNights < 1)) {
@@ -939,7 +955,7 @@ export default function CreateListing() {
         hasConfiguredBookingWindow: Boolean(availableFrom && availableTo),
         coordinates,
         nearbyPlaces,
-        specialOffer: specialOffer && specialOffer.enabled ? specialOffer : null,
+        specialOffer: specialOffer ?? null,
         isMultiUnit: isMultiUnitActive,
         accommodations: isMultiUnitActive ? accommodations : [],
         totalLodgeUnits: isMultiUnitActive ? calculateTotalLodgeUnits(accommodations) : undefined,
@@ -956,7 +972,7 @@ export default function CreateListing() {
           clearUserScopedDraft(user.uid, STAY_LISTING_DRAFT_KEY);
         }
         setRestoredDraftNotice(null);
-        if (specialOffer && specialOffer.enabled) {
+        if (specialOffer) {
           try {
             await saveListingSpecialOffer(newId, specialOffer);
           } catch (offerErr) {
@@ -1549,6 +1565,7 @@ export default function CreateListing() {
                     </label>
                     <input
                       type="date"
+                      min={getTodayInMaputoIso()}
                       value={availableFrom}
                       onChange={(e) => setAvailableFrom(e.target.value)}
                       className="w-full px-3 py-2 bg-white border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-[#009A60] focus:outline-none"
@@ -1562,7 +1579,7 @@ export default function CreateListing() {
                     <input
                       type="date"
                       value={availableTo}
-                      min={availableFrom || undefined}
+                      min={availableFrom || getTodayInMaputoIso()}
                       onChange={(e) => setAvailableTo(e.target.value)}
                       className="w-full px-3 py-2 bg-white border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-[#009A60] focus:outline-none"
                     />
@@ -1810,14 +1827,16 @@ export default function CreateListing() {
           </div>
 
           {/* Section 5: Special Offers & Seasonal Pricing */}
-          <SpecialOffersSection
-            stepBadge="Step 5 of 6"
-            basePrice={price}
-            offer={specialOffer}
-            currency={currency}
-            onChange={setSpecialOffer}
-            isEditing={false}
-          />
+          <div key={`promo-${promoDraftVersion}`}>
+            <SpecialOffersSection
+              stepBadge="Step 5 of 6"
+              basePrice={price}
+              offer={specialOffer}
+              currency={currency}
+              onChange={setSpecialOffer}
+              isEditing={false}
+            />
+          </div>
 
           {/* Section 6: Details & Photos with Naming / Room Labels */}
           <div className="bg-white p-6 sm:p-8 rounded-2xl border border-gray-200 shadow-xs space-y-6">

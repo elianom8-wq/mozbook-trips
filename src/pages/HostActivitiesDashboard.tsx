@@ -50,8 +50,10 @@ import {
   updateActivityTrip,
   getHostBookings,
   updateBookingStatus,
-  getHostEarnings
+  getHostEarnings,
+  getEffectiveActivityOfferPrice
 } from '../services/activityTripService';
+import { getTodayInMaputoIso } from '../utils/minimumStay';
 import { MOZBOOK_COMMISSION_PERCENT, PARTNER_SHARE_PERCENT } from '../config/platformCommission';
 
 export default function HostActivitiesDashboard() {
@@ -664,29 +666,38 @@ export default function HostActivitiesDashboard() {
                         </div>
 
                         {/* Pricing Line */}
-                        <div className="bg-gray-50 rounded-xl p-2.5 flex items-center justify-between">
-                          <div>
-                            <span className="text-[10px] text-gray-500 uppercase tracking-wider block font-semibold">
-                              {item.pricingType === 'per_person' ? 'Per Person' : item.pricingType === 'per_group' ? 'Per Group' : 'Per Booking'}
-                            </span>
-                            <div className="flex items-baseline gap-1">
-                              <span className="text-base font-black text-gray-900">
-                                MZN {(item.specialOffer?.enabled && item.specialOffer.specialPrice ? item.specialOffer.specialPrice : item.priceAdult).toLocaleString()}
-                              </span>
-                              {item.specialOffer?.enabled && item.specialOffer.specialPrice && (
-                                <span className="text-xs text-gray-400 line-through">
-                                  MZN {item.priceAdult.toLocaleString()}
+                        {(() => {
+                          const pricing = getEffectiveActivityOfferPrice(item);
+                          return (
+                            <div className="bg-gray-50 rounded-xl p-2.5 flex items-center justify-between">
+                              <div>
+                                <span className="text-[10px] text-gray-500 uppercase tracking-wider block font-semibold">
+                                  {item.pricingType === 'per_person' ? 'Per Person' : item.pricingType === 'per_group' ? 'Per Group' : 'Per Booking'}
                                 </span>
-                              )}
-                            </div>
-                          </div>
+                                <div className="flex items-baseline gap-1">
+                                  <span className="text-base font-black text-gray-900">
+                                    MZN {pricing.currentPrice.toLocaleString()}
+                                  </span>
+                                  {pricing.hasActiveOffer && (
+                                    <span className="text-xs text-gray-400 line-through">
+                                      MZN {pricing.originalPrice.toLocaleString()}
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
 
-                          {item.specialOffer?.enabled && (
-                            <span className="text-[10px] font-bold bg-amber-100 text-amber-800 px-2 py-0.5 rounded-full border border-amber-200">
-                              {item.specialOffer.discountPercent ? `${item.specialOffer.discountPercent}% OFF` : 'Special'}
-                            </span>
-                          )}
-                        </div>
+                              {pricing.hasActiveOffer ? (
+                                <span className="text-[10px] font-bold bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-full border border-emerald-200">
+                                  {pricing.discountPercent ? `${pricing.discountPercent}% OFF` : 'Special Active'}
+                                </span>
+                              ) : item.specialOffer?.enabled ? (
+                                <span className="text-[10px] font-bold bg-amber-100 text-amber-800 px-2 py-0.5 rounded-full border border-amber-200 capitalize">
+                                  Offer {pricing.evaluation.status === 'invalid' ? 'Needs Review' : pricing.evaluation.status}
+                                </span>
+                              ) : null}
+                            </div>
+                          );
+                        })()}
 
                       </div>
                     </div>
@@ -1324,7 +1335,7 @@ export default function HostActivitiesDashboard() {
                   <input
                     type="date"
                     required
-                    min={new Date().toISOString().split('T')[0]}
+                    min={getTodayInMaputoIso()}
                     value={newDateInput}
                     onChange={(e) => setNewDateInput(e.target.value)}
                     className="w-full px-3.5 py-2 rounded-xl border border-gray-300 text-xs font-semibold focus:ring-2 focus:ring-amber-500"

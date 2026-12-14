@@ -13,6 +13,7 @@ import { AdminAuditLog, AdminStats, AdminUser, UserActivitySummary, AdminHost, A
 import { getActivitiesTrips } from './activityTripService';
 import { calculateCommission } from '../config/platformCommission';
 import { calculateDocumentExpiry } from './listingService';
+import { getTodayInMaputoIso } from '../utils/minimumStay';
 
 const STORAGE_AUDIT_LOGS_KEY = 'mozbook_admin_audit_logs_cache';
 
@@ -572,7 +573,7 @@ export const adminService = {
       });
 
       // Aggregate bookings by listingId
-      const todayIso = new Date().toISOString().split('T')[0];
+      const todayIso = getTodayInMaputoIso();
       const bookingsByListing = new Map<string, { total: number; upcoming: number }>();
       bookingsSnap.forEach((bDoc) => {
         const b = bDoc.data();
@@ -726,7 +727,7 @@ export const adminService = {
       });
 
       // Map bookings
-      const todayIso = new Date().toISOString().split('T')[0];
+      const todayIso = getTodayInMaputoIso();
       const bookingsByActivity = new Map<string, { total: number; upcoming: number }>();
 
       bookingsSnap.forEach((bDoc: any) => {
