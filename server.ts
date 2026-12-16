@@ -60,8 +60,12 @@ import {
   handleHostListingPatch,
   handleAdminListingPatch,
   handleSaveListingSpecialOffer,
+  handleListingDelete,
   handleActivityTripCreate,
   handleActivityTripPatch,
+  handleActivityTripDelete,
+  handleAdminSyncHostListings,
+  handleAdminVerifyHost,
   validateAvailabilityWindowUpdate,
   syncStandaloneSpecialOfferForListing,
 } from "./src/server/listingAuthorization";
@@ -608,147 +612,15 @@ async function startServer() {
   app.post("/api/admin/hosts/sync-listings", async (req, res) => {
     try {
       const user = await authenticateRequest(req);
-      const authResult = await authorizeAdminRequest(user, ADMIN_PERMISSIONS.HOSTS_MANAGE);
-      if (!authResult.authorized) {
-        res.status(authResult.statusCode).json({
-          success: false,
-          error: authResult.error || "Forbidden: Administrator privileges required with hosts:manage permission."
-        });
-        return;
-      }
-
-      const { hostId, isHostVerified } = req.body || {};
-      if (!hostId || typeof hostId !== 'string') {
-        res.status(400).json({ success: false, error: "hostId is required as a string." });
-        return;
-      }
-
-      const verified = Boolean(isHostVerified);
       const adminDb = getPrivilegedFirestore();
-      const listingsSnap = await adminDb.collection('listings').where('hostId', '==', hostId).get();
-
-      if (listingsSnap.empty) {
-        res.status(200).json({
-          success: true,
-          totalListingsFound: 0,
-          eligibleListingsUpdated: 0,
-          skippedIneligibleCount: 0
-        });
-        return;
-      }
-
-      let eligibleUpdated = 0;
-      let skippedCount = 0;
-      const serverNow = new Date().toISOString();
-
-      const batch = adminDb.batch();
-
-      listingsSnap.docs.forEach((docSnap) => {
-        const data = docSnap.data();
-        const docRef = adminDb.collection('listings').doc(docSnap.id);
-
-        if (verified) {
-          const hasTitle = Boolean(data.title && String(data.title).trim().length > 0);
-          const hasLocation = Boolean(
-            (data.location && String(data.location).trim().length > 0) || 
-            (data.city && String(data.city).trim().length > 0) ||
-            (data.addressDetails?.city && String(data.addressDetails.city).trim().length > 0) ||
-            (data.coordinates && (data.coordinates.lat || data.coordinates.lng))
-          );
-          const hasPrice = typeof data.price === 'number' && data.price > 0;
-          const hasPhotos = (Array.isArray(data.images) && data.images.length > 0) ||
-                            (Array.isArray(data.labeledImages) && data.labeledImages.length > 0);
-
-          if (!hasTitle || !hasLocation || !hasPrice) {
-            skippedCount++;
-            return;
-          }
-
-          const isSuspended = data.isSuspended === true ||
-                              data.suspended === true ||
-                              data.status === 'suspended' ||
-                              data.accountStatus === 'suspended';
-          if (isSuspended) {
-            skippedCount++;
-            return;
-          }
-
-          if (data.status === 'rejected') {
-            skippedCount++;
-            return;
-          }
-
-          const updates: Record<string, any> = {
-            isHostVerified: true,
-            updatedAt: serverNow
-          };
-
-          const isDraft = data.status === 'draft';
-          if (!isDraft && hasPhotos) {
-            if (!data.status || data.status === 'pending' || data.status === 'pending_approval' || data.status === 'pending_verification') {
-              updates.status = 'published';
-            }
-          }
-
-          batch.update(docRef, updates);
-          eligibleUpdated++;
-        } else {
-          batch.update(docRef, {
-            isHostVerified: false,
-            updatedAt: serverNow
-          });
-          eligibleUpdated++;
-        }
+      const { hostId, isHostVerified } = req.body || {};
+      const result = await handleAdminSyncHostListings({
+        hostId,
+        isHostVerified,
+        user,
+        adminDb,
       });
-
-      // Synchronize activities_trips for this host
-      const activitiesSnap = await adminDb.collection('activities_trips').where('hostId', '==', hostId).get();
-      activitiesSnap.docs.forEach((docSnap) => {
-        const data = docSnap.data();
-        const docRef = adminDb.collection('activities_trips').doc(docSnap.id);
-
-        if (verified) {
-          const isSuspended = data.isSuspended === true ||
-                              data.suspended === true ||
-                              data.status === 'suspended';
-          if (isSuspended || data.status === 'rejected') {
-            skippedCount++;
-            return;
-          }
-
-          const updates: Record<string, any> = {
-            isHostVerified: true,
-            updatedAt: serverNow
-          };
-
-          const isDraft = data.status === 'draft';
-          if (!isDraft) {
-            if (!data.status || data.status === 'pending' || data.status === 'pending_approval' || data.status === 'pending_verification') {
-              updates.status = 'published';
-            }
-          }
-
-          batch.update(docRef, updates);
-          eligibleUpdated++;
-        } else {
-          batch.update(docRef, {
-            isHostVerified: false,
-            updatedAt: serverNow
-          });
-          eligibleUpdated++;
-        }
-      });
-
-      if (eligibleUpdated > 0) {
-        await batch.commit();
-      }
-
-      res.status(200).json({
-        success: true,
-        totalListingsFound: listingsSnap.size + activitiesSnap.size,
-        eligibleListingsUpdated: eligibleUpdated,
-        skippedIneligibleCount: skippedCount
-      });
+      res.status(result.statusCode).json(result.body);
     } catch (err: any) {
       console.error("[API] sync-listings error:", err);
       res.status(500).json({ success: false, error: err.message || "Failed to synchronize host listings." });
@@ -764,196 +636,19 @@ async function startServer() {
   app.post("/api/admin/hosts/:hostId/verify", async (req, res) => {
     try {
       const user = await authenticateRequest(req);
-      const authResult = await authorizeAdminRequest(user, ADMIN_PERMISSIONS.HOSTS_MANAGE);
-      if (!authResult.authorized) {
-        res.status(authResult.statusCode).json({
-          success: false,
-          error: authResult.error || "Forbidden: Administrator privileges required with hosts:manage permission."
-        });
-        return;
-      }
-
+      const adminDb = getPrivilegedFirestore();
       const { hostId } = req.params;
       const { status = 'verified', adminNotes = '' } = req.body || {};
-
-      if (!hostId || typeof hostId !== 'string') {
-        res.status(400).json({ success: false, error: "hostId parameter is required." });
-        return;
-      }
-
-      const adminDb = getPrivilegedFirestore();
-      const serverNow = new Date().toISOString();
-
-      // 1. Check user record
-      const userDocRef = adminDb.collection('users').doc(hostId);
-      const userDoc = await userDocRef.get();
-      if (userDoc.exists) {
-        const udata = userDoc.data() || {};
-        if (udata.accountStatus === 'suspended' || udata.isSuspended === true) {
-          res.status(400).json({
-            success: false,
-            error: "Cannot approve verification: Host account is under active administrative suspension."
-          });
-          return;
-        }
-      }
-
-      // 2. Locate verification record
-      let verifDocId: string | null = null;
-      let verifData: any = null;
-      const verifSnap = await adminDb.collection('verifications').where('userId', '==', hostId).get();
-      if (!verifSnap.empty) {
-        const sorted = verifSnap.docs
-          .map(d => ({ id: d.id, ...d.data() }))
-          .sort((a: any, b: any) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
-        verifDocId = sorted[0].id;
-        verifData = sorted[0];
-      }
-
-      const isApproving = status === 'verified';
-
-      const batch = adminDb.batch();
-
-      // Update verification document if found
-      if (verifDocId) {
-        const vRef = adminDb.collection('verifications').doc(verifDocId);
-        batch.update(vRef, {
-          status,
-          adminNotes: String(adminNotes || ''),
-          reviewedAt: serverNow,
-          reviewedBy: user?.email || 'mozbookinfo@gmail.com'
-        });
-      }
-
-      // Update user document
-      if (userDoc.exists) {
-        batch.update(userDocRef, {
-          verificationStatus: status,
-          isHostVerified: isApproving,
-          verifiedAt: isApproving ? serverNow : null
-        });
-      } else {
-        batch.set(userDocRef, {
-          uid: hostId,
-          verificationStatus: status,
-          isHostVerified: isApproving,
-          verifiedAt: isApproving ? serverNow : null,
-          createdAt: serverNow
-        }, { merge: true });
-      }
-
-      // 3. Synchronize and automatically publish eligible listings
-      const listingsSnap = await adminDb.collection('listings').where('hostId', '==', hostId).get();
-      let publishedCount = 0;
-      let draftIncompleteCount = 0;
-
-      listingsSnap.docs.forEach((docSnap) => {
-        const data = docSnap.data();
-        const docRef = adminDb.collection('listings').doc(docSnap.id);
-
-        if (isApproving) {
-          const hasTitle = Boolean(data.title && String(data.title).trim().length > 0);
-          const hasLocation = Boolean(
-            (data.location && String(data.location).trim().length > 0) || 
-            (data.city && String(data.city).trim().length > 0) ||
-            (data.addressDetails?.city && String(data.addressDetails.city).trim().length > 0) ||
-            (data.coordinates && (data.coordinates.lat || data.coordinates.lng))
-          );
-          const hasPrice = typeof data.price === 'number' && data.price > 0;
-          const hasPhotos = (Array.isArray(data.images) && data.images.length > 0) ||
-                            (Array.isArray(data.labeledImages) && data.labeledImages.length > 0);
-          const isSuspended = data.isSuspended === true || data.status === 'suspended';
-          const isDraft = data.status === 'draft';
-
-          if (isSuspended || data.status === 'rejected') {
-            return;
-          }
-
-          const updates: Record<string, any> = {
-            isHostVerified: true,
-            updatedAt: serverNow
-          };
-
-          // Automatic publication: eligible complete listings go live automatically
-          if (hasTitle && hasLocation && hasPrice && hasPhotos && !isDraft) {
-            if (!data.status || data.status === 'pending' || data.status === 'pending_approval' || data.status === 'pending_verification') {
-              updates.status = 'published';
-              publishedCount++;
-            }
-          } else {
-            // Incomplete listing remains saved as draft
-            updates.status = 'draft';
-            draftIncompleteCount++;
-          }
-
-          batch.update(docRef, updates);
-        } else {
-          // Rejection or revocation
-          batch.update(docRef, {
-            isHostVerified: false,
-            updatedAt: serverNow
-          });
-        }
-      });
-
-      // Synchronize activities_trips
-      const activitiesSnap = await adminDb.collection('activities_trips').where('hostId', '==', hostId).get();
-      activitiesSnap.docs.forEach((docSnap) => {
-        const data = docSnap.data();
-        const docRef = adminDb.collection('activities_trips').doc(docSnap.id);
-
-        if (isApproving) {
-          if (data.isSuspended || data.status === 'suspended' || data.status === 'rejected') {
-            return;
-          }
-          const updates: Record<string, any> = {
-            isHostVerified: true,
-            updatedAt: serverNow
-          };
-          if (!data.status || data.status === 'pending' || data.status === 'pending_approval') {
-            updates.status = 'published';
-            publishedCount++;
-          }
-          batch.update(docRef, updates);
-        } else {
-          batch.update(docRef, {
-            isHostVerified: false,
-            updatedAt: serverNow
-          });
-        }
-      });
-
-      // Audit log entry
-      const auditRef = adminDb.collection('admin_audit_logs').doc();
-      batch.set(auditRef, {
-        id: auditRef.id,
-        adminUid: user?.uid || 'admin',
-        adminEmail: user?.email || 'mozbookinfo@gmail.com',
-        action: isApproving ? 'HOST_APPROVED' : 'HOST_VERIFICATION_UPDATED',
-        category: 'COMPLIANCE',
-        targetType: 'HostVerification',
-        targetId: hostId,
-        metadata: {
-          hostId,
-          status,
-          adminNotes,
-          publishedCount,
-          totalListings: listingsSnap.size + activitiesSnap.size
-        },
-        timestamp: serverNow,
-        ipAddress: req.ip || req.headers['x-forwarded-for'] || 'internal'
-      });
-
-      await batch.commit();
-
-      res.status(200).json({
-        success: true,
+      const ipAddress = req.ip || (req.headers['x-forwarded-for'] as string) || 'internal';
+      const result = await handleAdminVerifyHost({
         hostId,
-        verificationStatus: status,
-        totalListingsFound: listingsSnap.size + activitiesSnap.size,
-        publishedCount,
-        draftIncompleteCount
+        status,
+        adminNotes,
+        user,
+        adminDb,
+        ipAddress,
       });
+      res.status(result.statusCode).json(result.body);
     } catch (err: any) {
       console.error("[API] Host verification approval error:", err);
       res.status(500).json({ success: false, error: err.message || "Failed to approve host verification." });
@@ -1188,6 +883,22 @@ async function startServer() {
     }
   });
 
+  app.delete("/api/listings/:id", async (req, res) => {
+    try {
+      const user = await authenticateRequest(req);
+      const adminDb = getPrivilegedFirestore();
+      const result = await handleListingDelete({
+        listingId: req.params.id,
+        user,
+        adminDb,
+      });
+      res.status(result.statusCode).json(result.body);
+    } catch (err: any) {
+      console.error("[API] delete listing error:", err);
+      res.status(500).json({ success: false, error: err.message || "Failed to delete listing." });
+    }
+  });
+
   app.post("/api/activities", async (req, res) => {
     try {
       const user = await authenticateRequest(req);
@@ -1218,6 +929,22 @@ async function startServer() {
     } catch (err: any) {
       console.error("[API] update activity/trip error:", err);
       res.status(500).json({ success: false, error: err.message || "Failed to update experience." });
+    }
+  });
+
+  app.delete("/api/activities/:id", async (req, res) => {
+    try {
+      const user = await authenticateRequest(req);
+      const adminDb = getPrivilegedFirestore();
+      const result = await handleActivityTripDelete({
+        activityId: req.params.id,
+        user,
+        adminDb,
+      });
+      res.status(result.statusCode).json(result.body);
+    } catch (err: any) {
+      console.error("[API] delete activity/trip error:", err);
+      res.status(500).json({ success: false, error: err.message || "Failed to delete experience." });
     }
   });
 
@@ -1266,6 +993,115 @@ async function startServer() {
       res.status(500).json({
         success: false,
         error: err.message || "Failed to load partner financial overview.",
+      });
+    }
+  });
+
+  /**
+   * GET /api/partner/notifications
+   * Retrieves server-generated confirmed booking notifications scoped strictly to the authenticated partner.
+   */
+  app.get("/api/partner/notifications", async (req, res) => {
+    try {
+      const user = await authenticateRequest(req);
+      if (!user) {
+        res.status(401).json({ success: false, error: "Authentication required." });
+        return;
+      }
+
+      const requestedHostId = typeof req.query.hostId === "string" ? req.query.hostId.trim() : "";
+      if (requestedHostId && requestedHostId !== user.uid && !isUserAdmin(user)) {
+        res.status(403).json({
+          success: false,
+          error: "Access denied: Cannot inspect another host's notifications.",
+        });
+        return;
+      }
+
+      const targetHostId = requestedHostId || user.uid;
+      const adminDb = getPrivilegedFirestore();
+      const snap = await adminDb
+        .collection("host_notifications")
+        .where("hostId", "==", targetHostId)
+        .get();
+
+      const notifications: any[] = [];
+      snap.forEach((docSnap: any) => {
+        notifications.push({ id: docSnap.id, ...docSnap.data() });
+      });
+
+      notifications.sort(
+        (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+      );
+      const sliced = notifications.slice(0, 50);
+      const unreadCount = sliced.filter((n) => !n.read).length;
+
+      res.status(200).json({
+        success: true,
+        notifications: sliced,
+        unreadCount,
+      });
+    } catch (err: any) {
+      console.error("[API] /api/partner/notifications error:", err);
+      res.status(500).json({
+        success: false,
+        error: err.message || "Failed to load partner notifications.",
+      });
+    }
+  });
+
+  /**
+   * POST /api/partner/notifications/:notificationId/read
+   * Marks a partner booking notification as read after strict ownership validation.
+   */
+  app.post("/api/partner/notifications/:notificationId/read", async (req, res) => {
+    try {
+      const user = await authenticateRequest(req);
+      if (!user) {
+        res.status(401).json({ success: false, error: "Authentication required." });
+        return;
+      }
+
+      const { notificationId } = req.params;
+      if (!notificationId) {
+        res.status(400).json({ success: false, error: "notificationId is required." });
+        return;
+      }
+
+      const adminDb = getPrivilegedFirestore();
+      const notifRef = adminDb.collection("host_notifications").doc(notificationId);
+      const notifSnap = await notifRef.get();
+      if (!notifSnap.exists) {
+        res.status(404).json({ success: false, error: "Notification not found." });
+        return;
+      }
+
+      const notifData = notifSnap.data()!;
+      if (notifData.hostId !== user.uid && !isUserAdmin(user)) {
+        res.status(403).json({
+          success: false,
+          error: "Access denied: You do not own this notification.",
+        });
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      await notifRef.update({
+        read: true,
+        readAt: nowIso,
+        updatedAt: nowIso,
+      });
+
+      res.status(200).json({
+        success: true,
+        notificationId,
+        read: true,
+      });
+    } catch (err: any) {
+      console.error("[API] /api/partner/notifications/:notificationId/read error:", err);
+      res.status(500).json({
+        success: false,
+        error: err.message || "Failed to mark notification as read.",
       });
     }
   });
@@ -1834,8 +1670,12 @@ async function startServer() {
           ...(booking.bedAndBreakfastGuestBasis ? { bedAndBreakfastGuestBasis: booking.bedAndBreakfastGuestBasis } : {}),
           ...(Number(booking.bedAndBreakfastEligibleGuests || 0) > 0 ? { bedAndBreakfastEligibleGuests: Number(booking.bedAndBreakfastEligibleGuests) } : {}),
           ...(Number(booking.bedAndBreakfastFee || 0) > 0 ? { bedAndBreakfastFee: Number(booking.bedAndBreakfastFee) } : {}),
+          ...(booking.baseRateTotal !== undefined ? { baseRateTotal: Number(booking.baseRateTotal) } : {}),
+          ...(Number(booking.pickupFee || 0) > 0 ? { pickupFee: Number(booking.pickupFee) } : {}),
+          ...(Number(booking.singleSupplementFee || 0) > 0 ? { singleSupplementFee: Number(booking.singleSupplementFee) } : {}),
           ...(Number(booking.partnerServiceFee || 0) > 0 ? { partnerServiceFee: Number(booking.partnerServiceFee) } : {}),
           ...(booking.partnerServiceFeeBasis ? { partnerServiceFeeBasis: booking.partnerServiceFeeBasis } : {}),
+          ...(booking.isNonRefundable !== undefined ? { isNonRefundable: Boolean(booking.isNonRefundable) } : {}),
           totalGuests: booking.totalGuests || ((booking.adults || 1) + (booking.children || 0)),
           adults: booking.adults || 1,
           children: booking.children || 0,

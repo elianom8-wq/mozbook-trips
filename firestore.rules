@@ -90,7 +90,7 @@ service cloud.firestore {
     }
 
     function isValidIsoDateString(d) {
-      return d is string && d.matches('^\\d{4}-\\d{2}-\\d{2}$');
+      return d is string && d.matches('^\\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01])$');
     }
 
     function isValidPromotionObject(offer, regularPrice) {
@@ -216,42 +216,20 @@ service cloud.firestore {
     match /listings/{listingId} {
       allow read: if (resource.data.status == 'published') ||
         (isAuthenticated() && (resource.data.hostId == request.auth.uid || isAdmin()));
-      allow create: if isAuthenticated() &&
-        !isShowcaseListingId(listingId) &&
-        isValidListing(request.resource.data) &&
-        (request.resource.data.status != 'published' || isVerifiedHost(request.auth.uid));
-      allow update: if isAuthenticated() &&
-        resource.data.hostId == request.auth.uid &&
-        request.resource.data.hostId == resource.data.hostId &&
-        isValidListing(request.resource.data) &&
-        (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['isHostVerified'])) &&
-        (request.resource.data.status != 'published' || resource.data.status == 'published' || isVerifiedHost(request.auth.uid));
-      allow delete: if isAuthenticated() &&
-        resource.data.hostId == request.auth.uid;
+      // Direct client writes blocked: all listing mutations & deletions must route
+      // through authenticated backend API endpoints (/api/listings, /api/admin/listings).
+      allow create: if false;
+      allow update: if false;
+      allow delete: if false;
     }
 
     // Special Offers & Seasonal Pricing
     match /special_offers/{offerId} {
       allow read: if true; // Publicly readable for active deals
-      allow create: if isAuthenticated() &&
-        request.resource.data.hostId == request.auth.uid &&
-        request.resource.data.listingId is string &&
-        exists(/databases/$(database)/documents/listings/$(request.resource.data.listingId)) &&
-        get(/databases/$(database)/documents/listings/$(request.resource.data.listingId)).data.hostId == request.auth.uid &&
-        isValidPromotionObject(
-          request.resource.data,
-          get(/databases/$(database)/documents/listings/$(request.resource.data.listingId)).data.price
-        );
-      allow update: if isAuthenticated() &&
-        resource.data.hostId == request.auth.uid &&
-        request.resource.data.hostId == resource.data.hostId &&
-        request.resource.data.listingId == resource.data.listingId &&
-        isValidPromotionObject(
-          request.resource.data,
-          get(/databases/$(database)/documents/listings/$(request.resource.data.listingId)).data.price
-        );
-      allow delete: if isAuthenticated() &&
-        resource.data.hostId == request.auth.uid;
+      // Direct client writes blocked: synchronized server-side via /api/listings/:id/special-offer & Admin SDK.
+      allow create: if false;
+      allow update: if false;
+      allow delete: if false;
     }
 
     // Community Places Rules (Crowdsourced nearby spots)
@@ -331,30 +309,11 @@ service cloud.firestore {
           request.auth.token.email == 'admin@mozbook.mz'
         )
       );
-      allow create: if isAuthenticated() &&
-        !isShowcaseListingId(activityId) &&
-        request.resource.data.hostId == request.auth.uid &&
-        isValidOptionalFee(request.resource.data, 'partnerServiceFee') &&
-        isValidOptionalPartnerServiceFeeBasis(request.resource.data) &&
-        isValidActivityPromotion(request.resource.data) &&
-        hasNoInternalFinancialFields(request.resource.data) &&
-        (request.resource.data.status != 'published' || isVerifiedHost(request.auth.uid) || isAdmin());
-      allow update: if isAuthenticated() && (
-        isAdmin() ||
-        request.auth.token.email == 'admin@mozbook.mz' ||
-        (resource.data.hostId == request.auth.uid && 
-         request.resource.data.hostId == request.auth.uid &&
-         isValidOptionalFee(request.resource.data, 'partnerServiceFee') &&
-         isValidOptionalPartnerServiceFeeBasis(request.resource.data) &&
-         isValidActivityPromotion(request.resource.data) &&
-         hasNoInternalFinancialFields(request.resource.data) &&
-         (request.resource.data.status != 'published' || resource.data.status == 'published' || isVerifiedHost(request.auth.uid) || isAdmin()))
-      );
-      allow delete: if isAuthenticated() && (
-        resource.data.hostId == request.auth.uid || 
-        isAdmin() ||
-        request.auth.token.email == 'admin@mozbook.mz'
-      );
+      // Direct client writes blocked: all activities, trips, transport & DMC package mutations
+      // must route through authenticated backend API endpoints (/api/activities, /api/activities/:id).
+      allow create: if false;
+      allow update: if false;
+      allow delete: if false;
     }
 
     // Activity & Trip Customer Bookings Rules
@@ -445,27 +404,36 @@ service cloud.firestore {
              data.destination is string && data.destination.size() > 0 && data.destination.size() <= 150 &&
              isValidIsoDateString(data.startDate) &&
              isValidIsoDateString(data.endDate) &&
-             data.endDate >= data.startDate;
+             data.endDate >= data.startDate &&
+             (!('membersCount' in data) || (data.membersCount is number && data.membersCount >= 1 && data.membersCount <= 500)) &&
+             (!('status' in data) || data.status in ['upcoming', 'active', 'completed']);
     }
 
     // Travel Companion / Group Bookings Rules
     match /travel_groups/{groupId} {
       allow read: if true;
       allow create: if isAuthenticated() &&
+                       !isShowcaseListingId(groupId) &&
                        request.resource.data.ownerId == request.auth.uid &&
+                       (!('membersCount' in request.resource.data) || request.resource.data.membersCount == 1) &&
                        isValidTravelGroup(request.resource.data);
-      allow update: if isAuthenticated() && (
+      allow update: if isAuthenticated() && !isShowcaseListingId(groupId) && (
         isAdmin() ||
         (
           resource.data.ownerId == request.auth.uid &&
           request.resource.data.ownerId == resource.data.ownerId &&
+          (!('createdAt' in resource.data) || request.resource.data.createdAt == resource.data.createdAt) &&
           isValidTravelGroup(request.resource.data)
         ) ||
         (
-          request.resource.data.ownerId == resource.data.ownerId &&
           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['membersCount', 'updatedAt']) &&
           request.resource.data.membersCount is number &&
-          request.resource.data.membersCount >= 1
+          request.resource.data.membersCount >= 1 &&
+          request.resource.data.membersCount <= 500 &&
+          (!('membersCount' in resource.data) || (
+            request.resource.data.membersCount >= resource.data.membersCount - 1 &&
+            request.resource.data.membersCount <= resource.data.membersCount + 1
+          ))
         )
       );
       allow delete: if isAuthenticated() && (resource.data.ownerId == request.auth.uid || isAdmin());
@@ -661,6 +629,25 @@ service cloud.firestore {
         );
         allow delete: if false;
       }
+    }
+
+    // ===============================================================
+    // Host Booking Notifications (Authoritative Webhook Generated)
+    // ===============================================================
+    match /host_notifications/{notificationId} {
+      allow read: if isAuthenticated() && (
+        resource.data.hostId == request.auth.uid || isAdmin()
+      );
+      allow create: if false;
+      allow update: if isAuthenticated() && (
+        resource.data.hostId == request.auth.uid &&
+        request.resource.data.hostId == resource.data.hostId &&
+        request.resource.data.bookingId == resource.data.bookingId &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read', 'readAt', 'updatedAt']) &&
+        request.resource.data.read is bool &&
+        request.resource.data.read == true
+      );
+      allow delete: if false;
     }
   }
 }

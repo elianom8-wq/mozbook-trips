@@ -1873,6 +1873,42 @@
         "senderId",
         "text"
       ]
+    },
+    "HostNotification": {
+      "title": "HostNotification",
+      "description": "Server-generated notification alerting a partner/host when a guest payment settles and a booking is confirmed.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "hostId": { "type": "string" },
+        "bookingId": { "type": "string" },
+        "bookingRef": { "type": "string" },
+        "bookingCategory": { "type": "string", "enum": ["stay", "activity", "trip"] },
+        "paymentId": { "type": "string" },
+        "type": { "type": "string", "enum": ["booking_confirmed"] },
+        "title": { "type": "string" },
+        "message": { "type": "string" },
+        "guestName": { "type": "string" },
+        "offeringTitle": { "type": "string" },
+        "startDate": { "type": "string" },
+        "endDate": { "type": "string" },
+        "amountMzn": { "type": "number" },
+        "partnerShareMzn": { "type": "number" },
+        "commissionMzn": { "type": "number" },
+        "currency": { "type": "string", "enum": ["MZN"] },
+        "read": { "type": "boolean" },
+        "readAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "hostId",
+        "bookingId",
+        "bookingRef",
+        "type",
+        "title",
+        "read"
+      ]
     }
   },
   "firestore": {
@@ -1959,6 +1995,10 @@
     "/conversations/{conversationId}/messages/{messageId}": {
       "schema": "Message",
       "description": "Subcollection of real-time messages within a conversation."
+    },
+    "/host_notifications/{notificationId}": {
+      "schema": "HostNotification",
+      "description": "Server-generated booking confirmation alerts scoped to the owning partner/host."
     }
   }
 }

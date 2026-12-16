@@ -221,7 +221,15 @@ export default function BookingStatusPage() {
     cleaningFee: bookingStatusData.cleaningFee,
     serviceFee: bookingStatusData.serviceFee,
     bedAndBreakfastPerNight: bookingStatusData.bedAndBreakfastPerNight,
+    bedAndBreakfastGuestBasis: bookingStatusData.bedAndBreakfastGuestBasis,
+    bedAndBreakfastEligibleGuests: bookingStatusData.bedAndBreakfastEligibleGuests,
     bedAndBreakfastFee: bookingStatusData.bedAndBreakfastFee,
+    baseRateTotal: bookingStatusData.baseRateTotal,
+    pickupFee: bookingStatusData.pickupFee,
+    singleSupplementFee: bookingStatusData.singleSupplementFee,
+    partnerServiceFee: bookingStatusData.partnerServiceFee,
+    partnerServiceFeeBasis: bookingStatusData.partnerServiceFeeBasis,
+    isNonRefundable: bookingStatusData.isNonRefundable,
     totalGuests: bookingStatusData.totalGuests,
     adults: bookingStatusData.adults || 1,
     children: bookingStatusData.children || 0,
@@ -479,7 +487,11 @@ export default function BookingStatusPage() {
           <div className="bg-gray-50 rounded-2xl p-4 space-y-2.5 text-xs">
             {((bookingStatusData.cleaningFee ?? 0) > 0 ||
               (bookingStatusData.serviceFee ?? 0) > 0 ||
-              (bookingStatusData.bedAndBreakfastFee ?? 0) > 0) && (
+              (bookingStatusData.bedAndBreakfastFee ?? 0) > 0 ||
+              (bookingStatusData.pickupFee ?? 0) > 0 ||
+              (bookingStatusData.singleSupplementFee ?? 0) > 0 ||
+              (bookingStatusData.partnerServiceFee ?? 0) > 0 ||
+              (bookingStatusData.baseRateTotal ?? 0) > 0) && (
               <div className="space-y-1 pb-2.5 border-b border-gray-200/80 text-gray-600">
                 {(bookingStatusData.nightlyRate ?? 0) > 0 && (bookingStatusData.nights ?? 0) > 0 && (
                   <div className="flex justify-between">
@@ -488,6 +500,30 @@ export default function BookingStatusPage() {
                     </span>
                     <span className="font-semibold text-gray-900">
                       {bookingStatusData.currency} {((bookingStatusData.nightlyRate ?? 0) * (bookingStatusData.nights ?? 0)).toLocaleString()}
+                    </span>
+                  </div>
+                )}
+                {(bookingStatusData.baseRateTotal ?? 0) > 0 && (
+                  <div className="flex justify-between">
+                    <span>Base fare / package rate</span>
+                    <span className="font-semibold text-gray-900">
+                      {bookingStatusData.currency} {(bookingStatusData.baseRateTotal ?? 0).toLocaleString()}
+                    </span>
+                  </div>
+                )}
+                {(bookingStatusData.pickupFee ?? 0) > 0 && (
+                  <div className="flex justify-between">
+                    <span>Hotel pickup add-on</span>
+                    <span className="font-semibold text-gray-900">
+                      {bookingStatusData.currency} {(bookingStatusData.pickupFee ?? 0).toLocaleString()}
+                    </span>
+                  </div>
+                )}
+                {(bookingStatusData.singleSupplementFee ?? 0) > 0 && (
+                  <div className="flex justify-between">
+                    <span>Single room supplement</span>
+                    <span className="font-semibold text-gray-900">
+                      {bookingStatusData.currency} {(bookingStatusData.singleSupplementFee ?? 0).toLocaleString()}
                     </span>
                   </div>
                 )}
@@ -512,6 +548,14 @@ export default function BookingStatusPage() {
                     <span>Bed & breakfast</span>
                     <span className="font-semibold text-gray-900">
                       {bookingStatusData.currency} {(bookingStatusData.bedAndBreakfastFee ?? 0).toLocaleString()}
+                    </span>
+                  </div>
+                )}
+                {(bookingStatusData.partnerServiceFee ?? 0) > 0 && (
+                  <div className="flex justify-between">
+                    <span>Partner service fee</span>
+                    <span className="font-semibold text-gray-900">
+                      {bookingStatusData.currency} {(bookingStatusData.partnerServiceFee ?? 0).toLocaleString()}
                     </span>
                   </div>
                 )}

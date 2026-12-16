@@ -3,10 +3,8 @@ import {
   getDocs,
   getDoc,
   doc,
-  addDoc,
   setDoc,
   updateDoc,
-  deleteDoc,
   query,
   where,
   serverTimestamp,
@@ -21,13 +19,12 @@ import {
 } from '../types/activityTrip';
 import { calculateCommission } from '../config/platformCommission';
 import { OperatorInventoryDebit } from '../types/payment';
-import { checkHostVerificationStatus, sanitizeFirestorePayload } from './listingService';
+import { sanitizeFirestorePayload } from './listingService';
 import {
   stripInternalFinancialFields,
   validateHostFeeInput,
 } from '../utils/listingFees';
 import {
-  deactivatePromotionForBasePriceChange,
   validatePromotionDraft,
 } from '../utils/pricingEngine';
 import {
@@ -685,28 +682,52 @@ export async function getActivityTripById(id: string): Promise<ActivityTrip | nu
   return match || null;
 }
 
+function stripActivityJsonTimestamps<T extends Record<string, any>>(obj: T): T {
+  const clean: Record<string, any> = {};
+  for (const [key, value] of Object.entries(obj)) {
+    if (value === undefined) continue;
+    if (value && typeof value === 'object' && ('_methodName' in value || typeof (value as any).isEqual === 'function')) {
+      continue;
+    }
+    clean[key] = value;
+  }
+  return clean as T;
+}
+
 function resolveActivityBasePriceForPromo(data: Partial<ActivityTrip>): number {
-  if (data.pricingType === 'per_group') {
-    return Number(data.priceGroup || data.priceAdult || 0);
+  const anyData = data as Record<string, any>;
+  if (anyData.pricingType === 'per_group') {
+    return Number(anyData.priceGroup || anyData.price || anyData.priceAdult || 0);
   }
-  if (data.pricingType === 'per_booking') {
-    return Number(data.pricePerBooking || data.priceAdult || 0);
+  if (
+    anyData.pricingType === 'per_booking' ||
+    anyData.pricingType === 'per_day' ||
+    anyData.pricingType === 'per_vehicle' ||
+    anyData.pricingType === 'per_trip'
+  ) {
+    return Number(
+      anyData.pricePerBooking || anyData.price || anyData.priceAdult || anyData.pricePerPersonMzn || 0
+    );
   }
-  return Number(data.priceAdult || 0);
+  return Number(
+    anyData.priceAdult || anyData.pricePerPersonMzn || anyData.price || anyData.pricePerBooking || 0
+  );
 }
 
 /**
- * Create a new Activity or Trip with Authoritative Verification Enforcement & Backend Validation
- * - Validates enabled specialOffer and partnerServiceFee via canonical pricing rules
- * - Attempts authoritative POST /api/activities first (throwing immediately on 4xx rejection)
- * - Falls back to Firestore SDK only when network/server is unreachable (e.g. offline unit tests)
+ * Create a new Activity or Trip via authoritative POST /api/activities endpoint.
  */
 export async function createActivityTrip(
   data: Omit<ActivityTrip, 'id' | 'createdAt' | 'updatedAt'>
 ): Promise<ActivityTrip> {
   const currentUser = auth.currentUser;
-  if (!currentUser) {
+  if (!currentUser || typeof (currentUser as any).getIdToken !== 'function') {
     throw new Error('Authentication required: You must be logged in to create an experience.');
+  }
+
+  const idToken = await currentUser.getIdToken();
+  if (!idToken) {
+    throw new Error('Authentication required: Missing valid session token.');
   }
 
   if (Object.prototype.hasOwnProperty.call(data, 'partnerServiceFee')) {
@@ -726,88 +747,37 @@ export async function createActivityTrip(
     }
   }
 
-  if (typeof fetch !== 'undefined' && typeof (currentUser as any).getIdToken === 'function') {
-    try {
-      const idToken = await currentUser.getIdToken();
-      if (idToken) {
-        const res = await fetch('/api/activities', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Authorization': `Bearer ${idToken}`,
-          },
-          body: JSON.stringify(stripInternalFinancialFields(data)),
-        });
-
-        if (res.ok) {
-          const resJson = await res.json();
-          const created = resJson.activity as ActivityTrip;
-          const local = getLocalActivities();
-          saveLocalActivities([created, ...local.filter(i => i.id !== created.id)]);
-          return created;
-        }
-
-        if (res.status >= 400 && res.status < 500) {
-          const errJson = await res.json().catch(() => ({}));
-          const apiError = new Error(errJson.error || `Experience creation rejected (HTTP ${res.status})`);
-          (apiError as any).isClientRejection = true;
-          throw apiError;
-        }
-      }
-    } catch (apiErr: any) {
-      if (apiErr?.isClientRejection) {
-        throw apiErr;
-      }
-      // Network/offline unit test fallback continues below
-    }
-  }
-
-  const hostId = data.hostId || currentUser.uid;
-  const verifStatus = await checkHostVerificationStatus(hostId);
-  if (verifStatus.isSuspended) {
-    throw new Error('Host account is suspended. Cannot create or publish experiences.');
-  }
-
-  // Automatic publication policy:
-  // If host is verified: eligible listings can be automatically published
-  // If host is not verified (pending, unverified, rejected): status forced to 'pending' or 'draft'
-  let targetStatus: ActivityTripStatus = data.status || 'published';
-  if (targetStatus !== 'draft') {
-    targetStatus = verifStatus.isVerified ? (data.status || 'published') : 'pending';
-  }
-
-  const coll = collection(db, 'activities_trips');
-  const firestorePayload = sanitizeFirestorePayload(
-    stripInternalFinancialFields({
-      ...data,
-      hostId,
-      status: targetStatus,
-      isHostVerified: verifStatus.isVerified,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp()
-    })
+  const requestBody = sanitizeFirestorePayload(
+    stripActivityJsonTimestamps(
+      stripInternalFinancialFields({
+        ...data,
+        hostId: currentUser.uid,
+      })
+    )
   );
-  const docRef = await addDoc(coll, firestorePayload);
 
-  const now = new Date().toISOString();
-  const newRecord: ActivityTrip = {
-    ...data,
-    id: docRef.id,
-    hostId,
-    status: targetStatus,
-    createdAt: now,
-    updatedAt: now
-  };
+  const res = await fetch('/api/activities', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify(requestBody),
+  });
 
-  // Update local cache
+  const resJson = await res.json().catch(() => ({}));
+  if (!res.ok || !resJson?.success || !resJson?.activity) {
+    throw new Error(resJson?.error || `Experience creation rejected (HTTP ${res.status})`);
+  }
+
+  const created = resJson.activity as ActivityTrip;
   const local = getLocalActivities();
-  saveLocalActivities([newRecord, ...local.filter(i => i.id !== docRef.id)]);
-
-  return newRecord;
+  saveLocalActivities([created, ...local.filter(i => i.id !== created.id)]);
+  return created;
 }
 
 /**
- * Update an Activity or Trip with Authoritative Backend Validation
+ * Update an Activity or Trip via authoritative PATCH /api/activities/:id endpoint.
  */
 export async function updateActivityTrip(
   id: string,
@@ -820,6 +790,16 @@ export async function updateActivityTrip(
     throw new Error('Cannot update unsynced local draft in Firestore. Please submit a new listing.');
   }
 
+  const currentUser = auth.currentUser;
+  if (!currentUser || typeof (currentUser as any).getIdToken !== 'function') {
+    throw new Error('Authentication required: You must be logged in to update an experience.');
+  }
+
+  const idToken = await currentUser.getIdToken();
+  if (!idToken) {
+    throw new Error('Authentication required: Missing valid session token.');
+  }
+
   if (Object.prototype.hasOwnProperty.call(updates, 'partnerServiceFee')) {
     const feeCheck = validateHostFeeInput(updates.partnerServiceFee, 'Partner Service Fee');
     if (feeCheck.ok === false) {
@@ -827,19 +807,21 @@ export async function updateActivityTrip(
     }
   }
 
+  const anyUpdates = updates as Record<string, any>;
+  const hasBasePriceField =
+    anyUpdates.priceAdult !== undefined ||
+    anyUpdates.priceGroup !== undefined ||
+    anyUpdates.pricePerBooking !== undefined ||
+    anyUpdates.pricePerPersonMzn !== undefined ||
+    anyUpdates.price !== undefined;
+
   if (
     updates.specialOffer?.enabled &&
-    (updates.priceAdult !== undefined ||
-      updates.priceGroup !== undefined ||
-      updates.pricePerBooking !== undefined ||
-      updates.specialOffer.originalPrice !== undefined)
+    (hasBasePriceField || updates.specialOffer.originalPrice !== undefined)
   ) {
-    const approxBase =
-      updates.priceAdult !== undefined ||
-      updates.priceGroup !== undefined ||
-      updates.pricePerBooking !== undefined
-        ? resolveActivityBasePriceForPromo(updates)
-        : Number(updates.specialOffer.originalPrice);
+    const approxBase = hasBasePriceField
+      ? resolveActivityBasePriceForPromo(updates)
+      : Number(updates.specialOffer.originalPrice);
     const preCheck = validatePromotionDraft({
       regularPrice: approxBase,
       offer: updates.specialOffer,
@@ -849,101 +831,56 @@ export async function updateActivityTrip(
     }
   }
 
-  if (auth.currentUser && typeof fetch !== 'undefined' && typeof (auth.currentUser as any).getIdToken === 'function') {
-    try {
-      const idToken = await auth.currentUser.getIdToken();
-      if (idToken) {
-        const res = await fetch(`/api/activities/${id}`, {
-          method: 'PATCH',
-          headers: {
-            'Content-Type': 'application/json',
-            'Authorization': `Bearer ${idToken}`,
-          },
-          body: JSON.stringify(stripInternalFinancialFields(updates)),
-        });
-
-        if (res.ok) {
-          const resJson = await res.json();
-          const updatedRecord = resJson.activity as ActivityTrip;
-          const local = getLocalActivities();
-          saveLocalActivities([updatedRecord, ...local.filter(i => i.id !== id)]);
-          return updatedRecord;
-        }
-
-        if (res.status >= 400 && res.status < 500) {
-          const errJson = await res.json().catch(() => ({}));
-          const apiError = new Error(errJson.error || `Experience update rejected (HTTP ${res.status})`);
-          (apiError as any).isClientRejection = true;
-          throw apiError;
-        }
-      }
-    } catch (apiErr: any) {
-      if (apiErr?.isClientRejection) {
-        throw apiErr;
-      }
-      // Network/offline unit test fallback continues below
-    }
-  }
-
-  const now = new Date().toISOString();
-  const docRef = doc(db, 'activities_trips', id);
-  const existingSnap = await getDoc(docRef);
-  const existingData = existingSnap.exists() ? (existingSnap.data() as Partial<ActivityTrip>) : null;
-  const effectiveUpdates: Partial<ActivityTrip> = { ...updates };
-
-  if (existingData) {
-    const prevBase = resolveActivityBasePriceForPromo(existingData);
-    const nextBase = resolveActivityBasePriceForPromo({ ...existingData, ...effectiveUpdates });
-    if (Object.prototype.hasOwnProperty.call(effectiveUpdates, 'specialOffer')) {
-      if (effectiveUpdates.specialOffer?.enabled) {
-        const check = validatePromotionDraft({
-          regularPrice: nextBase,
-          offer: effectiveUpdates.specialOffer,
-        });
-        if (!check.valid) {
-          throw new Error(check.error || 'Invalid special offer configuration.');
-        }
-      }
-    } else if (prevBase !== nextBase && existingData.specialOffer?.enabled) {
-      effectiveUpdates.specialOffer = deactivatePromotionForBasePriceChange(
-        existingData.specialOffer,
-        prevBase,
-        nextBase
-      ) || undefined;
-    }
-  }
-
-  const sanitizedUpdates = sanitizeFirestorePayload(
-    stripInternalFinancialFields({
-      ...effectiveUpdates,
-      updatedAt: serverTimestamp()
-    })
+  const requestBody = sanitizeFirestorePayload(
+    stripActivityJsonTimestamps(stripInternalFinancialFields({ ...updates }))
   );
-  await updateDoc(docRef, sanitizedUpdates);
 
-  const local = getLocalActivities();
-  const idx = local.findIndex(i => i.id === id);
-  let updatedRecord: ActivityTrip;
-  if (idx >= 0) {
-    updatedRecord = { ...local[idx], ...effectiveUpdates, updatedAt: now };
-    local[idx] = updatedRecord;
-    saveLocalActivities(local);
-  } else {
-    updatedRecord = { id, updatedAt: now, ...effectiveUpdates } as ActivityTrip;
-    saveLocalActivities([updatedRecord, ...local]);
+  const res = await fetch(`/api/activities/${id}`, {
+    method: 'PATCH',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify(requestBody),
+  });
+
+  const resJson = await res.json().catch(() => ({}));
+  if (!res.ok || !resJson?.success || !resJson?.activity) {
+    throw new Error(resJson?.error || `Experience update rejected (HTTP ${res.status})`);
   }
 
+  const updatedRecord = resJson.activity as ActivityTrip;
+  const local = getLocalActivities();
+  saveLocalActivities([updatedRecord, ...local.filter(i => i.id !== id)]);
   return updatedRecord;
 }
 
 /**
- * Delete an Activity or Trip
+ * Delete an Activity or Trip via authoritative DELETE /api/activities/:id endpoint.
  */
 export async function deleteActivityTrip(id: string): Promise<boolean> {
   if (!id) return false;
+
   if (!id.startsWith('act_')) {
-    const docRef = doc(db, 'activities_trips', id);
-    await deleteDoc(docRef);
+    const currentUser = auth.currentUser;
+    if (!currentUser || typeof (currentUser as any).getIdToken !== 'function') {
+      throw new Error('Authentication required: You must be logged in to delete an experience.');
+    }
+    const idToken = await currentUser.getIdToken();
+    if (!idToken) {
+      throw new Error('Authentication required: Missing valid session token.');
+    }
+
+    const res = await fetch(`/api/activities/${id}`, {
+      method: 'DELETE',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+      },
+    });
+    const resJson = await res.json().catch(() => ({}));
+    if (!res.ok || !resJson?.success) {
+      throw new Error(resJson?.error || `Failed to delete experience (HTTP ${res.status}).`);
+    }
   }
 
   const local = getLocalActivities();

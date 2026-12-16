@@ -231,6 +231,7 @@ export default function AdminProperties() {
         return val.toDate().toLocaleString('en-GB', {
           dateStyle: 'medium',
           timeStyle: 'short',
+          timeZone: 'Africa/Maputo',
         });
       }
       const d = new Date(val);
@@ -238,6 +239,7 @@ export default function AdminProperties() {
         return d.toLocaleString('en-GB', {
           dateStyle: 'medium',
           timeStyle: 'short',
+          timeZone: 'Africa/Maputo',
         });
       }
       return '—';

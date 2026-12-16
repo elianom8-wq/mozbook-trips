@@ -219,6 +219,16 @@ export default function SpecialOffersSection({
 
   const offerStatus = dateStatusInfo.status;
 
+  const todayMaputoIso = getTodayInMaputoIso();
+  const offerStartDateMin =
+    offer?.startDate && offer.startDate < todayMaputoIso ? offer.startDate : todayMaputoIso;
+  const offerEndDateMin =
+    offer?.endDate && offer.endDate < todayMaputoIso
+      ? startDate
+      : startDate > todayMaputoIso
+      ? startDate
+      : todayMaputoIso;
+
   // Build candidate offer payload & run canonical draft validation
   const draftOfferPayload = useMemo<SpecialOffer | null>(() => {
     if (!hasConfiguredOffer) return null;
@@ -1017,6 +1027,7 @@ export default function SpecialOffersSection({
                 <input
                   type="date"
                   required
+                  min={offerStartDateMin}
                   value={startDate}
                   onChange={(e) => setStartDate(e.target.value)}
                   className={`w-full px-3 py-2 bg-white border rounded-lg text-sm font-medium focus:ring-2 focus:ring-[#009A60] focus:outline-none ${
@@ -1032,7 +1043,7 @@ export default function SpecialOffersSection({
                 <input
                   type="date"
                   required
-                  min={startDate}
+                  min={offerEndDateMin}
                   value={endDate}
                   onChange={(e) => setEndDate(e.target.value)}
                   className={`w-full px-3 py-2 bg-white border rounded-lg text-sm font-medium focus:ring-2 focus:ring-[#009A60] focus:outline-none ${

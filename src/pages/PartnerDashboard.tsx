@@ -38,7 +38,8 @@ import {
   QrCode,
   Sliders,
   AlertTriangle,
-  CalendarCheck
+  CalendarCheck,
+  Bell
 } from 'lucide-react';
 import { doc, updateDoc, collection, query, where, getDocs } from 'firebase/firestore';
 import { db } from '../firebase';
@@ -95,6 +96,23 @@ interface UnifiedClient {
   totalMzn: number;
   status: string;
   paymentStatus: string;
+}
+
+interface HostNotificationItem {
+  id: string;
+  bookingId: string;
+  bookingRef: string;
+  bookingCategory: string;
+  title: string;
+  message: string;
+  guestName?: string;
+  offeringTitle?: string;
+  startDate?: string;
+  endDate?: string;
+  amountMzn?: number;
+  partnerShareMzn?: number;
+  read: boolean;
+  createdAt: string;
 }
 
 export default function PartnerDashboard() {
@@ -205,12 +223,14 @@ export default function PartnerDashboard() {
   const [newBlockedDate, setNewBlockedDate] = useState('');
 
   // Search & Filters
-  const [bookingFilter, setBookingFilter] = useState<'all' | 'stays' | 'experiences' | 'transport' | 'pending' | 'confirmed' | 'completed'>('all');
+  const [bookingFilter, setBookingFilter] = useState<'all' | 'stays' | 'experiences' | 'transport' | 'pending' | 'confirmed' | 'completed' | 'cancelled'>('all');
   const [clientSearchQuery, setClientSearchQuery] = useState('');
   const [bookingSearchQuery, setBookingSearchQuery] = useState('');
   const [statusActionLoading, setStatusActionLoading] = useState<string | null>(null);
   const [actionSuccessMsg, setActionSuccessMsg] = useState<string | null>(null);
   const [actionErrorMsg, setActionErrorMsg] = useState<string | null>(null);
+  const [hostNotifications, setHostNotifications] = useState<HostNotificationItem[]>([]);
+  const [markingNotifId, setMarkingNotifId] = useState<string | null>(null);
 
   // Seasonal Offers Annual Review Modal State (FIX #6)
   const [seasonalReviewModal, setSeasonalReviewModal] = useState<{
@@ -338,7 +358,7 @@ export default function PartnerDashboard() {
           const p = d.data();
           if (p.isDisputed && p.disputeStatus !== 'resolved') {
             const amt = Number(p.amount || 0);
-            disputedPartnerShareMzn += Math.round(amt * 0.85);
+            disputedPartnerShareMzn += calculateCommission(amt).partnerShare;
           }
         });
       } catch (dErr) {
@@ -419,10 +439,53 @@ export default function PartnerDashboard() {
       } catch (dmcErr) {
         console.warn('Could not load DMC profile in partner dashboard:', dmcErr);
       }
+
+      // 10. Fetch Authoritative Host Booking Notifications
+      try {
+        const token = await user.getIdToken();
+        const notifRes = await fetch('/api/partner/notifications', {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (notifRes.ok) {
+          const notifPayload = await notifRes.json();
+          if (notifPayload?.success && Array.isArray(notifPayload.notifications)) {
+            setHostNotifications(notifPayload.notifications);
+          }
+        }
+      } catch (notifErr) {
+        console.warn('[PartnerDashboard] Could not load booking notifications:', notifErr);
+      }
     } catch (err) {
       console.error('Error loading partner dashboard data:', err);
     } finally {
       setLoading(false);
+    }
+  };
+
+  const unreadHostNotifications = useMemo(
+    () => hostNotifications.filter((n) => !n.read),
+    [hostNotifications]
+  );
+
+  const handleMarkNotificationRead = async (notificationId: string) => {
+    if (!user) return;
+    setMarkingNotifId(notificationId);
+    try {
+      const token = await user.getIdToken();
+      const res = await fetch(`/api/partner/notifications/${encodeURIComponent(notificationId)}/read`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) {
+        setHostNotifications((prev) =>
+          prev.map((n) => (n.id === notificationId ? { ...n, read: true } : n))
+        );
+      }
+    } catch (err) {
+      console.warn('Failed to mark notification as read:', err);
+    } finally {
+      setMarkingNotifId(null);
     }
   };
 
@@ -1145,6 +1208,48 @@ export default function PartnerDashboard() {
 
         </div>
 
+        {/* Unread Confirmed Booking Notifications Banner */}
+        {unreadHostNotifications.length > 0 && (
+          <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-4 space-y-2.5 shadow-2xs">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-emerald-900">
+                <Bell size={16} className="text-[#009A60]" />
+                <span className="text-xs font-black uppercase tracking-wider">
+                  {unreadHostNotifications.length} New Confirmed Paid {unreadHostNotifications.length === 1 ? 'Booking' : 'Bookings'}
+                </span>
+              </div>
+              <button
+                onClick={() => setActiveTab('bookings')}
+                className="text-xs font-bold text-[#009A60] hover:underline cursor-pointer"
+              >
+                View All Bookings →
+              </button>
+            </div>
+            <div className="space-y-2">
+              {unreadHostNotifications.slice(0, 3).map((notif) => (
+                <div
+                  key={notif.id}
+                  className="bg-white border border-emerald-100 rounded-xl px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                >
+                  <div className="space-y-0.5">
+                    <p className="text-xs font-bold text-gray-900">
+                      {notif.title} <span className="font-mono text-[10px] text-gray-500">({notif.bookingRef})</span>
+                    </p>
+                    <p className="text-[11px] text-gray-600">{notif.message}</p>
+                  </div>
+                  <button
+                    onClick={() => handleMarkNotificationRead(notif.id)}
+                    disabled={markingNotifId === notif.id}
+                    className="px-2.5 py-1 bg-emerald-100 hover:bg-emerald-200 text-emerald-900 text-[10px] font-bold rounded-lg cursor-pointer shrink-0 self-start sm:self-center"
+                  >
+                    {markingNotifId === notif.id ? 'Updating...' : 'Mark as read'}
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
         {/* Primary Dashboard Navigation Tabs */}
         <div className="bg-white rounded-2xl border border-gray-200 p-1.5 flex flex-wrap gap-1 shadow-2xs">
           <button
@@ -1250,6 +1355,11 @@ export default function PartnerDashboard() {
             }`}>
               {unifiedClients.length}
             </span>
+            {unreadHostNotifications.length > 0 && (
+              <span className="text-[10px] px-1.5 py-0.2 rounded-full font-black bg-[#009A60] text-white">
+                {unreadHostNotifications.length} new
+              </span>
+            )}
           </button>
 
           <button
@@ -2378,7 +2488,7 @@ export default function PartnerDashboard() {
 
             {/* Filter pills */}
             <div className="flex items-center gap-2 flex-wrap text-xs">
-              {(['all', 'stays', 'experiences', 'transport', 'pending', 'confirmed', 'completed'] as const).map(flt => (
+              {(['all', 'stays', 'experiences', 'transport', 'pending', 'confirmed', 'completed', 'cancelled'] as const).map(flt => (
                 <button
                   key={flt}
                   onClick={() => setBookingFilter(flt)}
@@ -2422,6 +2532,7 @@ export default function PartnerDashboard() {
                         if (bookingFilter === 'pending' && b.status !== 'pending') return false;
                         if (bookingFilter === 'confirmed' && b.status !== 'confirmed') return false;
                         if (bookingFilter === 'completed' && b.status !== 'completed') return false;
+                        if (bookingFilter === 'cancelled' && b.status !== 'cancelled') return false;
                         if (bookingSearchQuery.trim()) {
                           const q = bookingSearchQuery.toLowerCase();
                           return b.name.toLowerCase().includes(q) || b.bookingRef.toLowerCase().includes(q);
@@ -2450,8 +2561,8 @@ export default function PartnerDashboard() {
                           <td className="py-3.5 px-2 font-black text-gray-900 whitespace-nowrap">
                             MZN {booking.totalMzn.toLocaleString()}
                           </td>
-                          <td className="py-3.5 px-2">
-                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider ${
+                          <td className="py-3.5 px-2 space-y-1">
+                            <span className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider ${
                               booking.status === 'confirmed' || booking.status === 'completed'
                                 ? 'bg-emerald-100 text-[#008250]'
                                 : booking.status === 'cancelled'
@@ -2459,6 +2570,15 @@ export default function PartnerDashboard() {
                                 : 'bg-amber-100 text-amber-800'
                             }`}>
                               {booking.status}
+                            </span>
+                            <span className={`block w-fit px-2 py-0.5 rounded-full text-[9px] font-bold uppercase tracking-wider ${
+                              booking.paymentStatus === 'paid'
+                                ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                                : booking.paymentStatus === 'failed' || booking.paymentStatus === 'refunded'
+                                ? 'bg-red-50 text-red-700 border border-red-200'
+                                : 'bg-gray-100 text-gray-600'
+                            }`}>
+                              Pay: {booking.paymentStatus || 'unpaid'}
                             </span>
                           </td>
                           <td className="py-3.5 px-2 text-right">

@@ -3,17 +3,13 @@ import {
   getDocs,
   getDoc,
   doc,
-  addDoc,
-  updateDoc,
-  deleteDoc,
   query,
   where,
-  serverTimestamp,
   orderBy
 } from 'firebase/firestore';
 import { db, auth } from '../firebase';
 import { TransportOffering } from '../types/transport';
-import { checkHostVerificationStatus, sanitizeFirestorePayload } from './listingService';
+import { sanitizeFirestorePayload } from './listingService';
 import {
   stripInternalFinancialFields,
   TRANSPORT_SERVICE_FEE_BASES,
@@ -305,14 +301,31 @@ export async function getHostTransportServices(hostId: string): Promise<Transpor
 }
 
 /**
- * Deletes a Transport service.
+ * Deletes a Transport service via authoritative DELETE /api/activities/:id endpoint.
  */
 export async function deleteTransportService(id: string): Promise<boolean> {
-  try {
-    const docRef = doc(db, COLLECTION, id);
-    await deleteDoc(docRef);
-  } catch (err) {
-    console.warn('Firestore deleteDoc transport failed:', err);
+  if (!id) return false;
+
+  if (!id.startsWith('tr_')) {
+    const currentUser = auth.currentUser;
+    if (!currentUser || typeof (currentUser as any).getIdToken !== 'function') {
+      throw new Error('Authentication required: You must be logged in to delete a transport service.');
+    }
+    const idToken = await currentUser.getIdToken();
+    if (!idToken) {
+      throw new Error('Authentication required: Missing valid session token.');
+    }
+
+    const res = await fetch(`/api/activities/${id}`, {
+      method: 'DELETE',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+      },
+    });
+    const resJson = await res.json().catch(() => ({}));
+    if (!res.ok || !resJson?.success) {
+      throw new Error(resJson?.error || `Failed to delete transport service (HTTP ${res.status}).`);
+    }
   }
 
   const local = getLocalTransports();

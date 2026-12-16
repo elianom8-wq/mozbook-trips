@@ -6,7 +6,6 @@ import {
   addDoc,
   setDoc,
   updateDoc,
-  deleteDoc,
   query,
   where,
   serverTimestamp,
@@ -23,7 +22,7 @@ import {
   DmcDocumentRecord
 } from '../types/dmc';
 import { calculateCommission, MOZBOOK_COMMISSION_PERCENT, PARTNER_SHARE_PERCENT } from '../config/platformCommission';
-import { sanitizeFirestorePayload, checkHostVerificationStatus } from './listingService';
+import { sanitizeFirestorePayload } from './listingService';
 import { stripInternalFinancialFields, validateHostFeeInput, validatePartnerServiceFeeBasis, DMC_PACKAGE_SERVICE_FEE_BASES } from '../utils/listingFees';
 import { getTodayInMaputoIso, isStrictlyIsoDate, parseIsoDateToUtcMs } from '../utils/minimumStay';
 import { validatePromotionDraft } from '../utils/pricingEngine';
@@ -751,23 +750,37 @@ export async function getTravelPackageById(packageId: string): Promise<TravelPac
 }
 
 /**
- * Deletes or archives a travel package.
+ * Deletes a travel package via authoritative DELETE /api/activities/:id endpoint.
  */
 export async function deleteTravelPackage(packageId: string): Promise<boolean> {
+  if (!packageId) return false;
+
+  if (!packageId.startsWith('pkg_')) {
+    const currentUser = auth.currentUser;
+    if (!currentUser || typeof (currentUser as any).getIdToken !== 'function') {
+      throw new Error('Authentication required: You must be logged in to delete a travel package.');
+    }
+    const idToken = await currentUser.getIdToken();
+    if (!idToken) {
+      throw new Error('Authentication required: Missing valid session token.');
+    }
+
+    const res = await fetch(`/api/activities/${packageId}`, {
+      method: 'DELETE',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+      },
+    });
+    const resJson = await res.json().catch(() => ({}));
+    if (!res.ok || !resJson?.success) {
+      throw new Error(resJson?.error || `Failed to delete travel package (HTTP ${res.status}).`);
+    }
+  }
+
   const localList = getLocalItems<TravelPackage>(STORAGE_KEY_PACKAGES);
   const updated = localList.filter(p => p.id !== packageId);
   saveLocalItems(STORAGE_KEY_PACKAGES, updated);
-
-  try {
-    if (packageId && !packageId.startsWith('pkg_')) {
-      const docRef = doc(db, PACKAGES_COLLECTION, packageId);
-      await deleteDoc(docRef);
-    }
-    return true;
-  } catch (err) {
-    console.warn('Firestore delete for package failed:', err);
-    return true;
-  }
+  return true;
 }
 
 // -------------------------------------------------------------

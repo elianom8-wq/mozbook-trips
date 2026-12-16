@@ -59,8 +59,12 @@ export interface AuthoritativeBookingStatusResponse {
     bedAndBreakfastGuestBasis?: BedAndBreakfastGuestBasis;
     bedAndBreakfastEligibleGuests?: number;
     bedAndBreakfastFee?: number;
+    baseRateTotal?: number;
+    pickupFee?: number;
+    singleSupplementFee?: number;
     partnerServiceFee?: number;
     partnerServiceFeeBasis?: PartnerServiceFeeBasis;
+    isNonRefundable?: boolean;
     totalGuests: number;
     adults?: number;
     children?: number;

@@ -62,6 +62,7 @@ describe('MozBookings — Partner Navigation & Authentication Cleanup', () => {
   const hostVerifyContent = readSrc('src/pages/HostVerificationPage.tsx');
   const adminVerificationsContent = readSrc('src/pages/AdminVerifications.tsx');
   const listingServiceContent = readSrc('src/services/listingService.ts');
+  const listingAuthorizationContent = readSrc('src/server/listingAuthorization.ts');
 
   beforeEach(() => {
     mockSessionStorage.clear();
@@ -200,8 +201,8 @@ describe('MozBookings — Partner Navigation & Authentication Cleanup', () => {
       expect(appContent).toContain('path="/admin/verifications"');
       expect(adminVerificationsContent).toContain('export default function AdminVerifications()');
       expect(listingServiceContent).toContain('evaluateListingAutoPublishEligibility');
-      expect(listingServiceContent).toContain("updates.status = 'published'");
-      expect(listingServiceContent).toContain("currentStatus === 'pending_verification'");
+      expect(listingAuthorizationContent).toContain("updates.status = 'published'");
+      expect(listingAuthorizationContent).toContain("currentStatus === 'pending_verification'");
     });
   });
 });

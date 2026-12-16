@@ -23,6 +23,7 @@ import { getUserStayBookings } from '../services/bookingService';
 import { Booking } from '../types/booking';
 import { ActivityBooking } from '../types/activityTrip';
 import CheckoutSummaryModal, { CheckoutModalBooking } from '../components/CheckoutSummaryModal';
+import { BedAndBreakfastGuestBasis, PartnerServiceFeeBasis } from '../utils/listingFees';
 
 type FilterTab = 'all' | 'stays' | 'activities';
 
@@ -39,6 +40,18 @@ interface UnifiedBookingItem {
   startDate: string;
   endDate: string;
   nights?: number;
+  nightlyRate?: number;
+  cleaningFee?: number;
+  serviceFee?: number;
+  bedAndBreakfastPerNight?: number;
+  bedAndBreakfastGuestBasis?: BedAndBreakfastGuestBasis;
+  bedAndBreakfastEligibleGuests?: number;
+  bedAndBreakfastFee?: number;
+  baseRateTotal?: number;
+  pickupFee?: number;
+  singleSupplementFee?: number;
+  partnerServiceFee?: number;
+  partnerServiceFeeBasis?: PartnerServiceFeeBasis;
   totalGuests: number;
   adults: number;
   children?: number;
@@ -53,6 +66,7 @@ interface UnifiedBookingItem {
   weatherStatus?: string;
   cancellationReason?: string;
   rescheduledFromDate?: string;
+  isNonRefundable?: boolean;
 }
 
 export default function MyBookings() {
@@ -90,6 +104,13 @@ export default function MyBookings() {
               startDate: s.checkInDate || s.startDate,
               endDate: s.checkOutDate || s.endDate,
               nights: s.nights || 1,
+              nightlyRate: s.nightlyRate,
+              cleaningFee: s.cleaningFee,
+              serviceFee: s.serviceFee,
+              bedAndBreakfastPerNight: s.bedAndBreakfastPerNight,
+              bedAndBreakfastGuestBasis: s.bedAndBreakfastGuestBasis,
+              bedAndBreakfastEligibleGuests: s.bedAndBreakfastEligibleGuests,
+              bedAndBreakfastFee: s.bedAndBreakfastFee,
               totalGuests: s.totalGuests || (s.adults + (s.children || 0)),
               adults: s.adults || 1,
               children: s.children || 0,
@@ -99,7 +120,8 @@ export default function MyBookings() {
               paymentStatus: s.paymentStatus || 'unpaid',
               fulfillmentStatus: s.fulfillmentStatus || 'unfulfilled',
               createdAt: s.createdAt,
-              travelGroupId: s.travelGroupId
+              travelGroupId: s.travelGroupId,
+              isNonRefundable: s.cancellationSnapshot?.tierId === 'non_refundable',
             });
           });
         } catch (stayErr) {
@@ -126,6 +148,11 @@ export default function MyBookings() {
               startDate: a.date,
               endDate: a.date,
               nights: 1,
+              baseRateTotal: a.baseRateTotal,
+              pickupFee: a.pickupFee,
+              singleSupplementFee: a.singleSupplementFee,
+              partnerServiceFee: a.partnerServiceFee,
+              partnerServiceFeeBasis: a.partnerServiceFeeBasis,
               totalGuests: a.totalGuests || 1,
               adults: a.adults || 1,
               children: a.children || 0,
@@ -139,7 +166,8 @@ export default function MyBookings() {
               isWeatherDependent: a.isWeatherDependent,
               weatherStatus: a.weatherStatus,
               cancellationReason: a.cancellationReason,
-              rescheduledFromDate: a.rescheduledFromDate
+              rescheduledFromDate: a.rescheduledFromDate,
+              isNonRefundable: a.cancellationSnapshot?.tierId === 'non_refundable',
             });
           });
         } catch (actErr) {
@@ -386,7 +414,7 @@ export default function MyBookings() {
                     </div>
 
                     <div className="flex items-center gap-2">
-                      {!isPaid && (
+                      {!isPaid && b.status !== 'cancelled' && b.paymentStatus !== 'refunded' && (
                         <button
                           type="button"
                           onClick={() => setSelectedForCheckout(b)}

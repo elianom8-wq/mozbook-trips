@@ -49,10 +49,6 @@ function createMockStorage() {
 const mockLocalStorage = createMockStorage();
 // @ts-ignore
 globalThis.localStorage = mockLocalStorage;
-// @ts-ignore
-globalThis.fetch = vi.fn(async () => {
-  throw new Error('Fetch offline in unit test; falling back to direct client batch');
-});
 
 // In-memory Firestore simulation state
 let mockUsersDoc: Record<string, any> = {};
@@ -60,6 +56,126 @@ let mockVerificationsDoc: Record<string, any> = {};
 let mockActivitiesTripsColl: Record<string, any> = {};
 let mockListingsColl: Record<string, any> = {};
 let mockFirestoreWriteShouldFail = false;
+let mockCurrentAuthUid = 'host_verified_1';
+
+function buildLifecycleTestAdminDb() {
+  const getStore = (cName: string): Record<string, any> => {
+    if (cName === 'activities_trips') return mockActivitiesTripsColl;
+    if (cName === 'listings') return mockListingsColl;
+    if (cName === 'users') return mockUsersDoc;
+    if (cName === 'verifications') return mockVerificationsDoc;
+    return {};
+  };
+
+  return {
+    collection: (cName: string) => ({
+      doc: (dId?: string) => {
+        const docId = dId || 'doc_' + Math.random().toString(36).substring(2, 9);
+        return {
+          id: docId,
+          get: async () => {
+            const data = getStore(cName)[docId];
+            return { exists: Boolean(data), data: () => data, id: docId };
+          },
+          set: async (val: any) => {
+            if (mockFirestoreWriteShouldFail) {
+              throw new Error('Firestore connection failure: gRPC UNAVAILABLE');
+            }
+            getStore(cName)[docId] = { ...val, id: docId };
+          },
+          update: async (updates: any) => {
+            if (mockFirestoreWriteShouldFail) {
+              throw new Error('Firestore update failure: UNAVAILABLE');
+            }
+            const store = getStore(cName);
+            store[docId] = { ...store[docId], ...updates };
+          },
+        };
+      },
+      where: (field: string, _op: string, value: any) => ({
+        where: () => ({
+          get: async () => ({ empty: true, size: 0, docs: [], forEach: () => {} }),
+        }),
+        get: async () => {
+          const store = getStore(cName);
+          const docs = Object.entries(store)
+            .filter(([, val]) => val?.[field] === value)
+            .map(([id, val]) => ({ id, data: () => val }));
+          return {
+            empty: docs.length === 0,
+            size: docs.length,
+            docs,
+            forEach: (fn: any) => docs.forEach(fn),
+          };
+        },
+      }),
+    }),
+    batch: () => {
+      const ops: Array<() => void> = [];
+      return {
+        update: (docRef: any, updates: any) => {
+          ops.push(() => {
+            if (docRef.id && mockListingsColl[docRef.id]) {
+              mockListingsColl[docRef.id] = { ...mockListingsColl[docRef.id], ...updates };
+            } else if (docRef.id && mockActivitiesTripsColl[docRef.id]) {
+              mockActivitiesTripsColl[docRef.id] = { ...mockActivitiesTripsColl[docRef.id], ...updates };
+            }
+          });
+        },
+        commit: async () => {
+          ops.forEach((op) => op());
+        },
+      };
+    },
+  };
+}
+
+// @ts-ignore
+globalThis.fetch = vi.fn(async (url: any, opts: any) => {
+  const urlStr = String(url);
+  const method = String(opts?.method || 'GET').toUpperCase();
+  const body = opts?.body ? JSON.parse(opts.body) : {};
+  const adminDb = buildLifecycleTestAdminDb();
+
+  if (urlStr === '/api/activities' && method === 'POST') {
+    const { handleActivityTripCreate } = await import('../../src/server/listingAuthorization');
+    try {
+      const result = await handleActivityTripCreate({
+        data: body,
+        user: { uid: mockCurrentAuthUid, email: `${mockCurrentAuthUid}@mozbook.mz` },
+        adminDb,
+      });
+      return {
+        ok: result.statusCode >= 200 && result.statusCode < 300,
+        status: result.statusCode,
+        json: async () => result.body,
+      } as any;
+    } catch (err: any) {
+      return {
+        ok: false,
+        status: 500,
+        json: async () => ({ success: false, error: err?.message || 'Internal error' }),
+      } as any;
+    }
+  }
+
+  if (urlStr === '/api/admin/hosts/sync-listings' && method === 'POST') {
+    const { handleAdminSyncHostListings } = await import('../../src/server/listingAuthorization');
+    const result = await handleAdminSyncHostListings({
+      hostId: body.hostId,
+      isHostVerified: body.isHostVerified,
+      user: { uid: 'master_admin_1', email: 'mozbookinfo@gmail.com', emailVerified: true },
+      adminDb,
+    });
+    return {
+      ok: result.statusCode >= 200 && result.statusCode < 300,
+      status: result.statusCode,
+      json: async () => result.body,
+    } as any;
+  }
+
+  return { ok: false, status: 404, json: async () => ({ success: false, error: 'Not found' }) } as any;
+});
 
 // Mock paymentService privileged admin DB
 vi.mock('../../src/server/paymentService', () => {
@@ -103,7 +219,9 @@ vi.mock('../../src/firebase', () => {
     db: { _isMock: true },
     auth: {
       currentUser: {
-        uid: 'host_verified_1',
+        get uid() {
+          return mockCurrentAuthUid;
+        },
         email: 'verified_host@mozbook.mz',
         getIdToken: vi.fn(async () => 'mock_jwt_token')
       }
@@ -214,6 +332,7 @@ describe('Backend-Authoritative Listing Persistence & Publication Lifecycle', ()
     mockActivitiesTripsColl = {};
     mockListingsColl = {};
     mockFirestoreWriteShouldFail = false;
+    mockCurrentAuthUid = 'host_verified_1';
     memoryExperienceSlots.clear();
     memoryStaySlots.clear();
     memoryBookings.clear();
@@ -278,6 +397,7 @@ describe('Backend-Authoritative Listing Persistence & Publication Lifecycle', ()
   // 3. Creation by unverified host sets status to pending
   it('3. Enforces pending status when listing is created by unverified or pending host', async () => {
     const unverifiedHostId = 'host_unverified_1';
+    mockCurrentAuthUid = unverifiedHostId;
     mockUsersDoc[unverifiedHostId] = {
       uid: unverifiedHostId,
       verificationStatus: 'pending'
@@ -309,6 +429,7 @@ describe('Backend-Authoritative Listing Persistence & Publication Lifecycle', ()
   // 4. Creation by verified host auto-publishes
   it('4. Automatically publishes listing created by approved, verified and unsuspended host', async () => {
     const verifiedHostId = 'host_verified_1';
+    mockCurrentAuthUid = verifiedHostId;
     mockUsersDoc[verifiedHostId] = {
       uid: verifiedHostId,
       verificationStatus: 'verified',
@@ -340,6 +461,7 @@ describe('Backend-Authoritative Listing Persistence & Publication Lifecycle', ()
   // 5. Creation by suspended host is rejected
   it('5. Rejects listing creation attempt by suspended host', async () => {
     const suspendedHostId = 'host_suspended_1';
+    mockCurrentAuthUid = suspendedHostId;
     mockUsersDoc[suspendedHostId] = {
       uid: suspendedHostId,
       verificationStatus: 'suspended',

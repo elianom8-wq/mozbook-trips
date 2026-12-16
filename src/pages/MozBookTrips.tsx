@@ -76,6 +76,7 @@ export default function MozBookTrips() {
   const [bookingTime, setBookingTime] = useState<string>('09:00');
   const [adults, setAdults] = useState<number>(2);
   const [children, setChildren] = useState<number>(0);
+  const [days, setDays] = useState<number>(1);
   const [includePickup, setIncludePickup] = useState<boolean>(false);
   const [pickupNotes, setPickupNotes] = useState<string>('');
   const [contactName, setContactName] = useState<string>('');
@@ -85,10 +86,11 @@ export default function MozBookTrips() {
   const [showCheckoutModal, setShowCheckoutModal] = useState(false);
   const [isBookingSubmitting, setIsBookingSubmitting] = useState(false);
   const [bookingError, setBookingError] = useState<string | null>(null);
-  const [capacityInfo, setCapacityInfo] = useState<{ maxCapacity: number; bookedCount: number; remainingCapacity: number }>({
+  const [capacityInfo, setCapacityInfo] = useState<{ maxCapacity: number; bookedCount: number; remainingCapacity: number; isDateBlocked?: boolean }>({
     maxCapacity: 12,
     bookedCount: 0,
-    remainingCapacity: 12
+    remainingCapacity: 12,
+    isDateBlocked: false
   });
 
   // Load published items from service
@@ -208,6 +210,7 @@ export default function MozBookTrips() {
     setBookingError(null);
     setAdults(2);
     setChildren(0);
+    setDays(1);
     setBookingTime(act.startTimes?.[0] || '09:00');
     setIncludePickup(act.pickup?.offered || false);
     setPickupNotes('');
@@ -250,11 +253,21 @@ export default function MozBookTrips() {
 
     const totalGuests = adults + children;
     
-    // Safety capacity check
-    if (capacityInfo.remainingCapacity > 0 && totalGuests > capacityInfo.remainingCapacity) {
-      setBookingError(`Sorry, only ${capacityInfo.remainingCapacity} spaces remain available for this date/time.`);
+    // Safety capacity & blocked date check
+    if (capacityInfo.isDateBlocked) {
+      setBookingError('This date has been blocked by the operator and is unavailable for booking.');
       return;
     }
+    if (capacityInfo.remainingCapacity <= 0 || totalGuests > capacityInfo.remainingCapacity) {
+      setBookingError(
+        capacityInfo.remainingCapacity <= 0
+          ? 'Sorry, no spaces remain available for this date/time.'
+          : `Sorry, only ${capacityInfo.remainingCapacity} spaces remain available for this date/time.`
+      );
+      return;
+    }
+
+    const selectedDays = bookingActivity.pricingType === 'per_day' ? Math.max(1, days) : undefined;
 
     setIsBookingSubmitting(true);
     try {
@@ -265,6 +278,7 @@ export default function MozBookTrips() {
         children,
         totalGuests,
         pickupRequested: includePickup && Boolean(bookingActivity.pickup?.offered),
+        days: selectedDays,
       });
 
       const newBooking = await createActivityBooking({
@@ -290,11 +304,12 @@ export default function MozBookTrips() {
         totalMzn: priceBreakdown.totalPayable,
         pickupRequested: includePickup && Boolean(bookingActivity.pickup?.offered),
         pickupNotes: pickupNotes.trim(),
+        ...(selectedDays !== undefined ? { days: selectedDays } : {}),
         status: 'pending',
         paymentStatus: 'unpaid',
         fulfillmentStatus: 'unfulfilled',
         travelGroupId: linkedGroupId || undefined
-      });
+      } as any);
 
       // If booked within a Travel Group context, also register the group booking link
       if (linkedGroupId) {
@@ -824,7 +839,14 @@ export default function MozBookTrips() {
             <div className="flex items-center justify-between mb-4 pb-3 border-b border-gray-100">
               <div>
                 <span className="text-[11px] font-bold uppercase tracking-wider text-[#009A60] block">
-                  Reserve Experience · {bookingActivity.type === 'trip' ? 'Trip / Tour' : 'Activity'}
+                  Reserve Experience ·{' '}
+                  {bookingActivity.type === 'trip'
+                    ? 'Trip / Tour'
+                    : bookingActivity.type === 'transport'
+                    ? 'Transport & Transfer'
+                    : bookingActivity.type === 'dmc_package'
+                    ? 'Travel Package'
+                    : 'Activity'}
                 </span>
                 <h3 className="text-lg font-bold text-gray-900">
                   {bookingActivity.title}
@@ -962,6 +984,24 @@ export default function MozBookTrips() {
                 </div>
               )}
 
+              {/* Duration in Days (if per_day) */}
+              {bookingActivity.pricingType === 'per_day' && (
+                <div>
+                  <label className="block text-xs font-semibold text-gray-700 mb-1">
+                    Rental / Booking Duration (Days)
+                  </label>
+                  <select
+                    value={days}
+                    onChange={(e) => setDays(Math.max(1, Number(e.target.value) || 1))}
+                    className="w-full px-3 py-2 bg-gray-50 border border-gray-300 rounded-xl text-xs font-medium text-gray-900 focus:outline-none focus:ring-2 focus:ring-[#009A60]"
+                  >
+                    {[1, 2, 3, 4, 5, 6, 7, 10, 14, 21, 30].map((d) => (
+                      <option key={d} value={d}>{d} {d === 1 ? 'Day' : 'Days'}</option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
               {/* Lead Guest Contact Information */}
               <div className="space-y-3 pt-2 border-t border-gray-100">
                 <div>
@@ -1056,13 +1096,17 @@ export default function MozBookTrips() {
 
               {/* Price Calculation Summary */}
               {(() => {
+                const selectedDays = bookingActivity.pricingType === 'per_day' ? Math.max(1, days) : undefined;
                 const modalBreakdown = calculateCustomerExperiencePriceBreakdown({
                   offering: bookingActivity,
                   adults,
                   children,
                   totalGuests: adults + children,
                   pickupRequested: includePickup && Boolean(bookingActivity.pickup?.offered),
+                  days: selectedDays,
                 });
+
+                const perDayRate = selectedDays ? Math.round((modalBreakdown.baseTotal ?? 0) / selectedDays) : 0;
 
                 return (
                   <div className="bg-[#e6f7f0] border border-[#a4e4c7] rounded-2xl p-4 space-y-2">
@@ -1075,6 +1119,14 @@ export default function MozBookTrips() {
                                 ? ` + ${children} × ${modalBreakdown.effectiveChildPrice.toLocaleString()} MZN`
                                 : ''
                             }`
+                          : bookingActivity.pricingType === 'per_day'
+                          ? `${selectedDays} ${selectedDays === 1 ? 'day' : 'days'} × ${perDayRate.toLocaleString()} MZN`
+                          : bookingActivity.pricingType === 'per_vehicle'
+                          ? 'Per Vehicle'
+                          : bookingActivity.pricingType === 'per_trip'
+                          ? 'Per Trip'
+                          : bookingActivity.pricingType === 'per_booking'
+                          ? 'Per Booking'
                           : 'Fixed / Group'}
                         )
                       </span>

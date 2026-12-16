@@ -312,7 +312,7 @@ export function reserveExperienceInventoryInMemory(
   // Filter holds: purge expired holds
   const validHolds: MemorySlotHold[] = [];
   let reusableExistingBookingId: string | null = null;
-  let totalCommittedSeats = slot.confirmedSeats || 0;
+  let totalCommittedSeats = 0;
 
   for (const h of slot.holds) {
     const seats = Number(h.seats || 1);
@@ -857,7 +857,7 @@ export function reserveStayInventoryInMemory(
       memoryStaySlots.set(slotDocId, slot);
     }
 
-    let committedUnits = slot.confirmedUnits || 0;
+    let committedUnits = 0;
     const validHolds: MemorySlotHold[] = [];
 
     for (const h of slot.holds) {
@@ -1197,7 +1197,7 @@ export async function reserveStayInventory(params: ReserveStayParams) {
         checkInDate: params.startDate,
         checkOutDate: params.endDate,
         nights: stayNights,
-        nightlyRate: effectiveNightlyRate,
+        nightlyRate: stayBreakdown.nightlyRate,
         adults: params.adults,
         children: params.children,
         totalGuests: params.totalGuests,
@@ -1282,6 +1282,7 @@ export async function reserveStayInventory(params: ReserveStayParams) {
 
 /**
  * Transitions an inventory slot hold to confirmed upon successful payment settlement.
+ * Idempotent & atomic across both in-memory and Firestore slot ledgers.
  */
 export async function confirmInventorySlotReservation(
   bookingId: string,
@@ -1289,33 +1290,36 @@ export async function confirmInventorySlotReservation(
 ) {
   const nowIso = new Date().toISOString();
 
-  // Update in-memory stores if booking is managed in-memory
+  // Update in-memory stores idempotently if booking or slots are managed in-memory
   if (memoryBookings.has(bookingId)) {
     const b = memoryBookings.get(bookingId);
     b.status = 'confirmed';
     b.paymentStatus = 'paid';
+    b.paymentInFlightUntil = null;
     b.updatedAt = nowIso;
   }
 
   if (category === 'stay') {
     for (const slot of memoryStaySlots.values()) {
       for (const h of slot.holds) {
-        if (h.bookingId === bookingId) {
+        if (h.bookingId === bookingId && h.status !== 'confirmed') {
           h.status = 'confirmed';
           h.paymentInFlight = false;
           h.confirmedAt = nowIso;
-          slot.confirmedUnits = (slot.confirmedUnits || 0) + 1;
+          slot.confirmedUnits = (slot.confirmedUnits || 0) + Number(h.units || 1);
+          slot.updatedAt = nowIso;
         }
       }
     }
   } else {
     for (const slot of memoryExperienceSlots.values()) {
       for (const h of slot.holds) {
-        if (h.bookingId === bookingId) {
+        if (h.bookingId === bookingId && h.status !== 'confirmed') {
           h.status = 'confirmed';
           h.paymentInFlight = false;
           h.confirmedAt = nowIso;
-          slot.confirmedSeats = (slot.confirmedSeats || 0) + (h.seats || 1);
+          slot.confirmedSeats = (slot.confirmedSeats || 0) + Number(h.seats || 1);
+          slot.updatedAt = nowIso;
         }
       }
     }
@@ -1323,55 +1327,96 @@ export async function confirmInventorySlotReservation(
 
   try {
     const adminDb = getPrivilegedFirestore();
+    const bookingColl = category === 'stay' ? 'bookings' : 'activity_bookings';
+    const bRef = adminDb.collection(bookingColl).doc(bookingId);
 
-    if (category === 'stay') {
-      const bSnap = await adminDb.collection('bookings').doc(bookingId).get();
+    await adminDb.runTransaction(async (transaction) => {
+      const bSnap = await transaction.get(bRef);
       if (!bSnap.exists) return;
       const b = bSnap.data()!;
-      const nightsRange = getUtcDateRangeList(
-        b.checkInDate || b.startDate,
-        b.checkOutDate || b.endDate
-      );
 
-      for (const nightStr of nightsRange) {
-        const slotRef = adminDb.collection('inventory_stay_slots').doc(`${b.listingId}_${nightStr}`);
-        const slotSnap = await slotRef.get();
-        if (slotSnap.exists) {
+      if (category === 'stay') {
+        const nightsRange = getUtcDateRangeList(
+          b.checkInDate || b.startDate,
+          b.checkOutDate || b.endDate
+        );
+
+        const slotReads: Array<{ ref: any; snap: any }> = [];
+        for (const nightStr of nightsRange) {
+          const slotRef = adminDb.collection('inventory_stay_slots').doc(`${b.listingId}_${nightStr}`);
+          const slotSnap = await transaction.get(slotRef);
+          slotReads.push({ ref: slotRef, snap: slotSnap });
+        }
+
+        for (const { ref: slotRef, snap: slotSnap } of slotReads) {
+          if (!slotSnap.exists) continue;
           const data = slotSnap.data()!;
-          const holds = (data.holds || []).map((h: any) => {
+          const rawHolds = Array.isArray(data.holds) ? data.holds : [];
+          let newlyConfirmedUnits = 0;
+          let foundHold = false;
+
+          const holds = rawHolds.map((h: any) => {
             if (h.bookingId === bookingId) {
-              return { ...h, status: 'confirmed', paymentInFlight: false, confirmedAt: nowIso };
+              foundHold = true;
+              if (h.status !== 'confirmed') {
+                newlyConfirmedUnits += Number(h.units || 1);
+                return { ...h, status: 'confirmed', paymentInFlight: false, confirmedAt: nowIso };
+              }
             }
             return h;
           });
-          await slotRef.update({
-            holds,
-            confirmedUnits: (data.confirmedUnits || 0) + 1,
-            updatedAt: nowIso
+
+          if (foundHold && newlyConfirmedUnits > 0) {
+            const confirmedFromHolds = holds
+              .filter((h: any) => h.status === 'confirmed')
+              .reduce((sum: number, h: any) => sum + Number(h.units || 1), 0);
+            transaction.update(slotRef, {
+              holds,
+              confirmedUnits: Math.max(confirmedFromHolds, (data.confirmedUnits || 0) + newlyConfirmedUnits),
+              updatedAt: nowIso
+            });
+          }
+        }
+      } else {
+        const slotRef = adminDb.collection('inventory_experience_slots').doc(`${b.activityId}_${b.date}`);
+        const slotSnap = await transaction.get(slotRef);
+        if (slotSnap.exists) {
+          const data = slotSnap.data()!;
+          const rawHolds = Array.isArray(data.holds) ? data.holds : [];
+          let newlyConfirmedSeats = 0;
+          let foundHold = false;
+
+          const holds = rawHolds.map((h: any) => {
+            if (h.bookingId === bookingId) {
+              foundHold = true;
+              if (h.status !== 'confirmed') {
+                newlyConfirmedSeats += Number(h.seats || b.totalGuests || 1);
+                return { ...h, status: 'confirmed', paymentInFlight: false, confirmedAt: nowIso };
+              }
+            }
+            return h;
           });
+
+          if (foundHold && newlyConfirmedSeats > 0) {
+            const confirmedFromHolds = holds
+              .filter((h: any) => h.status === 'confirmed')
+              .reduce((sum: number, h: any) => sum + Number(h.seats || 1), 0);
+            transaction.update(slotRef, {
+              holds,
+              confirmedSeats: Math.max(confirmedFromHolds, (data.confirmedSeats || 0) + newlyConfirmedSeats),
+              updatedAt: nowIso
+            });
+          }
         }
       }
-    } else {
-      const bSnap = await adminDb.collection('activity_bookings').doc(bookingId).get();
-      if (!bSnap.exists) return;
-      const b = bSnap.data()!;
-      const slotRef = adminDb.collection('inventory_experience_slots').doc(`${b.activityId}_${b.date}`);
-      const slotSnap = await slotRef.get();
-      if (slotSnap.exists) {
-        const data = slotSnap.data()!;
-        const holds = (data.holds || []).map((h: any) => {
-          if (h.bookingId === bookingId) {
-            return { ...h, status: 'confirmed', paymentInFlight: false, confirmedAt: nowIso };
-          }
-          return h;
-        });
-        await slotRef.update({
-          holds,
-          confirmedSeats: (data.confirmedSeats || 0) + Number(b.totalGuests || 1),
+
+      if (b.paymentInFlightUntil) {
+        transaction.update(bRef, {
+          paymentInFlightUntil: null,
           updatedAt: nowIso
         });
       }
-    }
+    });
   } catch (err: any) {
     if (isPermissionDenied(err)) {
       console.warn(`[Inventory] confirmInventorySlotReservation operating on authoritative in-memory store (Admin IAM restricted).`);
@@ -1391,6 +1436,12 @@ export async function markPaymentInFlight(
 ) {
   const now = Date.now();
   const inFlightExpiresAtIso = new Date(now + 20 * 60 * 1000).toISOString(); // 20-minute in-flight payment grace period
+
+  if (memoryBookings.has(bookingId)) {
+    const b = memoryBookings.get(bookingId);
+    b.paymentInFlightUntil = inFlightExpiresAtIso;
+    b.holdExpiresAt = inFlightExpiresAtIso;
+  }
 
   // Update in-memory stores
   if (category === 'stay') {
@@ -1417,11 +1468,14 @@ export async function markPaymentInFlight(
 
   try {
     const adminDb = getPrivilegedFirestore();
+    const bookingColl = category === 'stay' ? 'bookings' : 'activity_bookings';
+    const bRef = adminDb.collection(bookingColl).doc(bookingId);
+
+    const bSnap = await bRef.get();
+    if (!bSnap.exists) return;
+    const b = bSnap.data()!;
 
     if (category === 'stay') {
-      const bSnap = await adminDb.collection('bookings').doc(bookingId).get();
-      if (!bSnap.exists) return;
-      const b = bSnap.data()!;
       const nightsRange = getUtcDateRangeList(
         b.checkInDate || b.startDate,
         b.checkOutDate || b.endDate
@@ -1447,9 +1501,6 @@ export async function markPaymentInFlight(
         }
       }
     } else {
-      const bSnap = await adminDb.collection('activity_bookings').doc(bookingId).get();
-      if (!bSnap.exists) return;
-      const b = bSnap.data()!;
       const slotRef = adminDb.collection('inventory_experience_slots').doc(`${b.activityId}_${b.date}`);
       const slotSnap = await slotRef.get();
       if (slotSnap.exists) {
@@ -1468,6 +1519,12 @@ export async function markPaymentInFlight(
         await slotRef.update({ holds, updatedAt: new Date().toISOString() });
       }
     }
+
+    await bRef.update({
+      paymentInFlightUntil: inFlightExpiresAtIso,
+      holdExpiresAt: inFlightExpiresAtIso,
+      updatedAt: new Date().toISOString()
+    });
   } catch (err: any) {
     if (isPermissionDenied(err)) {
       return;
@@ -1478,6 +1535,7 @@ export async function markPaymentInFlight(
 
 /**
  * Releases inventory hold or confirmed seats upon cancellation or payment failure.
+ * Idempotent & atomic across both in-memory and Firestore slot ledgers.
  */
 export async function releaseInventorySlotReservation(
   bookingId: string,
@@ -1485,13 +1543,22 @@ export async function releaseInventorySlotReservation(
 ) {
   const nowIso = new Date().toISOString();
 
+  if (memoryBookings.has(bookingId)) {
+    const b = memoryBookings.get(bookingId);
+    b.paymentInFlightUntil = null;
+    b.holdExpiresAt = nowIso;
+    b.updatedAt = nowIso;
+  }
+
   // In-memory hold release
   if (category === 'stay') {
     for (const slot of memoryStaySlots.values()) {
-      const wasConfirmed = slot.holds.some(h => h.bookingId === bookingId && h.status === 'confirmed');
+      const targetHold = slot.holds.find(h => h.bookingId === bookingId);
+      const wasConfirmed = targetHold?.status === 'confirmed';
+      const units = Number(targetHold?.units || 1);
       slot.holds = slot.holds.filter(h => h.bookingId !== bookingId);
       if (wasConfirmed) {
-        slot.confirmedUnits = Math.max(0, (slot.confirmedUnits || 0) - 1);
+        slot.confirmedUnits = Math.max(0, (slot.confirmedUnits || 0) - units);
       }
       slot.updatedAt = nowIso;
     }
@@ -1499,7 +1566,7 @@ export async function releaseInventorySlotReservation(
     for (const slot of memoryExperienceSlots.values()) {
       const targetHold = slot.holds.find(h => h.bookingId === bookingId);
       const wasConfirmed = targetHold?.status === 'confirmed';
-      const seats = targetHold?.seats || 1;
+      const seats = Number(targetHold?.seats || 1);
       slot.holds = slot.holds.filter(h => h.bookingId !== bookingId);
       if (wasConfirmed) {
         slot.confirmedSeats = Math.max(0, (slot.confirmedSeats || 0) - seats);
@@ -1510,48 +1577,68 @@ export async function releaseInventorySlotReservation(
 
   try {
     const adminDb = getPrivilegedFirestore();
+    const bookingColl = category === 'stay' ? 'bookings' : 'activity_bookings';
+    const bRef = adminDb.collection(bookingColl).doc(bookingId);
 
-    if (category === 'stay') {
-      const bSnap = await adminDb.collection('bookings').doc(bookingId).get();
+    await adminDb.runTransaction(async (transaction) => {
+      const bSnap = await transaction.get(bRef);
       if (!bSnap.exists) return;
       const b = bSnap.data()!;
-      const nightsRange = getUtcDateRangeList(
-        b.checkInDate || b.startDate,
-        b.checkOutDate || b.endDate
-      );
 
-      for (const nightStr of nightsRange) {
-        const slotRef = adminDb.collection('inventory_stay_slots').doc(`${b.listingId}_${nightStr}`);
-        const slotSnap = await slotRef.get();
-        if (slotSnap.exists) {
+      if (category === 'stay') {
+        const nightsRange = getUtcDateRangeList(
+          b.checkInDate || b.startDate,
+          b.checkOutDate || b.endDate
+        );
+
+        const slotReads: Array<{ ref: any; snap: any }> = [];
+        for (const nightStr of nightsRange) {
+          const slotRef = adminDb.collection('inventory_stay_slots').doc(`${b.listingId}_${nightStr}`);
+          const slotSnap = await transaction.get(slotRef);
+          slotReads.push({ ref: slotRef, snap: slotSnap });
+        }
+
+        for (const { ref: slotRef, snap: slotSnap } of slotReads) {
+          if (!slotSnap.exists) continue;
           const data = slotSnap.data()!;
-          const wasConfirmed = (data.holds || []).some((h: any) => h.bookingId === bookingId && h.status === 'confirmed');
-          const remainingHolds = (data.holds || []).filter((h: any) => h.bookingId !== bookingId);
-          await slotRef.update({
+          const rawHolds = Array.isArray(data.holds) ? data.holds : [];
+          const targetHold = rawHolds.find((h: any) => h.bookingId === bookingId);
+          if (!targetHold) continue;
+          const wasConfirmed = targetHold.status === 'confirmed';
+          const units = Number(targetHold.units || 1);
+          const remainingHolds = rawHolds.filter((h: any) => h.bookingId !== bookingId);
+          transaction.update(slotRef, {
             holds: remainingHolds,
-            confirmedUnits: wasConfirmed ? Math.max(0, (data.confirmedUnits || 0) - 1) : (data.confirmedUnits || 0),
+            confirmedUnits: wasConfirmed ? Math.max(0, (data.confirmedUnits || 0) - units) : (data.confirmedUnits || 0),
             updatedAt: nowIso
           });
         }
+      } else {
+        const slotRef = adminDb.collection('inventory_experience_slots').doc(`${b.activityId}_${b.date}`);
+        const slotSnap = await transaction.get(slotRef);
+        if (slotSnap.exists) {
+          const data = slotSnap.data()!;
+          const rawHolds = Array.isArray(data.holds) ? data.holds : [];
+          const targetHold = rawHolds.find((h: any) => h.bookingId === bookingId);
+          if (targetHold) {
+            const wasConfirmed = targetHold.status === 'confirmed';
+            const seats = Number(targetHold.seats || b.totalGuests || 1);
+            const remainingHolds = rawHolds.filter((h: any) => h.bookingId !== bookingId);
+            transaction.update(slotRef, {
+              holds: remainingHolds,
+              confirmedSeats: wasConfirmed ? Math.max(0, (data.confirmedSeats || 0) - seats) : (data.confirmedSeats || 0),
+              updatedAt: nowIso
+            });
+          }
+        }
       }
-    } else {
-      const bSnap = await adminDb.collection('activity_bookings').doc(bookingId).get();
-      if (!bSnap.exists) return;
-      const b = bSnap.data()!;
-      const slotRef = adminDb.collection('inventory_experience_slots').doc(`${b.activityId}_${b.date}`);
-      const slotSnap = await slotRef.get();
-      if (slotSnap.exists) {
-        const data = slotSnap.data()!;
-        const wasConfirmed = (data.holds || []).some((h: any) => h.bookingId === bookingId && h.status === 'confirmed');
-        const seats = Number(b.totalGuests || 1);
-        const remainingHolds = (data.holds || []).filter((h: any) => h.bookingId !== bookingId);
-        await slotRef.update({
-          holds: remainingHolds,
-          confirmedSeats: wasConfirmed ? Math.max(0, (data.confirmedSeats || 0) - seats) : (data.confirmedSeats || 0),
-          updatedAt: nowIso
-        });
-      }
-    }
+
+      transaction.update(bRef, {
+        paymentInFlightUntil: null,
+        holdExpiresAt: nowIso,
+        updatedAt: nowIso
+      });
+    });
   } catch (err: any) {
     if (isPermissionDenied(err)) {
       return;
@@ -1978,13 +2065,62 @@ export async function rescheduleExperienceBooking(params: RescheduleBookingParam
     const normalizedNewDate = rescheduleDateCheck.normalizedDate;
     const mozbookCapacity = Number(act.mozbookAllocatedCapacity || act.maxGuests || 12);
 
-    // Read new date inventory slot
+    // Read BOTH newSlotRef and oldSlotRef BEFORE any transaction writes (Firestore transaction invariant)
+    const isSameDate = oldDate === normalizedNewDate;
     const newSlotRef = adminDb.collection('inventory_experience_slots').doc(`${activityId}_${normalizedNewDate}`);
     const newSlotSnap = await transaction.get(newSlotRef);
+    const oldSlotRef =
+      !isSameDate && oldDate
+        ? adminDb.collection('inventory_experience_slots').doc(`${activityId}_${oldDate}`)
+        : null;
+    const oldSlotSnap = oldSlotRef ? await transaction.get(oldSlotRef) : null;
+
+    const existingHoldOnNewSlot = newSlotSnap.exists
+      ? (newSlotSnap.data()?.holds || []).find((h: any) => h.bookingId === params.bookingId)
+      : undefined;
+    const existingHoldOnOldSlot = isSameDate
+      ? existingHoldOnNewSlot
+      : oldSlotSnap?.exists
+      ? (oldSlotSnap.data()?.holds || []).find((h: any) => h.bookingId === params.bookingId)
+      : undefined;
+
+    const nowMs = Date.now();
+    const wasConfirmed =
+      booking.paymentStatus === 'paid' ||
+      booking.status === 'confirmed' ||
+      existingHoldOnOldSlot?.status === 'confirmed';
+
+    const resolvedHoldExpiresAt: string | undefined =
+      existingHoldOnOldSlot?.holdExpiresAt || booking.holdExpiresAt || undefined;
+    const resolvedPaymentInFlight = Boolean(
+      existingHoldOnOldSlot?.paymentInFlight || booking.paymentInFlight
+    );
+    const resolvedInFlightUntil: string | undefined =
+      existingHoldOnOldSlot?.inFlightUntil ||
+      booking.paymentInFlightUntil ||
+      booking.inFlightUntil ||
+      undefined;
+
+    if (!wasConfirmed) {
+      const holdExpMs = resolvedHoldExpiresAt ? new Date(resolvedHoldExpiresAt).getTime() : NaN;
+      const inFlightExpMs =
+        resolvedPaymentInFlight && resolvedInFlightUntil
+          ? new Date(resolvedInFlightUntil).getTime()
+          : NaN;
+      const isHoldActive = Number.isFinite(holdExpMs) && holdExpMs > nowMs;
+      const isInFlightActive = Number.isFinite(inFlightExpMs) && inFlightExpMs > nowMs;
+
+      if (!isHoldActive && !isInFlightActive) {
+        throw new InventoryError(
+          409,
+          'This unpaid reservation hold has expired. Please create a new reservation before rescheduling.'
+        );
+      }
+    }
 
     let committedOnNewDate = 0;
+    let confirmedSeatsOnlyOnNewDate = 0;
     const validHoldsOnNewSlot: any[] = [];
-    const nowMs = Date.now();
 
     if (newSlotSnap.exists) {
       const slotData = newSlotSnap.data()!;
@@ -1995,6 +2131,7 @@ export async function rescheduleExperienceBooking(params: RescheduleBookingParam
         if (h.status === 'confirmed') {
           validHoldsOnNewSlot.push(h);
           committedOnNewDate += seats;
+          confirmedSeatsOnlyOnNewDate += seats;
         } else if (h.status === 'hold') {
           const expTime = new Date(h.holdExpiresAt || 0).getTime();
           const inFlightTime = h.paymentInFlight ? new Date(h.inFlightUntil || 0).getTime() : 0;
@@ -2014,15 +2151,29 @@ export async function rescheduleExperienceBooking(params: RescheduleBookingParam
       );
     }
 
-    // Allocate on new slot
-    const wasConfirmed = booking.paymentStatus === 'paid' || booking.status === 'confirmed';
-    validHoldsOnNewSlot.push({
+    // Allocate on target slot while preserving unpaid hold expiration & paymentInFlight grace metadata
+    const movedSlotEntry: Record<string, any> = {
       bookingId: params.bookingId,
       customerUserId: booking.userId,
       seats: requestedSeats,
       status: wasConfirmed ? 'confirmed' : 'hold',
-      rescheduledAt: nowIso
-    });
+      rescheduledAt: nowIso,
+    };
+    if (existingHoldOnOldSlot?.createdAt) {
+      movedSlotEntry.createdAt = existingHoldOnOldSlot.createdAt;
+    }
+    if (!wasConfirmed) {
+      if (resolvedHoldExpiresAt) {
+        movedSlotEntry.holdExpiresAt = resolvedHoldExpiresAt;
+      }
+      if (resolvedPaymentInFlight) {
+        movedSlotEntry.paymentInFlight = true;
+        if (resolvedInFlightUntil) {
+          movedSlotEntry.inFlightUntil = resolvedInFlightUntil;
+        }
+      }
+    }
+    validHoldsOnNewSlot.push(movedSlotEntry);
 
     transaction.set(
       newSlotRef,
@@ -2031,16 +2182,14 @@ export async function rescheduleExperienceBooking(params: RescheduleBookingParam
         date: normalizedNewDate,
         mozbookAllocatedCapacity: mozbookCapacity,
         holds: validHoldsOnNewSlot,
-        confirmedSeats: committedOnNewDate + (wasConfirmed ? requestedSeats : 0),
+        confirmedSeats: confirmedSeatsOnlyOnNewDate + (wasConfirmed ? requestedSeats : 0),
         updatedAt: nowIso
       },
       { merge: true }
     );
 
-    // Read and release old date inventory slot
-    const oldSlotRef = adminDb.collection('inventory_experience_slots').doc(`${activityId}_${oldDate}`);
-    const oldSlotSnap = await transaction.get(oldSlotRef);
-    if (oldSlotSnap.exists) {
+    // Release old date inventory slot (only when moving to a different calendar date)
+    if (!isSameDate && oldSlotRef && oldSlotSnap?.exists) {
       const oldData = oldSlotSnap.data()!;
       const remainingHoldsOld = (oldData.holds || []).filter((h: any) => h.bookingId !== params.bookingId);
       const wasOldConfirmed = (oldData.holds || []).some(
@@ -2181,5 +2330,349 @@ export async function inspectBookingHoldState(
 
   return { isActive: true, reason: Number.isFinite(holdExpiresMs) ? 'booking_hold_valid' : 'legacy_no_hold_expiry' };
 }
+
+/**
+ * Re-acquires an inventory hold atomically when a guest retries payment after a failed
+ * PaySuite attempt (`paymentStatus === 'failed'`), verifying capacity has not sold out.
+ */
+export async function reacquireInventoryHoldForRetry(
+  bookingId: string,
+  category: 'stay' | 'activity' | 'trip',
+  bookingHint?: Record<string, any>
+): Promise<{ holdExpiresAt: string; inFlightUntil: string }> {
+  const now = Date.now();
+  const nowIso = new Date(now).toISOString();
+  const newHoldIso = new Date(now + 20 * 60 * 1000).toISOString();
+
+  // Helper for in-memory retry hold re-acquisition
+  const reacquireInMemory = (b: Record<string, any>) => {
+    if (!b) return;
+    if (category === 'stay') {
+      const start = b.checkInDate || b.startDate;
+      const end = b.checkOutDate || b.endDate;
+      const nights = getUtcDateRangeList(start, end);
+      const listingId = b.listingId;
+      if (!listingId || nights.length === 0) return;
+
+      const mozbookUnits = 5;
+      for (const nightStr of nights) {
+        const slotDocId = `${listingId}_${nightStr}`;
+        let slot = memoryStaySlots.get(slotDocId);
+        if (!slot) {
+          slot = {
+            id: slotDocId,
+            itemId: listingId,
+            date: nightStr,
+            confirmedUnits: 0,
+            holds: [],
+            version: 1,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          };
+          memoryStaySlots.set(slotDocId, slot);
+        }
+        const validOtherHolds = slot.holds.filter((h) => {
+          if (h.bookingId === bookingId) return false;
+          if (h.status === 'confirmed') return true;
+          const exp = new Date(h.holdExpiresAt || 0).getTime();
+          const inf = h.paymentInFlight ? new Date(h.inFlightUntil || 0).getTime() : 0;
+          return exp > now || inf > now;
+        });
+        const committedUnits = validOtherHolds.reduce((s, h) => s + Number(h.units || 1), 0);
+        if (committedUnits >= mozbookUnits) {
+          throw new InventoryError(
+            409,
+            `Sorry, property is now sold out on ${nightStr} since your previous payment attempt.`
+          );
+        }
+      }
+
+      for (const nightStr of nights) {
+        const slotDocId = `${listingId}_${nightStr}`;
+        const slot = memoryStaySlots.get(slotDocId)!;
+        const validOtherHolds = slot.holds.filter((h) => {
+          if (h.bookingId === bookingId) return false;
+          if (h.status === 'confirmed') return true;
+          const exp = new Date(h.holdExpiresAt || 0).getTime();
+          const inf = h.paymentInFlight ? new Date(h.inFlightUntil || 0).getTime() : 0;
+          return exp > now || inf > now;
+        });
+        validOtherHolds.push({
+          bookingId,
+          customerUserId: b.userId || '',
+          units: 1,
+          status: 'hold',
+          holdExpiresAt: newHoldIso,
+          createdAt: b.createdAt || nowIso,
+          paymentInFlight: true,
+          inFlightUntil: newHoldIso,
+        });
+        slot.holds = validOtherHolds;
+        slot.updatedAt = nowIso;
+      }
+    } else {
+      const activityId = b.activityId;
+      const dateStr = b.date;
+      if (!activityId || !dateStr) return;
+      const requestedSeats = Number(b.totalGuests || 1);
+      const slotDocId = `${activityId}_${dateStr}`;
+      let slot = memoryExperienceSlots.get(slotDocId);
+      if (!slot) {
+        slot = {
+          id: slotDocId,
+          itemId: activityId,
+          date: dateStr,
+          confirmedSeats: 0,
+          holds: [],
+          version: 1,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        memoryExperienceSlots.set(slotDocId, slot);
+      }
+      const validOtherHolds = slot.holds.filter((h) => {
+        if (h.bookingId === bookingId) return false;
+        if (h.status === 'confirmed') return true;
+        const exp = new Date(h.holdExpiresAt || 0).getTime();
+        const inf = h.paymentInFlight ? new Date(h.inFlightUntil || 0).getTime() : 0;
+        return exp > now || inf > now;
+      });
+      const committedSeats = validOtherHolds.reduce((s, h) => s + Number(h.seats || 1), 0);
+      const mozbookCapacity = 12;
+      if (committedSeats + requestedSeats > mozbookCapacity) {
+        throw new InventoryError(
+          409,
+          `Sorry, this experience has sold out on ${dateStr} since your previous payment attempt.`
+        );
+      }
+      validOtherHolds.push({
+        bookingId,
+        customerUserId: b.userId || '',
+        seats: requestedSeats,
+        status: 'hold',
+        holdExpiresAt: newHoldIso,
+        createdAt: b.createdAt || nowIso,
+        paymentInFlight: true,
+        inFlightUntil: newHoldIso,
+      });
+      slot.holds = validOtherHolds;
+      slot.updatedAt = nowIso;
+    }
+
+    if (memoryBookings.has(bookingId)) {
+      const mb = memoryBookings.get(bookingId);
+      mb.holdExpiresAt = newHoldIso;
+      mb.paymentInFlightUntil = newHoldIso;
+      mb.paymentStatus = 'unpaid';
+      mb.updatedAt = nowIso;
+    }
+  };
+
+  try {
+    const adminDb = getPrivilegedFirestore();
+    const bookingColl = category === 'stay' ? 'bookings' : 'activity_bookings';
+    const bRef = adminDb.collection(bookingColl).doc(bookingId);
+
+    await adminDb.runTransaction(async (transaction) => {
+      const bSnap = await transaction.get(bRef);
+      if (!bSnap.exists) {
+        if (bookingHint) {
+          reacquireInMemory(bookingHint);
+        }
+        return;
+      }
+      const b = bSnap.data()!;
+      if (b.status === 'cancelled') {
+        throw new InventoryError(400, 'Cannot retry payment for a cancelled reservation.');
+      }
+      if (b.paymentStatus === 'paid') {
+        throw new InventoryError(400, 'This reservation has already been paid.');
+      }
+
+      if (category === 'stay') {
+        const start = b.checkInDate || b.startDate;
+        const end = b.checkOutDate || b.endDate;
+        const nights = getUtcDateRangeList(start, end);
+        if (nights.length === 0 || !b.listingId) {
+          throw new InventoryError(400, 'Invalid stay reservation dates for retry.');
+        }
+
+        const listingRef = adminDb.collection('listings').doc(b.listingId);
+        const listingSnap = await transaction.get(listingRef);
+        const listingData = listingSnap.exists ? listingSnap.data()! : {};
+        const blockedDates: string[] = Array.isArray(listingData.blockedDates) ? listingData.blockedDates : [];
+        const totalUnits = Number(listingData.totalLodgeUnits || listingData.maxGuests || 5);
+        const mozbookUnits = Number(listingData.mozbookAllocatedUnits || totalUnits || 5);
+
+        const slotReads: Array<{ nightStr: string; ref: any; snap: any }> = [];
+        for (const nightStr of nights) {
+          if (blockedDates.includes(nightStr)) {
+            throw new InventoryError(409, `Date ${nightStr} is no longer available for booking.`);
+          }
+          const slotRef = adminDb.collection('inventory_stay_slots').doc(`${b.listingId}_${nightStr}`);
+          const slotSnap = await transaction.get(slotRef);
+          slotReads.push({ nightStr, ref: slotRef, snap: slotSnap });
+        }
+
+        const slotWrites: Array<{ ref: any; snap: any; validOtherHolds: any[]; nightStr: string }> = [];
+        for (const { nightStr, ref, snap } of slotReads) {
+          const data = snap.exists ? snap.data()! : { confirmedUnits: 0, holds: [] };
+          const rawHolds = Array.isArray(data.holds) ? data.holds : [];
+          let committedUnits = 0;
+          const validOtherHolds: any[] = [];
+          for (const h of rawHolds) {
+            if (h.bookingId === bookingId) continue;
+            const units = Number(h.units || 1);
+            if (h.status === 'confirmed') {
+              validOtherHolds.push(h);
+              committedUnits += units;
+            } else if (h.status === 'hold') {
+              const exp = new Date(h.holdExpiresAt || 0).getTime();
+              const inf = h.paymentInFlight ? new Date(h.inFlightUntil || 0).getTime() : 0;
+              if (exp > now || inf > now) {
+                validOtherHolds.push(h);
+                committedUnits += units;
+              }
+            }
+          }
+          if (committedUnits >= mozbookUnits) {
+            throw new InventoryError(
+              409,
+              `Sorry, no units remain on ${nightStr} (${committedUnits}/${mozbookUnits} committed). Cannot retry payment.`
+            );
+          }
+          slotWrites.push({ ref, snap, validOtherHolds, nightStr });
+        }
+
+        for (const { ref, snap, validOtherHolds, nightStr } of slotWrites) {
+          const data = snap.exists ? snap.data()! : { confirmedUnits: 0 };
+          validOtherHolds.push({
+            bookingId,
+            customerUserId: b.userId || '',
+            units: 1,
+            status: 'hold',
+            holdExpiresAt: newHoldIso,
+            createdAt: b.createdAt || nowIso,
+            paymentInFlight: true,
+            inFlightUntil: newHoldIso,
+          });
+          if (snap.exists) {
+            transaction.update(ref, {
+              holds: validOtherHolds,
+              updatedAt: nowIso,
+            });
+          } else {
+            transaction.set(ref, {
+              id: `${b.listingId}_${nightStr}`,
+              itemId: b.listingId,
+              date: nightStr,
+              confirmedUnits: data.confirmedUnits || 0,
+              holds: validOtherHolds,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            });
+          }
+        }
+      } else {
+        const actRef = adminDb.collection('activities_trips').doc(b.activityId);
+        const actSnap = await transaction.get(actRef);
+        const actData = actSnap.exists ? actSnap.data()! : {};
+        const blockedDates: string[] = Array.isArray(actData.blockedDates) ? actData.blockedDates : [];
+        if (blockedDates.includes(b.date)) {
+          throw new InventoryError(409, `Date ${b.date} is no longer available for this experience.`);
+        }
+        const totalPhysicalCapacity = Number(actData.totalCapacity || actData.maxGuests || 12);
+        const mozbookCapacity = Number(
+          actData.mozbookAllocatedCapacity
+            ? Math.min(totalPhysicalCapacity, actData.mozbookAllocatedCapacity)
+            : totalPhysicalCapacity
+        );
+        const requestedSeats = Number(b.totalGuests || 1);
+
+        const slotRef = adminDb.collection('inventory_experience_slots').doc(`${b.activityId}_${b.date}`);
+        const slotSnap = await transaction.get(slotRef);
+        const data = slotSnap.exists ? slotSnap.data()! : { confirmedSeats: 0, holds: [] };
+        const rawHolds = Array.isArray(data.holds) ? data.holds : [];
+        let committedSeats = 0;
+        const validOtherHolds: any[] = [];
+        for (const h of rawHolds) {
+          if (h.bookingId === bookingId) continue;
+          const seats = Number(h.seats || 1);
+          if (h.status === 'confirmed') {
+            validOtherHolds.push(h);
+            committedSeats += seats;
+          } else if (h.status === 'hold') {
+            const exp = new Date(h.holdExpiresAt || 0).getTime();
+            const inf = h.paymentInFlight ? new Date(h.inFlightUntil || 0).getTime() : 0;
+            if (exp > now || inf > now) {
+              validOtherHolds.push(h);
+              committedSeats += seats;
+            }
+          }
+        }
+        const remainingSeats = Math.max(0, mozbookCapacity - committedSeats);
+        if (requestedSeats > remainingSeats) {
+          throw new InventoryError(
+            409,
+            `Sorry, only ${remainingSeats} seat(s) remain on ${b.date}. Cannot retry payment for ${requestedSeats} seats.`
+          );
+        }
+        validOtherHolds.push({
+          bookingId,
+          customerUserId: b.userId || '',
+          seats: requestedSeats,
+          status: 'hold',
+          holdExpiresAt: newHoldIso,
+          createdAt: b.createdAt || nowIso,
+          paymentInFlight: true,
+          inFlightUntil: newHoldIso,
+        });
+        if (slotSnap.exists) {
+          transaction.update(slotRef, {
+            holds: validOtherHolds,
+            updatedAt: nowIso,
+          });
+        } else {
+          transaction.set(slotRef, {
+            id: `${b.activityId}_${b.date}`,
+            itemId: b.activityId,
+            date: b.date,
+            confirmedSeats: data.confirmedSeats || 0,
+            holds: validOtherHolds,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          });
+        }
+      }
+
+      transaction.update(bRef, {
+        holdExpiresAt: newHoldIso,
+        paymentInFlightUntil: newHoldIso,
+        paymentStatus: 'unpaid',
+        updatedAt: nowIso,
+      });
+    });
+
+    if (memoryBookings.has(bookingId)) {
+      reacquireInMemory(memoryBookings.get(bookingId));
+    }
+  } catch (err: any) {
+    if (err instanceof InventoryError) {
+      throw err;
+    }
+    if (isPermissionDenied(err) && bookingHint) {
+      reacquireInMemory(bookingHint);
+      return { holdExpiresAt: newHoldIso, inFlightUntil: newHoldIso };
+    }
+    if (bookingHint && (memoryBookings.has(bookingId) || memoryStaySlots.size > 0 || memoryExperienceSlots.size > 0)) {
+      reacquireInMemory(bookingHint);
+      return { holdExpiresAt: newHoldIso, inFlightUntil: newHoldIso };
+    }
+    throw err;
+  }
+
+  return { holdExpiresAt: newHoldIso, inFlightUntil: newHoldIso };
+}
+
 
 

@@ -352,15 +352,31 @@ describe('Showcase Property Booking, Inventory & Payment Protection', () => {
     expect(rulesSrc).toContain('function isValidOptionalNullableNonShowcaseRef(data, field)');
     expect(rulesSrc).toContain('function hasNoShowcaseReference(data)');
 
-    // Applied to bookings, activity_bookings, payments, travel_group_bookings, listings, and activities_trips
+    // Applied to client-writable bookings, activity_bookings, payments, travel_group_bookings, and travel_groups;
+    // listings & activities_trips block all direct client writes in favor of server endpoints that enforce isShowcaseListingId
     expect(rulesSrc).toContain('!isShowcaseListingId(data.listingId)');
     expect(rulesSrc).toContain('!isShowcaseListingId(bookingId)');
-    expect(rulesSrc).toContain('!isShowcaseListingId(listingId)');
-    expect(rulesSrc).toContain('!isShowcaseListingId(activityId)');
+    expect(rulesSrc).toContain('!isShowcaseListingId(groupId)');
     expect(rulesSrc).toContain('!isShowcaseListingId(paymentId)');
     expect(rulesSrc).toContain('!isShowcaseListingId(linkId)');
     expect(rulesSrc).toContain('!isShowcaseListingId(request.resource.data.activityId)');
     expect(rulesSrc).toContain('hasNoShowcaseReference(request.resource.data)');
+
+    const listingsRuleSection = rulesSrc.slice(
+      rulesSrc.indexOf('match /listings/{listingId}'),
+      rulesSrc.indexOf('match /special_offers/{offerId}')
+    );
+    expect(listingsRuleSection).toContain('allow create: if false;');
+    expect(listingsRuleSection).toContain('allow update: if false;');
+    expect(listingsRuleSection).toContain('allow delete: if false;');
+
+    const activitiesRuleSection = rulesSrc.slice(
+      rulesSrc.indexOf('match /activities_trips/{activityId}'),
+      rulesSrc.indexOf('match /activity_bookings/{bookingId}')
+    );
+    expect(activitiesRuleSection).toContain('allow create: if false;');
+    expect(activitiesRuleSection).toContain('allow update: if false;');
+    expect(activitiesRuleSection).toContain('allow delete: if false;');
 
     // Critical remediation checks: bookings & activity_bookings block direct client creation, enforce immutability, payments, and group bookings
     const bookingsRuleSection = rulesSrc.slice(

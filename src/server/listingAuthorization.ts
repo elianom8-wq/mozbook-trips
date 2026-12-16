@@ -1063,3 +1063,492 @@ export async function handleActivityTripPatch(params: {
     },
   };
 }
+
+/**
+ * Authoritative handler for deleting a property listing (DELETE /api/listings/:id).
+ * Enforces owner (hostId === user.uid) or authorized administrator (HOSTS_MANAGE) check
+ * and disables/cleans up any linked standalone special_offers record.
+ */
+export async function handleListingDelete(params: {
+  listingId: string;
+  user: AuthenticatedAdminIdentity | null;
+  adminDb: any;
+}): Promise<RouteActionResult> {
+  const { listingId, user, adminDb } = params;
+
+  if (!user || !user.uid) {
+    return { statusCode: 401, body: { success: false, error: 'Unauthorized: Sign-in required.' } };
+  }
+
+  if (!listingId || isShowcaseListingId(listingId)) {
+    return {
+      statusCode: 400,
+      body: { success: false, error: 'Showcase or invalid properties cannot be deleted.' },
+    };
+  }
+
+  const listingRef = adminDb.collection('listings').doc(listingId);
+  const snap = await listingRef.get();
+  if (!snap.exists) {
+    return { statusCode: 404, body: { success: false, error: 'Listing not found.' } };
+  }
+
+  const current = snap.data() || {};
+  const isOwner = Boolean(current.hostId && current.hostId === user.uid);
+  let isAuthorizedAdmin = false;
+  if (!isOwner) {
+    const authResult = await authorizeAdminRequest(user, ADMIN_PERMISSIONS.HOSTS_MANAGE);
+    isAuthorizedAdmin = Boolean(authResult.authorized);
+  }
+
+  if (!isOwner && !isAuthorizedAdmin) {
+    return {
+      statusCode: 403,
+      body: { success: false, error: 'Forbidden: Only the listing owner or an authorized administrator can delete this listing.' },
+    };
+  }
+
+  await listingRef.delete();
+
+  const serverNow = new Date().toISOString();
+  const offerRef = adminDb.collection('special_offers')?.doc?.(`offer_${listingId}`);
+  if (offerRef && typeof offerRef.get === 'function') {
+    const offerSnap = await offerRef.get();
+    if (offerSnap?.exists) {
+      if (typeof offerRef.delete === 'function') {
+        await offerRef.delete();
+      } else if (typeof offerRef.set === 'function') {
+        await offerRef.set({ enabled: false, updatedAt: serverNow }, { merge: true });
+      }
+    }
+  }
+
+  return {
+    statusCode: 200,
+    body: { success: true, id: listingId, deleted: true },
+  };
+}
+
+/**
+ * Authoritative handler for deleting an activity, trip, transport service, or DMC package
+ * (DELETE /api/activities/:id). Enforces owner or authorized admin ownership check.
+ */
+export async function handleActivityTripDelete(params: {
+  activityId: string;
+  user: AuthenticatedAdminIdentity | null;
+  adminDb: any;
+}): Promise<RouteActionResult> {
+  const { activityId, user, adminDb } = params;
+
+  if (!user || !user.uid) {
+    return { statusCode: 401, body: { success: false, error: 'Unauthorized: Sign-in required.' } };
+  }
+
+  if (!activityId || isShowcaseListingId(activityId)) {
+    return {
+      statusCode: 400,
+      body: { success: false, error: 'Showcase or invalid experiences cannot be deleted.' },
+    };
+  }
+
+  const docRef = adminDb.collection('activities_trips').doc(activityId);
+  const snap = await docRef.get();
+  if (!snap.exists) {
+    return { statusCode: 404, body: { success: false, error: 'Experience not found.' } };
+  }
+
+  const current = snap.data() || {};
+  const isOwner = Boolean(current.hostId && current.hostId === user.uid);
+  let isAuthorizedAdmin = false;
+  if (!isOwner) {
+    const authResult = await authorizeAdminRequest(user, ADMIN_PERMISSIONS.HOSTS_MANAGE);
+    isAuthorizedAdmin = Boolean(authResult.authorized);
+  }
+
+  if (!isOwner && !isAuthorizedAdmin) {
+    return {
+      statusCode: 403,
+      body: { success: false, error: 'Forbidden: Only the offering owner or an authorized administrator can delete this experience.' },
+    };
+  }
+
+  await docRef.delete();
+
+  return {
+    statusCode: 200,
+    body: { success: true, id: activityId, deleted: true },
+  };
+}
+
+/**
+ * Authoritative handler for synchronizing host listings & experiences upon verification status changes
+ * (POST /api/admin/hosts/sync-listings).
+ */
+export async function handleAdminSyncHostListings(params: {
+  hostId: string;
+  isHostVerified: boolean;
+  user: AuthenticatedAdminIdentity | null;
+  adminDb: any;
+}): Promise<RouteActionResult> {
+  const { hostId, isHostVerified, user, adminDb } = params;
+
+  const authResult = await authorizeAdminRequest(user, ADMIN_PERMISSIONS.HOSTS_MANAGE);
+  if (!authResult.authorized) {
+    return {
+      statusCode: authResult.statusCode,
+      body: {
+        success: false,
+        error: authResult.error || 'Forbidden: Administrator privileges required with hosts:manage permission.',
+      },
+    };
+  }
+
+  if (!hostId || typeof hostId !== 'string') {
+    return { statusCode: 400, body: { success: false, error: 'hostId is required as a string.' } };
+  }
+
+  const verified = Boolean(isHostVerified);
+  const listingsSnap = await adminDb.collection('listings').where('hostId', '==', hostId).get();
+  const activitiesSnap = await adminDb.collection('activities_trips').where('hostId', '==', hostId).get();
+
+  if (listingsSnap.empty && activitiesSnap.empty) {
+    return {
+      statusCode: 200,
+      body: {
+        success: true,
+        totalListingsFound: 0,
+        eligibleListingsUpdated: 0,
+        skippedIneligibleCount: 0,
+      },
+    };
+  }
+
+  let eligibleUpdated = 0;
+  let skippedCount = 0;
+  const serverNow = new Date().toISOString();
+  const batch = adminDb.batch();
+
+  listingsSnap.docs.forEach((docSnap: any) => {
+    const data = docSnap.data();
+    const docRef = adminDb.collection('listings').doc(docSnap.id);
+
+    if (verified) {
+      const hasTitle = Boolean(data.title && String(data.title).trim().length > 0);
+      const hasLocation = Boolean(
+        (data.location && String(data.location).trim().length > 0) ||
+          (data.city && String(data.city).trim().length > 0) ||
+          (data.addressDetails?.city && String(data.addressDetails.city).trim().length > 0) ||
+          (data.coordinates && (data.coordinates.lat || data.coordinates.lng))
+      );
+      const hasPrice = typeof data.price === 'number' && data.price > 0;
+      const hasPhotos =
+        (Array.isArray(data.images) && data.images.length > 0) ||
+        (Array.isArray(data.labeledImages) && data.labeledImages.length > 0);
+
+      if (!hasTitle || !hasLocation || !hasPrice) {
+        skippedCount++;
+        return;
+      }
+
+      const isSuspended =
+        data.isSuspended === true ||
+        data.suspended === true ||
+        data.status === 'suspended' ||
+        data.accountStatus === 'suspended';
+      if (isSuspended || data.status === 'rejected') {
+        skippedCount++;
+        return;
+      }
+
+      const updates: Record<string, any> = {
+        isHostVerified: true,
+        updatedAt: serverNow,
+      };
+
+      const isDraft = data.status === 'draft';
+      const currentStatus = data.status;
+      if (!isDraft && hasPhotos) {
+        if (
+          !currentStatus ||
+          currentStatus === 'pending' ||
+          currentStatus === 'pending_approval' ||
+          currentStatus === 'pending_verification'
+        ) {
+          updates.status = 'published';
+        }
+      }
+
+      batch.update(docRef, updates);
+      eligibleUpdated++;
+    } else {
+      batch.update(docRef, {
+        isHostVerified: false,
+        updatedAt: serverNow,
+      });
+      eligibleUpdated++;
+    }
+  });
+
+  activitiesSnap.docs.forEach((docSnap: any) => {
+    const data = docSnap.data();
+    const docRef = adminDb.collection('activities_trips').doc(docSnap.id);
+
+    if (verified) {
+      const isSuspended =
+        data.isSuspended === true ||
+        data.suspended === true ||
+        data.status === 'suspended';
+      if (isSuspended || data.status === 'rejected') {
+        skippedCount++;
+        return;
+      }
+
+      const updates: Record<string, any> = {
+        isHostVerified: true,
+        updatedAt: serverNow,
+      };
+
+      const isDraft = data.status === 'draft';
+      const currentStatus = data.status;
+      if (!isDraft) {
+        if (
+          !currentStatus ||
+          currentStatus === 'pending' ||
+          currentStatus === 'pending_approval' ||
+          currentStatus === 'pending_verification'
+        ) {
+          updates.status = 'published';
+        }
+      }
+
+      batch.update(docRef, updates);
+      eligibleUpdated++;
+    } else {
+      batch.update(docRef, {
+        isHostVerified: false,
+        updatedAt: serverNow,
+      });
+      eligibleUpdated++;
+    }
+  });
+
+  if (eligibleUpdated > 0) {
+    await batch.commit();
+  }
+
+  return {
+    statusCode: 200,
+    body: {
+      success: true,
+      totalListingsFound: listingsSnap.size + activitiesSnap.size,
+      eligibleListingsUpdated: eligibleUpdated,
+      skippedIneligibleCount: skippedCount,
+    },
+  };
+}
+
+/**
+ * Authoritative handler for administrator verification approval/rejection of a host
+ * (POST /api/admin/hosts/:hostId/verify).
+ */
+export async function handleAdminVerifyHost(params: {
+  hostId: string;
+  status?: string;
+  adminNotes?: string;
+  user: AuthenticatedAdminIdentity | null;
+  adminDb: any;
+  ipAddress?: string;
+}): Promise<RouteActionResult> {
+  const { hostId, status = 'verified', adminNotes = '', user, adminDb, ipAddress } = params;
+
+  const authResult = await authorizeAdminRequest(user, ADMIN_PERMISSIONS.HOSTS_MANAGE);
+  if (!authResult.authorized) {
+    return {
+      statusCode: authResult.statusCode,
+      body: {
+        success: false,
+        error: authResult.error || 'Forbidden: Administrator privileges required with hosts:manage permission.',
+      },
+    };
+  }
+
+  if (!hostId || typeof hostId !== 'string') {
+    return { statusCode: 400, body: { success: false, error: 'hostId parameter is required.' } };
+  }
+
+  const serverNow = new Date().toISOString();
+
+  const userDocRef = adminDb.collection('users').doc(hostId);
+  const userDoc = await userDocRef.get();
+  if (userDoc.exists) {
+    const udata = userDoc.data() || {};
+    if (udata.accountStatus === 'suspended' || udata.isSuspended === true) {
+      return {
+        statusCode: 400,
+        body: {
+          success: false,
+          error: 'Cannot approve verification: Host account is under active administrative suspension.',
+        },
+      };
+    }
+  }
+
+  let verifDocId: string | null = null;
+  const verifSnap = await adminDb.collection('verifications').where('userId', '==', hostId).get();
+  if (!verifSnap.empty) {
+    const sorted = verifSnap.docs
+      .map((d: any) => ({ id: d.id, ...d.data() }))
+      .sort((a: any, b: any) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
+    verifDocId = sorted[0].id;
+  }
+
+  const isApproving = status === 'verified';
+  const batch = adminDb.batch();
+
+  if (verifDocId) {
+    const vRef = adminDb.collection('verifications').doc(verifDocId);
+    batch.update(vRef, {
+      status,
+      adminNotes: String(adminNotes || ''),
+      reviewedAt: serverNow,
+      reviewedBy: user?.email || 'mozbookinfo@gmail.com',
+    });
+  }
+
+  if (userDoc.exists) {
+    batch.update(userDocRef, {
+      verificationStatus: status,
+      isHostVerified: isApproving,
+      verifiedAt: isApproving ? serverNow : null,
+    });
+  } else {
+    batch.set(
+      userDocRef,
+      {
+        uid: hostId,
+        verificationStatus: status,
+        isHostVerified: isApproving,
+        verifiedAt: isApproving ? serverNow : null,
+        createdAt: serverNow,
+      },
+      { merge: true }
+    );
+  }
+
+  const listingsSnap = await adminDb.collection('listings').where('hostId', '==', hostId).get();
+  let publishedCount = 0;
+  let draftIncompleteCount = 0;
+
+  listingsSnap.docs.forEach((docSnap: any) => {
+    const data = docSnap.data();
+    const docRef = adminDb.collection('listings').doc(docSnap.id);
+
+    if (isApproving) {
+      const hasTitle = Boolean(data.title && String(data.title).trim().length > 0);
+      const hasLocation = Boolean(
+        (data.location && String(data.location).trim().length > 0) ||
+          (data.city && String(data.city).trim().length > 0) ||
+          (data.addressDetails?.city && String(data.addressDetails.city).trim().length > 0) ||
+          (data.coordinates && (data.coordinates.lat || data.coordinates.lng))
+      );
+      const hasPrice = typeof data.price === 'number' && data.price > 0;
+      const hasPhotos =
+        (Array.isArray(data.images) && data.images.length > 0) ||
+        (Array.isArray(data.labeledImages) && data.labeledImages.length > 0);
+      const isSuspended = data.isSuspended === true || data.status === 'suspended';
+      const isDraft = data.status === 'draft';
+
+      if (isSuspended || data.status === 'rejected') {
+        return;
+      }
+
+      const updates: Record<string, any> = {
+        isHostVerified: true,
+        updatedAt: serverNow,
+      };
+
+      if (hasTitle && hasLocation && hasPrice && hasPhotos && !isDraft) {
+        if (
+          !data.status ||
+          data.status === 'pending' ||
+          data.status === 'pending_approval' ||
+          data.status === 'pending_verification'
+        ) {
+          updates.status = 'published';
+          publishedCount++;
+        }
+      } else {
+        updates.status = 'draft';
+        draftIncompleteCount++;
+      }
+
+      batch.update(docRef, updates);
+    } else {
+      batch.update(docRef, {
+        isHostVerified: false,
+        updatedAt: serverNow,
+      });
+    }
+  });
+
+  const activitiesSnap = await adminDb.collection('activities_trips').where('hostId', '==', hostId).get();
+  activitiesSnap.docs.forEach((docSnap: any) => {
+    const data = docSnap.data();
+    const docRef = adminDb.collection('activities_trips').doc(docSnap.id);
+
+    if (isApproving) {
+      if (data.isSuspended || data.status === 'suspended' || data.status === 'rejected') {
+        return;
+      }
+      const updates: Record<string, any> = {
+        isHostVerified: true,
+        updatedAt: serverNow,
+      };
+      if (!data.status || data.status === 'pending' || data.status === 'pending_approval') {
+        updates.status = 'published';
+        publishedCount++;
+      }
+      batch.update(docRef, updates);
+    } else {
+      batch.update(docRef, {
+        isHostVerified: false,
+        updatedAt: serverNow,
+      });
+    }
+  });
+
+  const auditRef = adminDb.collection('admin_audit_logs').doc();
+  batch.set(auditRef, {
+    id: auditRef.id,
+    adminUid: user?.uid || 'admin',
+    adminEmail: user?.email || 'mozbookinfo@gmail.com',
+    action: isApproving ? 'HOST_APPROVED' : 'HOST_VERIFICATION_UPDATED',
+    category: 'COMPLIANCE',
+    targetType: 'HostVerification',
+    targetId: hostId,
+    metadata: {
+      hostId,
+      status,
+      adminNotes,
+      publishedCount,
+      totalListings: listingsSnap.size + activitiesSnap.size,
+    },
+    timestamp: serverNow,
+    ipAddress: ipAddress || 'internal',
+  });
+
+  await batch.commit();
+
+  return {
+    statusCode: 200,
+    body: {
+      success: true,
+      hostId,
+      verificationStatus: status,
+      totalListingsFound: listingsSnap.size + activitiesSnap.size,
+      publishedCount,
+      draftIncompleteCount,
+    },
+  };
+}
+

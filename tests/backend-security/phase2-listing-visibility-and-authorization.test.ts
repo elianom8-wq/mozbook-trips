@@ -470,11 +470,12 @@ describe('MozBook — Phase 2: Listing Visibility & Host Authorization Remediati
       // Verify legacy listing status was published
       expect(rulesContent).toContain('resource.data.status == \'published\'');
 
-      // Verify special_offers parent listing check
-      expect(rulesContent).toContain('match /special_offers/{offerId}');
-      expect(rulesContent).toContain('exists(/databases/$(database)/documents/listings/$(request.resource.data.listingId))');
-      expect(rulesContent).toContain('request.resource.data.hostId == resource.data.hostId');
-      expect(rulesContent).toContain('request.resource.data.listingId == resource.data.listingId');
+      // Verify special_offers allows public read and locks direct client writes
+      const offersBlock = rulesContent.match(/match \/special_offers\/\{offerId\}\s*\{[\s\S]*?\n    \}/)?.[0] || '';
+      expect(offersBlock).toContain('allow read: if true;');
+      expect(offersBlock).toContain('allow create: if false;');
+      expect(offersBlock).toContain('allow update: if false;');
+      expect(offersBlock).toContain('allow delete: if false;');
     });
 
     it('Case 28: Showcase MOCK_LISTINGS are explicitly published and publicly resolvable via getListingById without auth', async () => {
@@ -504,7 +505,9 @@ describe('MozBook — Phase 2: Listing Visibility & Host Authorization Remediati
       const rulesContent = fs.readFileSync(rulesPath, 'utf8');
       const listingsBlock = rulesContent.match(/match \/listings\/\{listingId\}\s*\{[\s\S]*?\n    \}/)?.[0] || '';
 
-      expect(listingsBlock).toContain("affectedKeys().hasAny(['isHostVerified'])");
+      expect(listingsBlock).toContain('allow create: if false;');
+      expect(listingsBlock).toContain('allow update: if false;');
+      expect(listingsBlock).toContain('allow delete: if false;');
 
       const ownerListing: FirestoreDocument = {
         data: { ...publishedListing.data, isHostVerified: false },

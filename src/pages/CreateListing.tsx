@@ -1155,7 +1155,7 @@ export default function CreateListing() {
                     {restoredDraftNotice.title 
                       ? `We safely recovered your in-progress draft for "${restoredDraftNotice.title}".`
                       : 'We safely recovered your in-progress listing details, photos, and configurations.'}
-                    {restoredDraftNotice.savedAt && ` (Saved: ${new Date(restoredDraftNotice.savedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})`}
+                    {restoredDraftNotice.savedAt && ` (Saved: ${new Date(restoredDraftNotice.savedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', timeZone: 'Africa/Maputo' })})`}
                   </p>
                 </div>
               </div>

@@ -57,6 +57,26 @@ export interface CancellationPolicyTierConfig {
 export const CANCELLATION_POLICY_VERSION = '1.0.0';
 export const MOZAMBIQUE_TIMEZONE = 'Africa/Maputo'; // CAT (UTC+2)
 
+export function formatTimestampInMaputoCat(isoTimestamp: string): string {
+  const parsed = new Date(isoTimestamp);
+  if (Number.isNaN(parsed.getTime())) {
+    return `${isoTimestamp} CAT`;
+  }
+  const datePart = parsed.toLocaleDateString('en-GB', {
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+    timeZone: MOZAMBIQUE_TIMEZONE,
+  });
+  const timePart = parsed.toLocaleTimeString('en-GB', {
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+    timeZone: MOZAMBIQUE_TIMEZONE,
+  });
+  return `${datePart} at ${timePart} CAT`;
+}
+
 export const CANCELLATION_POLICY_TIERS: Record<CancellationTierId, CancellationPolicyTierConfig> = {
   flexible: {
     tierId: 'flexible',
@@ -343,13 +363,14 @@ export function evaluateCancellationSettlement(params: {
     deadlineIso = snapshot.deadlineIso;
     const deadlineMs = new Date(snapshot.deadlineIso).getTime();
     isPastDeadline = cancelledTimeMs > deadlineMs;
+    const formattedDeadlineCat = formatTimestampInMaputoCat(snapshot.deadlineIso);
 
     if (!isPastDeadline) {
       refundPercent = snapshot.refundPercentBeforeDeadline ?? 100;
-      explanation = `Customer cancelled before policy deadline (${snapshot.deadlineIso} CAT). Entitled to ${refundPercent}% refund under ${snapshot.tierName} policy.`;
+      explanation = `Customer cancelled before policy deadline (${formattedDeadlineCat}). Entitled to ${refundPercent}% refund under ${snapshot.tierName} policy.`;
     } else {
       refundPercent = snapshot.refundPercentAfterDeadline ?? 0;
-      explanation = `Customer cancelled after policy deadline (${snapshot.deadlineIso} CAT). Entitled to ${refundPercent}% refund under ${snapshot.tierName} policy.`;
+      explanation = `Customer cancelled after policy deadline (${formattedDeadlineCat}). Entitled to ${refundPercent}% refund under ${snapshot.tierName} policy.`;
     }
   }
   // 7. LEGACY BOOKING FALLBACK (No Snapshot fabricated)

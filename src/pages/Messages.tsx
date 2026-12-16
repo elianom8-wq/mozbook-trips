@@ -749,7 +749,8 @@ export default function Messages() {
                               <span>
                                 {new Date(msg.createdAt).toLocaleTimeString([], {
                                   hour: '2-digit',
-                                  minute: '2-digit'
+                                  minute: '2-digit',
+                                  timeZone: 'Africa/Maputo'
                                 })}
                               </span>
                               {isFromMe && (

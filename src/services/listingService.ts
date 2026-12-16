@@ -5,14 +5,11 @@ import {
   doc, 
   addDoc, 
   updateDoc,
-  setDoc,
-  deleteDoc,
   query, 
   where, 
   serverTimestamp,
   onSnapshot,
-  orderBy,
-  writeBatch
+  orderBy
 } from 'firebase/firestore';
 import { db, auth } from '../firebase';
 import { MOCK_LISTINGS } from '../data/mockListings';
@@ -678,6 +675,34 @@ export const updateListing = async (id: string, updates: Partial<Listing>): Prom
   const resJson = await res.json().catch(() => ({}));
   if (!res.ok || !resJson?.success) {
     throw new Error(resJson?.error || `Listing update rejected (HTTP ${res.status}).`);
+  }
+
+  return true;
+};
+
+export const deleteListing = async (id: string): Promise<boolean> => {
+  if (!id) return false;
+
+  const currentUser = auth.currentUser;
+  if (!currentUser || typeof (currentUser as any).getIdToken !== 'function') {
+    throw new Error('Authentication required: You must be signed in to delete a listing.');
+  }
+
+  const idToken = await currentUser.getIdToken();
+  if (!idToken) {
+    throw new Error('Authentication required: Missing valid session token.');
+  }
+
+  const res = await fetch(`/api/listings/${id}`, {
+    method: 'DELETE',
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+    },
+  });
+
+  const resJson = await res.json().catch(() => ({}));
+  if (!res.ok || !resJson?.success) {
+    throw new Error(resJson?.error || `Failed to delete listing (HTTP ${res.status}).`);
   }
 
   return true;
@@ -1358,133 +1383,59 @@ export const syncHostListingsVerification = async (
     };
   }
 
-  // 1. Authoritative server-side execution if authenticated
-  if (auth.currentUser && typeof fetch !== 'undefined') {
-    try {
-      const idToken = await auth.currentUser.getIdToken();
-      const res = await fetch('/api/admin/hosts/sync-listings', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${idToken}`,
-          'x-user-id': auth.currentUser.uid,
-          'x-user-email': auth.currentUser.email || ''
-        },
-        body: JSON.stringify({
-          hostId: userId,
-          isHostVerified
-        })
-      });
-
-      if (res.ok) {
-        const data = await res.json();
-        return {
-          success: true,
-          totalListingsFound: data.totalListingsFound || 0,
-          eligibleListingsUpdated: data.eligibleListingsUpdated || 0,
-          skippedIneligibleCount: data.skippedIneligibleCount || 0
-        };
-      }
-    } catch (apiErr) {
-      console.warn('Backend sync-listings call fell through to client batch:', apiErr);
-    }
+  const currentUser = auth.currentUser;
+  if (!currentUser || typeof (currentUser as any).getIdToken !== 'function') {
+    return {
+      success: false,
+      totalListingsFound: 0,
+      eligibleListingsUpdated: 0,
+      skippedIneligibleCount: 0,
+      error: 'Authentication required: Administrator session is required to synchronize host listings.'
+    };
   }
 
-  const path = COLLECTION;
   try {
-    const q = query(collection(db, path), where('hostId', '==', userId));
-    const snap = await getDocs(q);
-
-    if (snap.empty) {
+    const idToken = await currentUser.getIdToken();
+    if (!idToken) {
       return {
-        success: true,
+        success: false,
         totalListingsFound: 0,
         eligibleListingsUpdated: 0,
-        skippedIneligibleCount: 0
+        skippedIneligibleCount: 0,
+        error: 'Authentication required: Missing valid session token.'
       };
     }
 
-    const batch = writeBatch(db);
-    let updatedCount = 0;
-    let skippedCount = 0;
-
-    snap.docs.forEach((docSnap) => {
-      const data = docSnap.data() as Listing;
-      const docRef = doc(db, COLLECTION, docSnap.id);
-
-      if (isHostVerified) {
-        const eligibility = evaluateListingAutoPublishEligibility(data);
-
-        if (!eligibility.eligibleForVerifiedBadge) {
-          skippedCount++;
-          return;
-        }
-
-        const updates: Record<string, any> = {
-          isHostVerified: true,
-          updatedAt: serverTimestamp()
-        };
-
-        // If eligible for auto-publishing and currently pending/unapproved
-        if (eligibility.eligibleForAutoPublish) {
-          const currentStatus = (data as any).status;
-          if (!currentStatus || currentStatus === 'pending' || currentStatus === 'pending_approval' || currentStatus === 'pending_verification') {
-            updates.status = 'published';
-          }
-        }
-
-        batch.update(docRef, updates);
-        updatedCount++;
-      } else {
-        // Revoke / unverify
-        batch.update(docRef, {
-          isHostVerified: false,
-          updatedAt: serverTimestamp()
-        });
-        updatedCount++;
-      }
+    const res = await fetch('/api/admin/hosts/sync-listings', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${idToken}`,
+        'x-user-id': currentUser.uid,
+        'x-user-email': currentUser.email || ''
+      },
+      body: JSON.stringify({
+        hostId: userId,
+        isHostVerified
+      })
     });
 
-    // Also sync activities_trips for this host
-    try {
-      const actSnap = await getDocs(query(collection(db, 'activities_trips'), where('hostId', '==', userId)));
-      if (!actSnap.empty) {
-        actSnap.docs.forEach((docSnap) => {
-          const actData = docSnap.data();
-          const docRef = doc(db, 'activities_trips', docSnap.id);
-
-          if (isHostVerified) {
-            const updates: Record<string, any> = {
-              isHostVerified: true,
-              updatedAt: serverTimestamp()
-            };
-            if (!actData.status || actData.status === 'pending' || actData.status === 'pending_approval' || actData.status === 'pending_verification') {
-              updates.status = 'published';
-            }
-            batch.update(docRef, updates);
-            updatedCount++;
-          } else {
-            batch.update(docRef, {
-              isHostVerified: false,
-              updatedAt: serverTimestamp()
-            });
-            updatedCount++;
-          }
-        });
-      }
-    } catch (actErr) {
-      console.warn('Note: activities_trips sync query fallback:', actErr);
-    }
-
-    if (updatedCount > 0) {
-      await batch.commit();
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.success) {
+      return {
+        success: false,
+        totalListingsFound: 0,
+        eligibleListingsUpdated: 0,
+        skippedIneligibleCount: 0,
+        error: data?.error || `Failed to synchronize host listings (HTTP ${res.status}).`
+      };
     }
 
     return {
       success: true,
-      totalListingsFound: snap.size,
-      eligibleListingsUpdated: updatedCount,
-      skippedIneligibleCount: skippedCount
+      totalListingsFound: data.totalListingsFound || 0,
+      eligibleListingsUpdated: data.eligibleListingsUpdated || 0,
+      skippedIneligibleCount: data.skippedIneligibleCount || 0
     };
   } catch (err: any) {
     console.error('Error synchronizing host listings verification:', err);
@@ -1507,84 +1458,68 @@ export interface UpdateVerificationStatusResult {
 }
 
 export const updateVerificationStatus = async (
-  verificationId: string, 
+  _verificationId: string, 
   userId: string,
   status: VerificationStatus, 
   adminNotes?: string
 ): Promise<UpdateVerificationStatusResult> => {
-  // Authoritative server-side execution if authenticated
-  if (auth.currentUser && typeof fetch !== 'undefined') {
-    try {
-      const idToken = await auth.currentUser.getIdToken();
-      const res = await fetch(`/api/admin/hosts/${userId}/verify`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${idToken}`,
-          'x-user-id': auth.currentUser.uid,
-          'x-user-email': auth.currentUser.email || ''
-        },
-        body: JSON.stringify({
-          status,
-          adminNotes: adminNotes || ''
-        })
-      });
-
-      if (res.ok) {
-        const data = await res.json();
-        return {
-          success: true,
-          verificationUpdated: true,
-          userProfileUpdated: true,
-          listingSyncResult: {
-            success: true,
-            totalListingsFound: data.totalListingsFound || 0,
-            eligibleListingsUpdated: data.publishedCount || 0,
-            skippedIneligibleCount: data.draftIncompleteCount || 0
-          }
-        };
-      }
-    } catch (apiErr) {
-      console.warn('Backend /api/admin/hosts/:userId/verify fell through to client batch:', apiErr);
-    }
+  const currentUser = auth.currentUser;
+  if (!currentUser || typeof (currentUser as any).getIdToken !== 'function') {
+    return {
+      success: false,
+      verificationUpdated: false,
+      userProfileUpdated: false,
+      error: 'Authentication required: Administrator session is required to verify hosts.'
+    };
   }
 
-  const path = `${VERIFICATIONS_COLLECTION}/${verificationId}`;
   try {
-    await updateDoc(doc(db, VERIFICATIONS_COLLECTION, verificationId), {
-      status,
-      adminNotes: adminNotes || '',
-      reviewedAt: serverTimestamp(),
-      reviewedBy: auth.currentUser?.email || 'mozbookinfo@gmail.com',
-    });
-
-    let userProfileUpdated = false;
-    try {
-      await updateDoc(doc(db, 'users', userId), {
-        verificationStatus: status,
-        verifiedAt: status === 'verified' ? serverTimestamp() : null,
-      });
-      userProfileUpdated = true;
-    } catch (e) {
-      console.warn('Could not update user doc verificationStatus', e);
+    const idToken = await currentUser.getIdToken();
+    if (!idToken) {
+      return {
+        success: false,
+        verificationUpdated: false,
+        userProfileUpdated: false,
+        error: 'Authentication required: Missing valid session token.'
+      };
     }
 
-    // Synchronize eligible existing listings for this host
-    let listingSyncResult: HostListingSyncResult | undefined;
-    if (status === 'verified') {
-      listingSyncResult = await syncHostListingsVerification(userId, true);
-    } else if (status === 'rejected') {
-      listingSyncResult = await syncHostListingsVerification(userId, false);
+    const res = await fetch(`/api/admin/hosts/${userId}/verify`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${idToken}`,
+        'x-user-id': currentUser.uid,
+        'x-user-email': currentUser.email || ''
+      },
+      body: JSON.stringify({
+        status,
+        adminNotes: adminNotes || ''
+      })
+    });
+
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.success) {
+      return {
+        success: false,
+        verificationUpdated: false,
+        userProfileUpdated: false,
+        error: data?.error || `Host verification request rejected (HTTP ${res.status}).`
+      };
     }
 
     return {
       success: true,
       verificationUpdated: true,
-      userProfileUpdated,
-      listingSyncResult
+      userProfileUpdated: true,
+      listingSyncResult: {
+        success: true,
+        totalListingsFound: data.totalListingsFound || 0,
+        eligibleListingsUpdated: data.publishedCount || 0,
+        skippedIneligibleCount: data.draftIncompleteCount || 0
+      }
     };
   } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
     return {
       success: false,
       verificationUpdated: false,

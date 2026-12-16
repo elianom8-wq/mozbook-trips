@@ -39,6 +39,7 @@ import { initializeApp as initAdminApp, getApps as getAdminApps, App as AdminApp
 import { getFirestore as getAdminFirestore, Firestore as AdminFirestore, FieldValue as AdminFieldValue } from 'firebase-admin/firestore';
 import { isShowcaseListingId } from '../data/mockListings';
 import { getTodayInMaputoIso, isStrictlyIsoDate } from '../utils/minimumStay';
+import { calculateCommission } from '../config/platformCommission';
 
 let adminAppInstance: AdminApp | null = null;
 let adminDbInstance: AdminFirestore | null = null;
@@ -159,22 +160,41 @@ export async function createPaymentIntent(
     throw new PaySuiteError('Showcase Property — Payments Unavailable. Demonstration listings cannot initiate payments.', 400);
   }
 
-  // 1. Fetch authoritative booking from Firestore
+  // 1. Fetch authoritative booking from Firestore (Admin SDK primary, REST/client fallback)
   let targetCollection = 'bookings';
   if (bookingCategory === 'activity' || bookingCategory === 'trip') {
     targetCollection = 'activity_bookings';
   }
 
-  let bookingDoc = await fetchFirestoreDocument(targetCollection, bookingId, authenticatedUser.idToken);
+  let bookingDoc: { exists: boolean; data: () => any } = { exists: false, data: () => null };
   let resolvedCategory: 'stay' | 'activity' | 'trip' = bookingCategory;
 
-  // Fallback: If not found in primary collection, check alternate collection
-  if (!bookingDoc.exists && targetCollection === 'bookings') {
-    const actDoc = await fetchFirestoreDocument('activity_bookings', bookingId, authenticatedUser.idToken);
-    if (actDoc.exists) {
-      bookingDoc = actDoc;
-      targetCollection = 'activity_bookings';
-      resolvedCategory = 'activity';
+  try {
+    const adminDb = getPrivilegedFirestore();
+    const adminSnap = await adminDb.collection(targetCollection).doc(bookingId).get();
+    if (adminSnap.exists) {
+      bookingDoc = { exists: true, data: () => adminSnap.data() };
+    } else if (targetCollection === 'bookings') {
+      const altSnap = await adminDb.collection('activity_bookings').doc(bookingId).get();
+      if (altSnap.exists) {
+        bookingDoc = { exists: true, data: () => altSnap.data() };
+        targetCollection = 'activity_bookings';
+        resolvedCategory = 'activity';
+      }
+    }
+  } catch {
+    // Fallback to REST / client lookup when privileged Admin SDK is unavailable
+  }
+
+  if (!bookingDoc.exists) {
+    bookingDoc = await fetchFirestoreDocument(targetCollection, bookingId, authenticatedUser.idToken);
+    if (!bookingDoc.exists && targetCollection === 'bookings') {
+      const actDoc = await fetchFirestoreDocument('activity_bookings', bookingId, authenticatedUser.idToken);
+      if (actDoc.exists) {
+        bookingDoc = actDoc;
+        targetCollection = 'activity_bookings';
+        resolvedCategory = 'activity';
+      }
     }
   }
 
@@ -222,19 +242,31 @@ export async function createPaymentIntent(
     );
   }
 
-  // 4c. Validate unpaid reservation hold has not expired (unless protected by active in-flight window)
-  const { inspectBookingHoldState } = await import('./inventoryService');
-  const holdState = await inspectBookingHoldState(bookingId, resolvedCategory, booking, Date.now());
-  if (!holdState.isActive) {
-    throw new PaySuiteError(
-      'Your reservation hold has expired. Please create a new reservation to confirm availability.',
-      400
-    );
+  // 4c. Validate unpaid reservation hold or atomically re-acquire capacity on failed-payment retry
+  const { inspectBookingHoldState, reacquireInventoryHoldForRetry, markPaymentInFlight, InventoryError } = await import('./inventoryService');
+  if (booking.paymentStatus === 'failed') {
+    try {
+      await reacquireInventoryHoldForRetry(bookingId, resolvedCategory, booking);
+    } catch (retryErr: any) {
+      if (retryErr instanceof InventoryError) {
+        throw new PaySuiteError(retryErr.message, retryErr.statusCode);
+      }
+      throw new PaySuiteError(retryErr?.message || 'Unable to re-acquire inventory hold for retry.', 409);
+    }
+  } else {
+    const holdState = await inspectBookingHoldState(bookingId, resolvedCategory, booking, Date.now());
+    if (!holdState.isActive) {
+      throw new PaySuiteError(
+        'Your reservation hold has expired. Please create a new reservation to confirm availability.',
+        400
+      );
+    }
   }
 
   // 5. Authoritative amount extraction (STRICT SECURITY: Ignore any client amount!)
   const authoritativeAmount = Number(booking.totalAmount || booking.totalMzn || 0);
-  if (!authoritativeAmount || isNaN(authoritativeAmount) || authoritativeAmount <= 0) {
+  const roundedAuthoritativeAmount = Math.round(authoritativeAmount);
+  if (!roundedAuthoritativeAmount || isNaN(roundedAuthoritativeAmount) || roundedAuthoritativeAmount <= 0) {
     throw new PaySuiteError('Authoritative booking record does not have a valid payable amount.', 400);
   }
 
@@ -248,43 +280,79 @@ export async function createPaymentIntent(
   const hostId = booking.hostId || 'unknown_host';
   const travelGroupId = booking.travelGroupId || undefined;
 
-  // 7. Duplicate payment check (Idempotency)
-  // Check if a pending payment intent already exists for this booking in the payments collection
+  // 7. Duplicate payment check (Idempotency via privileged Admin SDK primary + client fallback)
+  const pendingCandidates: PaymentLedgerEntry[] = [];
   try {
-    const paymentsColl = collection(db, 'payments');
-    const existingQ = query(
-      paymentsColl,
-      where('bookingId', '==', bookingId),
-      where('status', '==', 'pending')
-    );
-    const existingSnap = await getDocs(existingQ);
-
-    if (!existingSnap.empty) {
-      // Find the most recent pending payment intent
-      const existingDoc = existingSnap.docs[0];
-      const existingData = existingDoc.data() as PaymentLedgerEntry;
-
-      // If created within the last 15 minutes and has checkoutUrl, safely reuse
-      const createdAt = new Date(existingData.createdAt).getTime();
-      const ageMinutes = (Date.now() - createdAt) / (1000 * 60);
-
-      if (ageMinutes < 15 && existingData.checkoutUrl) {
-        console.log(`[PaymentService] Reusing active pending payment intent '${existingData.id}' for booking '${bookingId}'`);
-        return {
-          success: true,
-          paymentId: existingData.id,
-          bookingId,
-          bookingRef: existingData.bookingRef,
-          amount: existingData.amount,
-          currency: 'MZN',
-          checkoutUrl: existingData.checkoutUrl,
-          status: 'pending',
-          reusedExisting: true
-        };
-      }
+    const adminDb = getPrivilegedFirestore();
+    const adminExistingSnap = await adminDb
+      .collection('payments')
+      .where('bookingId', '==', bookingId)
+      .where('status', '==', 'pending')
+      .get();
+    if (!adminExistingSnap.empty) {
+      adminExistingSnap.forEach((d: any) => {
+        pendingCandidates.push({ id: d.id, ...d.data() } as PaymentLedgerEntry);
+      });
     }
-  } catch (lookupErr) {
-    console.warn('[PaymentService] Error checking existing pending payments:', lookupErr);
+  } catch {
+    // Admin SDK unavailable in mocked test context; fall through to client query fallback
+  }
+
+  if (pendingCandidates.length === 0) {
+    try {
+      const paymentsColl = collection(db, 'payments');
+      const existingQ = query(
+        paymentsColl,
+        where('bookingId', '==', bookingId),
+        where('status', '==', 'pending')
+      );
+      const existingSnap = await getDocs(existingQ);
+      if (!existingSnap.empty) {
+        existingSnap.docs.forEach((d) => {
+          pendingCandidates.push({ id: d.id, ...(d.data() as any) } as PaymentLedgerEntry);
+        });
+      }
+    } catch (lookupErr) {
+      console.warn('[PaymentService] Error checking existing pending payments:', lookupErr);
+    }
+  }
+
+  if (pendingCandidates.length > 0) {
+    pendingCandidates.sort(
+      (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+    );
+    const existingData = pendingCandidates[0];
+    const createdAt = new Date(existingData.createdAt || 0).getTime();
+    const ageMinutes = (Date.now() - createdAt) / (1000 * 60);
+    const methodCompatible =
+      !paymentMethod ||
+      !existingData.paymentMethod ||
+      existingData.paymentMethod === paymentMethod;
+
+    if (
+      ageMinutes < 15 &&
+      existingData.checkoutUrl &&
+      methodCompatible &&
+      Math.round(Number(existingData.amount || 0)) === roundedAuthoritativeAmount
+    ) {
+      console.log(`[PaymentService] Reusing active pending payment intent '${existingData.id}' for booking '${bookingId}'`);
+      try {
+        await markPaymentInFlight(bookingId, resolvedCategory);
+      } catch {
+        // Non-fatal
+      }
+      return {
+        success: true,
+        paymentId: existingData.id,
+        bookingId,
+        bookingRef: existingData.bookingRef || bookingRef,
+        amount: roundedAuthoritativeAmount,
+        currency: 'MZN',
+        checkoutUrl: existingData.checkoutUrl,
+        status: 'pending',
+        reusedExisting: true
+      };
+    }
   }
 
   // 8. Construct unique MozBook Payment Registry ID
@@ -297,7 +365,7 @@ export async function createPaymentIntent(
 
   // 9. Call PaySuite production API
   const paysuiteResponse = await requestPaySuitePayment({
-    amount: authoritativeAmount,
+    amount: roundedAuthoritativeAmount,
     reference: bookingRef,
     description: `MozBook reservation ${bookingRef} (${resolvedCategory})`,
     method: paymentMethod,
@@ -315,12 +383,12 @@ export async function createPaymentIntent(
     payerUserId: authenticatedUser.uid,
     payerName: authenticatedUser.displayName || booking.customerName || 'Guest Traveler',
     payerEmail: authenticatedUser.email || booking.customerEmail || '',
-    payerPhone: booking.customerPhone || undefined,
+    ...(booking.customerPhone ? { payerPhone: booking.customerPhone } : {}),
     hostId,
-    travelGroupId,
-    amount: authoritativeAmount,
+    ...(travelGroupId ? { travelGroupId } : {}),
+    amount: roundedAuthoritativeAmount,
     currency: 'MZN',
-    paymentMethod,
+    ...(paymentMethod ? { paymentMethod } : {}),
     status: 'pending',
     checkoutUrl: paysuiteResponse.checkout_url,
     paysuitePaymentId: paysuiteResponse.id,
@@ -329,33 +397,75 @@ export async function createPaymentIntent(
     updatedAt: nowIso
   };
 
+  let persistedToAdmin = false;
+  let persistedToClient = false;
+  let lastPersistError: any = null;
+
+  try {
+    const adminDb = getPrivilegedFirestore();
+    await adminDb.collection('payments').doc(paymentId).set({
+      ...paymentEntry,
+      createdAtServer: AdminFieldValue.serverTimestamp(),
+      updatedAtServer: AdminFieldValue.serverTimestamp()
+    });
+    persistedToAdmin = true;
+    console.log(`[PaymentService] Successfully recorded payment ledger entry '${paymentId}' via Admin SDK with PaySuite ID '${paysuiteResponse.id}'`);
+  } catch (adminErr: any) {
+    lastPersistError = adminErr;
+    console.warn('[PaymentService] Admin SDK write to payments collection note:', adminErr?.message || adminErr);
+  }
+
   try {
     await setDoc(doc(db, 'payments', paymentId), {
       ...paymentEntry,
       createdAtServer: serverTimestamp(),
       updatedAtServer: serverTimestamp()
     });
-    console.log(`[PaymentService] Successfully recorded payment ledger entry '${paymentId}' with PaySuite ID '${paysuiteResponse.id}'`);
+    persistedToClient = true;
   } catch (regErr: any) {
-    console.error('[PaymentService] Failed to write to payments collection:', regErr);
-    // Even if local firestore write experiences an issue, payment has been generated
+    if (!persistedToAdmin) {
+      lastPersistError = regErr;
+      console.error('[PaymentService] Failed to write to payments collection:', regErr);
+    }
+  }
+
+  if (!persistedToAdmin && !persistedToClient) {
+    throw new PaySuiteError(
+      `Unable to record payment intent in MozBook ledger (${lastPersistError?.message || 'write failed'}). Please retry checkout.`,
+      500
+    );
   }
 
   // 11. Update booking linkage without advancing payment status
   // STRICT RULE: Booking remains status: 'pending', paymentStatus: 'unpaid', fulfillmentStatus: 'unfulfilled'
+  let bookingLinked = false;
   try {
-    await updateDoc(doc(db, targetCollection, bookingId), {
+    const adminDb = getPrivilegedFirestore();
+    await adminDb.collection(targetCollection).doc(bookingId).update({
       paymentId,
       paysuitePaymentId: paysuiteResponse.id,
-      updatedAt: serverTimestamp()
+      updatedAt: nowIso,
+      updatedAtServer: AdminFieldValue.serverTimestamp()
     });
-  } catch (updErr) {
-    console.warn(`[PaymentService] Could not link paymentId on booking '${bookingId}':`, updErr);
+    bookingLinked = true;
+  } catch {
+    // Fallback to client updateDoc when adminDb is unavailable
+  }
+
+  if (!bookingLinked) {
+    try {
+      await updateDoc(doc(db, targetCollection, bookingId), {
+        paymentId,
+        paysuitePaymentId: paysuiteResponse.id,
+        updatedAt: serverTimestamp()
+      });
+    } catch (updErr) {
+      console.warn(`[PaymentService] Could not link paymentId on booking '${bookingId}':`, updErr);
+    }
   }
 
   // 12. Guard in-flight inventory hold against expiration race (Prompt 28C - Part 4)
   try {
-    const { markPaymentInFlight } = await import('./inventoryService');
     await markPaymentInFlight(bookingId, resolvedCategory);
   } catch (holdErr) {
     console.warn(`[PaymentService] Could not mark in-flight inventory hold for booking '${bookingId}':`, holdErr);
@@ -366,7 +476,7 @@ export async function createPaymentIntent(
     paymentId,
     bookingId,
     bookingRef,
-    amount: authoritativeAmount,
+    amount: roundedAuthoritativeAmount,
     currency: 'MZN',
     checkoutUrl: paysuiteResponse.checkout_url,
     status: 'pending',
@@ -478,6 +588,7 @@ export async function processPaySuiteWebhook(
     id: paysuiteId, 
     payment_id: refundPaymentId, 
     amount, 
+    currency: webhookCurrency,
     reference, 
     status: webhookStatus, 
     transaction_id, 
@@ -743,6 +854,16 @@ export async function processPaySuiteWebhook(
     (eventName.startsWith('refund.') && webhookStatus === 'failed');
 
   // 8. Financial and Lifecycle Integrity Checks
+  const normalizedWebhookCurrency = webhookCurrency ? String(webhookCurrency).trim().toUpperCase() : null;
+  if (normalizedWebhookCurrency && normalizedWebhookCurrency !== 'MZN') {
+    console.error(`${logPrefix} Incoming webhook currency mismatch: expected MZN, got '${normalizedWebhookCurrency}'.`);
+    return {
+      success: false,
+      statusCode: 422,
+      error: `Unsupported webhook currency '${normalizedWebhookCurrency}'. PaySuite only processes MZN.`
+    };
+  }
+
   const authoritativeCurrency = (booking.currency || matchedPayment.currency || 'MZN').toUpperCase();
   if (authoritativeCurrency !== 'MZN') {
     console.error(`${logPrefix} Currency mismatch: expected MZN, got '${authoritativeCurrency}'.`);
@@ -969,6 +1090,48 @@ export async function processPaySuiteWebhook(
         });
       } catch (auditErr) {
         console.warn(`${logPrefix} Audit log recording note:`, auditErr);
+      }
+
+      // Create idempotent host notification for the confirmed paid booking
+      try {
+        const resolvedHostId = matchedPayment.hostId || booking.hostId || 'unknown_host';
+        if (resolvedHostId && resolvedHostId !== 'unknown_host') {
+          const notifId = `notif_booking_${matchedPayment.bookingId}`;
+          const notifRef = adminDb.collection('host_notifications').doc(notifId);
+          const existingNotif = await notifRef.get();
+          if (!existingNotif.exists) {
+            const offeringTitle = booking.listingTitle || booking.activityTitle || matchedPayment.bookingRef || 'MozBook Reservation';
+            const guestName = booking.customerName || matchedPayment.payerName || 'Guest Traveler';
+            const bookingEndDate = booking.endDate || booking.checkOutDate || bookingStartDate;
+            const split = calculateCommission(webhookAmount);
+            const nowNotifIso = new Date().toISOString();
+            await notifRef.set({
+              id: notifId,
+              hostId: resolvedHostId,
+              bookingId: matchedPayment.bookingId,
+              bookingRef: matchedPayment.bookingRef || booking.bookingRef || matchedPayment.bookingId,
+              bookingCategory: matchedPayment.bookingCategory || 'stay',
+              paymentId: paymentDocId,
+              type: 'booking_confirmed',
+              title: `New Paid Booking Confirmed: ${offeringTitle}`,
+              message: `${guestName} completed MZN ${webhookAmount.toLocaleString()} payment (Host share: MZN ${split.partnerShare.toLocaleString()}) for ${bookingStartDate}.`,
+              guestName,
+              offeringTitle,
+              startDate: bookingStartDate,
+              endDate: bookingEndDate,
+              amountMzn: webhookAmount,
+              partnerShareMzn: split.partnerShare,
+              commissionMzn: split.commissionAmount,
+              currency: 'MZN',
+              read: false,
+              createdAt: nowNotifIso,
+              updatedAt: nowNotifIso,
+              createdAtServer: AdminFieldValue.serverTimestamp(),
+            });
+          }
+        }
+      } catch (notifErr) {
+        console.warn(`${logPrefix} Host notification creation note:`, notifErr);
       }
 
       return {
@@ -1293,8 +1456,9 @@ export async function createRefundRequest(params: CreateRefundRequestParams): Pr
   // 5. Build Refund Record
   const now = new Date().toISOString();
   const refundId = `ref_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-  const commissionAdjustmentMzn = Math.round(refundAmount * 0.15);
-  const partnerShareAdjustmentMzn = Math.round(refundAmount * 0.85);
+  const refundCommissionSplit = calculateCommission(refundAmount);
+  const commissionAdjustmentMzn = refundCommissionSplit.commissionAmount;
+  const partnerShareAdjustmentMzn = refundCommissionSplit.partnerShare;
 
   const refundRecord: RefundRecord = {
     id: refundId,

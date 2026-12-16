@@ -15,35 +15,75 @@ import {
 let mockUsersDoc: Record<string, any> = {};
 let mockVerificationsDoc: Record<string, any> = {};
 let mockListingsColl: Record<string, any> = {};
+let mockActivitiesTripsColl: Record<string, any> = {};
+let mockAuditLogsColl: Record<string, any> = {};
 let mockAuthUid = 'test_host_pending_1';
 
 function buildTestAdminDb() {
+  const getStore = (name: string): Record<string, any> => {
+    if (name === 'users') return mockUsersDoc;
+    if (name === 'verifications') return mockVerificationsDoc;
+    if (name === 'activities_trips') return mockActivitiesTripsColl;
+    if (name === 'admin_audit_logs') return mockAuditLogsColl;
+    return mockListingsColl;
+  };
+
   return {
     collection: (name: string) => ({
       doc: (id?: string) => {
         const docId = id || 'doc_' + Math.random().toString(36).substring(2, 9);
-        const getStore = () => {
-          if (name === 'users') return mockUsersDoc;
-          if (name === 'verifications') return mockVerificationsDoc;
-          return mockListingsColl;
-        };
         return {
           id: docId,
+          _collName: name,
           get: async () => {
-            const store = getStore();
+            const store = getStore(name);
             const d = store[docId];
             return { exists: Boolean(d), data: () => d, id: docId };
           },
           set: async (data: any) => {
-            getStore()[docId] = { ...data, id: docId };
+            getStore(name)[docId] = { ...data, id: docId };
           },
           update: async (updates: any) => {
-            const store = getStore();
+            const store = getStore(name);
             store[docId] = { ...store[docId], ...updates };
           },
         };
       },
+      where: (field: string, _op: string, val: any) => ({
+        get: async () => {
+          const store = getStore(name);
+          const docs = Object.entries(store)
+            .filter(([, item]) => item?.[field] === val)
+            .map(([docId, item]) => ({ id: docId, data: () => item }));
+          return {
+            empty: docs.length === 0,
+            size: docs.length,
+            docs,
+            forEach: (fn: any) => docs.forEach(fn),
+          };
+        },
+      }),
     }),
+    batch: () => {
+      const ops: Array<() => void> = [];
+      return {
+        update: (docRef: any, updates: any) => {
+          ops.push(() => {
+            const store = getStore(docRef._collName || 'listings');
+            store[docRef.id] = { ...store[docRef.id], ...updates };
+          });
+        },
+        set: (docRef: any, data: any) => {
+          ops.push(() => {
+            const store = getStore(docRef._collName || 'listings');
+            store[docRef.id] = { ...(store[docRef.id] || {}), ...data, id: docRef.id };
+          });
+        },
+        commit: async () => {
+          ops.forEach((fn) => fn());
+        },
+      };
+    },
   };
 }
 
@@ -97,6 +137,23 @@ globalThis.fetch = vi.fn(async (url: any, opts: any) => {
       listingId: patchMatch[1],
       updates: body,
       user: { uid: mockAuthUid, email: 'test_host@mozbook.mz' },
+      adminDb,
+    });
+    return {
+      ok: result.statusCode >= 200 && result.statusCode < 300,
+      status: result.statusCode,
+      json: async () => result.body,
+    } as any;
+  }
+
+  const verifyMatch = urlStr.match(/^\/api\/admin\/hosts\/([^/]+)\/verify$/);
+  if (verifyMatch && method === 'POST') {
+    const { handleAdminVerifyHost } = await import('../../src/server/listingAuthorization');
+    const result = await handleAdminVerifyHost({
+      hostId: verifyMatch[1],
+      status: body.status,
+      adminNotes: body.adminNotes,
+      user: { uid: 'master_admin_1', email: 'mozbookinfo@gmail.com', emailVerified: true },
       adminDb,
     });
     return {
