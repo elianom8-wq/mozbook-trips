@@ -12,7 +12,7 @@ import {
   orderBy
 } from 'firebase/firestore';
 import { db, auth } from '../firebase';
-import { MOCK_LISTINGS } from '../data/mockListings';
+import { isShowcaseListingId } from '../data/mockListings';
 import {
   BedAndBreakfastGuestBasis,
   stripInternalFinancialFields,
@@ -410,9 +410,8 @@ export const getHostListings = async (hostId: string): Promise<Listing[]> => {
 };
 
 export const getListingById = async (id: string) => {
-  const showcaseListing = MOCK_LISTINGS.find((item) => item.id === id);
-  if (showcaseListing) {
-    return showcaseListing;
+  if (!id || isShowcaseListingId(id)) {
+    return null;
   }
 
   const path = `${COLLECTION}/${id}`;

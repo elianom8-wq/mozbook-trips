@@ -167,14 +167,20 @@ describe('MozBook UI Update: Remove Step 4 — What\'s Nearby?', () => {
   // 4. SHARED LOCATION & DETAILS INTEGRITY
   // ==========================================================================
   describe('4. Shared Platform Integrity', () => {
-    it('preserves ListingDetails location and nearby places guest-facing display', () => {
+    it('removes "What\'s nearby?" from ListingDetails while retaining "Where you\'ll be" and reservation functionality', () => {
       const listingDetailsPath = path.resolve(__dirname, '../../src/pages/ListingDetails.tsx');
       const listingDetailsContent = fs.readFileSync(listingDetailsPath, 'utf-8');
 
-      // ListingDetails still shows Where you'll be and What's nearby to travelers
+      expect(listingDetailsContent).not.toContain("What's nearby?");
+      expect(listingDetailsContent).not.toContain('surrounding spots');
+      expect(listingDetailsContent).not.toContain('All Nearby Spots');
+      expect(listingDetailsContent).not.toContain('listing.nearbyPlaces');
+
+      // ListingDetails retains Where you'll be, GPS/Google Maps, and reservation flow
       expect(listingDetailsContent).toContain("Where you'll be");
-      expect(listingDetailsContent).toContain("What's nearby?");
-      expect(listingDetailsContent).toContain("listing.nearbyPlaces");
+      expect(listingDetailsContent).toContain('Open in Google Maps');
+      expect(listingDetailsContent).toContain('Reserve Now');
+      expect(listingDetailsContent).toContain('createStayBooking');
     });
   });
 });

@@ -26,19 +26,14 @@ describe('Showcase Property Booking, Inventory & Payment Protection', () => {
     vi.restoreAllMocks();
   });
 
-  it('1. Keeps all six showcase listings publicly viewable via getListingById without auth', async () => {
+  it('1. Blocks all six showcase mock IDs from public customer detail lookup via getListingById while preserving showcase safeguards', async () => {
     expect(SHOWCASE_LISTING_IDS).toEqual(['mock-1', 'mock-2', 'mock-3', 'mock-4', 'mock-5', 'mock-6']);
     expect(MOCK_LISTINGS).toHaveLength(6);
 
     for (const id of SHOWCASE_LISTING_IDS) {
       expect(isShowcaseListingId(id)).toBe(true);
       const listing = await getListingById(id);
-      expect(listing).not.toBeNull();
-      expect(listing?.id).toBe(id);
-      expect(listing?.status).toBe('published');
-      expect(listing?.images?.length).toBeGreaterThan(0);
-      expect(listing?.description?.length).toBeGreaterThan(0);
-      expect(listing?.maxGuests).toBeGreaterThan(0);
+      expect(listing).toBeNull();
     }
   });
 

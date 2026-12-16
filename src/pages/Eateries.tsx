@@ -21,6 +21,7 @@ import {
 import { permissionService } from '../services/permissionService';
 import PermissionPromptModal from '../components/PermissionPromptModal';
 import { useAuth } from '../context/AuthContext';
+import { getPublishedActivitiesTrips } from '../services/activityTripService';
 
 export interface GooglePlacePhoto {
   name: string;
@@ -92,13 +93,7 @@ const REGION_COORDINATES: Record<string, { lat: number; lng: number; name: strin
   Vilankulo: { lat: -22.0000, lng: 35.3167, name: 'Vilankulo' }
 };
 
-// Available active MozBook trips for connecting check-ins
-const AVAILABLE_TRIPS = [
-  { id: 'trip-maputo-coast', name: 'Maputo & Inhaca Coastal Discovery' },
-  { id: 'trip-ponta-safari', name: 'Ponta do Ouro Dolphin & Ocean Safari' },
-  { id: 'trip-tofo-scuba', name: 'Tofo Beach Scuba & Manta Rays Expedition' },
-  { id: 'trip-bazaruto-dhow', name: 'Vilankulo & Bazaruto Archipelago Dhow Voyage' },
-];
+// Trip options for check-in connection are loaded dynamically from genuine published trips
 
 // Helper: Haversine distance in kilometers
 function calculateDistanceKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
@@ -189,6 +184,7 @@ export default function Eateries() {
   const [checkInNote, setCheckInNote] = useState('');
   const [checkInSpot, setCheckInSpot] = useState('');
   const [checkInTripId, setCheckInTripId] = useState<string>('');
+  const [availableTrips, setAvailableTrips] = useState<{ id: string; name: string }[]>([]);
   const [submittingCheckIn, setSubmittingCheckIn] = useState(false);
   const [checkInSuccessAlert, setCheckInSuccessAlert] = useState<string | null>(null);
   const [checkInError, setCheckInError] = useState<string | null>(null);
@@ -215,6 +211,19 @@ export default function Eateries() {
 
   useEffect(() => {
     fetchSocialData();
+    let mounted = true;
+    getPublishedActivitiesTrips()
+      .then((items) => {
+        if (mounted) {
+          setAvailableTrips(items.map((item) => ({ id: item.id, name: item.title })));
+        }
+      })
+      .catch(() => {
+        if (mounted) setAvailableTrips([]);
+      });
+    return () => {
+      mounted = false;
+    };
   }, [fetchSocialData]);
 
   // Load Google Places for a given coordinate / region
@@ -1068,7 +1077,7 @@ export default function Eateries() {
                   className="w-full px-3 py-2 bg-gray-50 border border-gray-300 rounded-xl text-xs text-gray-800 focus:outline-none focus:ring-2 focus:ring-[#009A60] cursor-pointer"
                 >
                   <option value="">No Active Trip / Solo Dining</option>
-                  {AVAILABLE_TRIPS.map(t => (
+                  {availableTrips.map(t => (
                     <option key={t.id} value={t.id}>
                       {t.name}
                     </option>

@@ -330,14 +330,16 @@ export default function TravelPackageDetails() {
                   <ShieldCheck size={14} className="text-[#009A60]" />
                 </div>
                 <div className="text-[11px] text-gray-500">
-                  INATUR Registered Operator #{pkg.inaturLicenseNumber || 'INATUR/OP-REG'}
+                  {pkg.inaturLicenseNumber
+                    ? `INATUR Registered Operator #${pkg.inaturLicenseNumber}`
+                    : 'MozBook Tour Operator'}
                 </div>
               </div>
             </div>
           </div>
         </div>
 
-        {/* Hero Gallery with Fallback and Lightbox Trigger */}
+        {/* Hero Gallery with Clean Empty-State Placeholder and Lightbox Trigger */}
         {(() => {
           const galleryList: string[] = [];
           if (pkg.coverImage) galleryList.push(pkg.coverImage);
@@ -346,29 +348,37 @@ export default function TravelPackageDetails() {
               if (img && !galleryList.includes(img)) galleryList.push(img);
             });
           }
-          const secondaryImages = galleryList.filter(img => img !== pkg.coverImage).slice(0, 2);
+          const primaryImage = pkg.coverImage || galleryList[0] || null;
+          const secondaryImages = galleryList.filter(img => img !== primaryImage).slice(0, 2);
           const totalCount = galleryList.length;
 
           return (
             <div className="relative rounded-3xl overflow-hidden border border-gray-200 bg-gray-900 shadow-xs">
               <div className="grid grid-cols-1 md:grid-cols-3 gap-2 h-[320px] md:h-[420px]">
                 <div
-                  className="md:col-span-2 h-full cursor-pointer relative group overflow-hidden"
+                  className={`md:col-span-2 h-full relative group overflow-hidden ${primaryImage ? 'cursor-pointer' : ''}`}
                   onClick={() => {
+                    if (!primaryImage) return;
                     setActivePhotoIndex(0);
                     setIsGalleryModalOpen(true);
                   }}
                 >
-                  <img
-                    src={pkg.coverImage || galleryList[0]}
-                    alt={pkg.title}
-                    className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-102"
-                    onError={(e) => {
-                      (e.currentTarget as HTMLImageElement).src =
-                        'https://images.unsplash.com/photo-1547471080-7cc2caa01a7e?auto=format&fit=crop&w=1200&q=80';
-                    }}
-                  />
-                  <div className="absolute inset-0 bg-black/10 group-hover:bg-black/0 transition-colors" />
+                  {primaryImage ? (
+                    <img
+                      src={primaryImage}
+                      alt={pkg.title}
+                      className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-102"
+                      onError={(e) => {
+                        (e.currentTarget as HTMLImageElement).style.display = 'none';
+                      }}
+                    />
+                  ) : (
+                    <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-emerald-950 via-teal-900 to-gray-900 text-white/80 p-6 text-center">
+                      <Globe size={40} className="text-emerald-400/70 mb-2" />
+                      <span className="text-sm font-semibold">No itinerary photos uploaded yet</span>
+                    </div>
+                  )}
+                  <div className="absolute inset-0 bg-black/10 group-hover:bg-black/0 transition-colors pointer-events-none" />
                 </div>
 
                 <div className="hidden md:grid grid-rows-2 gap-2 h-full">
@@ -388,11 +398,10 @@ export default function TravelPackageDetails() {
                           alt={`${pkg.title} photo ${idx + 2}`}
                           className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-102"
                           onError={(e) => {
-                            (e.currentTarget as HTMLImageElement).src =
-                              'https://images.unsplash.com/photo-1516426122078-c23e76319801?auto=format&fit=crop&w=800&q=80';
+                            (e.currentTarget as HTMLImageElement).style.display = 'none';
                           }}
                         />
-                        <div className="absolute inset-0 bg-black/10 group-hover:bg-black/0 transition-colors" />
+                        <div className="absolute inset-0 bg-black/10 group-hover:bg-black/0 transition-colors pointer-events-none" />
                       </div>
                     ))
                   ) : (
@@ -1017,20 +1026,25 @@ export default function TravelPackageDetails() {
             const list: string[] = [];
             if (pkg.coverImage) list.push(pkg.coverImage);
             if (pkg.images) pkg.images.forEach(i => { if (i && !list.includes(i)) list.push(i); });
-            if (list.length === 0) list.push('https://images.unsplash.com/photo-1547471080-7cc2caa01a7e?auto=format&fit=crop&w=1200&q=80');
-            const currentImg = list[activePhotoIndex] || list[0];
+            const currentImg = list[activePhotoIndex] || list[0] || null;
 
             return (
               <div className="relative flex-1 flex items-center justify-center my-4 overflow-hidden">
-                <img
-                  src={currentImg}
-                  alt={`${pkg.title} - ${activePhotoIndex + 1}`}
-                  className="max-h-[70vh] max-w-full object-contain rounded-2xl shadow-2xl"
-                  onError={(e) => {
-                    (e.currentTarget as HTMLImageElement).src =
-                      'https://images.unsplash.com/photo-1547471080-7cc2caa01a7e?auto=format&fit=crop&w=1200&q=80';
-                  }}
-                />
+                {currentImg ? (
+                  <img
+                    src={currentImg}
+                    alt={`${pkg.title} - ${activePhotoIndex + 1}`}
+                    className="max-h-[70vh] max-w-full object-contain rounded-2xl shadow-2xl"
+                    onError={(e) => {
+                      (e.currentTarget as HTMLImageElement).style.display = 'none';
+                    }}
+                  />
+                ) : (
+                  <div className="flex flex-col items-center justify-center text-white/75 p-10">
+                    <Globe size={48} className="mb-3 text-emerald-400" />
+                    <p className="text-sm font-medium">No photos available for this package</p>
+                  </div>
+                )}
 
                 {/* Left / Right Nav Arrows */}
                 {list.length > 1 && (
@@ -1081,8 +1095,7 @@ export default function TravelPackageDetails() {
                       alt={`Thumbnail ${idx + 1}`}
                       className="w-full h-full object-cover"
                       onError={(e) => {
-                        (e.currentTarget as HTMLImageElement).src =
-                          'https://images.unsplash.com/photo-1547471080-7cc2caa01a7e?auto=format&fit=crop&w=400&q=80';
+                        (e.currentTarget as HTMLImageElement).style.display = 'none';
                       }}
                     />
                   </button>

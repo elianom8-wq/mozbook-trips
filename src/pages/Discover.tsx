@@ -3,7 +3,6 @@ import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   TrendingUp,
   MapPin,
-  Sparkles,
   Award,
   Zap,
   Utensils,
@@ -14,10 +13,6 @@ import {
   ChevronRight,
   SlidersHorizontal,
   X,
-  ExternalLink,
-  Loader2,
-  Calendar,
-  Users,
   AlertCircle,
   Building,
   Palmtree,
@@ -26,8 +21,7 @@ import {
   Tent,
   LayoutGrid,
   Trees,
-  Waves,
-  Sun
+  Waves
 } from 'lucide-react';
 import { motion } from 'motion/react';
 import { Listing, subscribeToListings, getEffectivePrice } from '../services/listingService';
@@ -38,6 +32,7 @@ import ListingCard from '../components/ListingCard';
 import MozambiqueInteractiveMap from '../components/MozambiqueInteractiveMap';
 import { getDisplayAvailabilityText, getTodayInMaputoIso, parseIsoDateToUtcMs } from '../utils/minimumStay';
 import { formatPromotionBadgeLabel } from '../utils/pricingEngine';
+import { FEATURE_FLAGS } from '../config/featureFlags';
 
 // ----------------------------------------------------------------------
 // Mozambique Provinces (Official 11 first-order divisions)
@@ -155,107 +150,7 @@ export const MOZAMBIQUE_PROVINCES: ProvinceInfo[] = [
   }
 ];
 
-// Verified Mozambican Top Destinations
-const TOP_DESTINATIONS = [
-  {
-    id: 'tofo',
-    name: 'Praia do Tofo & Barra',
-    province: 'Inhambane',
-    city: 'Tofo',
-    image: 'https://images.unsplash.com/photo-1544551763-46a013bb70d5?auto=format&fit=crop&w=1000&q=80',
-    tag: 'Marine Megafauna',
-    description: 'World-renowned for resident whale sharks, oceanic manta rays, surf breaks and fresh seafood shack beach bars.'
-  },
-  {
-    id: 'bazaruto',
-    name: 'Vilankulo & Bazaruto Archipelago',
-    province: 'Inhambane',
-    city: 'Vilankulo',
-    image: 'https://images.unsplash.com/photo-1507525428034-b723cf961d3e?auto=format&fit=crop&w=1000&q=80',
-    tag: 'National Marine Park',
-    description: 'Turquoise tidal sandbars, dugong sanctuaries, and traditional wooden dhow cruises between coral islands.'
-  },
-  {
-    id: 'ponta',
-    name: 'Ponta do Ouro & Malongane',
-    province: 'Maputo Province',
-    city: 'Ponta do Ouro',
-    image: 'https://images.unsplash.com/photo-1682687220063-4742bd7fd538?auto=format&fit=crop&w=1000&q=80',
-    tag: 'Dolphin Reserve',
-    description: 'Ethical wild dolphin encounters, scenic beach launch boats, coastal dune forests and relaxed seaside vibe.'
-  },
-  {
-    id: 'gorongosa',
-    name: 'Gorongosa National Park',
-    province: 'Sofala',
-    city: 'Gorongosa',
-    image: 'https://images.unsplash.com/photo-1542718610-a1d656d1884c?auto=format&fit=crop&w=1000&q=80',
-    tag: 'Wild Safari Restoration',
-    description: 'Africa’s celebrated conservation success story with roaring lion prides, elephant herds and lush fever tree forests.'
-  },
-  {
-    id: 'ilha',
-    name: 'Ilha de Moçambique',
-    province: 'Nampula',
-    city: 'Ilha de Moçambique',
-    image: 'https://images.unsplash.com/photo-1590523741831-ab7e8b8f9c7f?auto=format&fit=crop&w=1000&q=80',
-    tag: 'UNESCO World Heritage',
-    description: 'Five centuries of Swahili, Portuguese and Indian ocean trading history woven into coral stone architecture.'
-  },
-  {
-    id: 'maputo-cidade',
-    name: 'Maputo Bay & Costa do Sol',
-    province: 'Maputo City',
-    city: 'Maputo',
-    image: 'https://images.unsplash.com/photo-1512917774080-9991f1c4c750?auto=format&fit=crop&w=1000&q=80',
-    tag: 'Art, Architecture & Nightlife',
-    description: 'The pulsing heart of Mozambique: Baixa markets, jacaranda avenues, live Marrabenta jazz and peri-peri prawns.'
-  }
-];
-
-// Verified Mozambican Hidden Gems
-const HIDDEN_GEMS = [
-  {
-    id: 'gem-namaacha',
-    title: 'Namaacha Mountain Cascades & Orchards',
-    province: 'Maputo Province',
-    city: 'Namaacha',
-    image: 'https://images.unsplash.com/photo-1510798831971-661eb04b3739?auto=format&fit=crop&w=1000&q=80',
-    badge: 'Lebombo Mountains',
-    description: 'Perched 600m above sea level near the Swaziland border, Namaacha offers cool highland air, mountain waterfalls, and organic fruit orchards far away from coastal humidity.',
-    whySpecial: 'Cool mountain microclimate, freshwater swimming holes, and tranquil country estates.'
-  },
-  {
-    id: 'gem-zalala',
-    title: 'Praia de Zalala & The Zambézia Coconut Belt',
-    province: 'Zambézia',
-    city: 'Quelimane',
-    image: 'https://images.unsplash.com/photo-1507525428034-b723cf961d3e?auto=format&fit=crop&w=1000&q=80',
-    badge: 'Endless Sands',
-    description: 'Located 30km from Quelimane, this 40km stretch of pristine white sand is shaded by millions of towering coconut palms and remains blissfully uncrowded.',
-    whySpecial: 'Untouched Atlantic-style vastness on the Indian Ocean with local fisherman dhows.'
-  },
-  {
-    id: 'gem-gurue',
-    title: 'Gurué Highland Tea Estates & Mount Namúli',
-    province: 'Zambézia',
-    city: 'Gurué',
-    image: 'https://images.unsplash.com/photo-1542718610-a1d656d1884c?auto=format&fit=crop&w=1000&q=80',
-    badge: 'Highland Rainforest',
-    description: 'Verdant rolling tea plantations nestled in the shadow of Mount Namúli (2,419m), Mozambique’s second-highest peak and home to endemic bird species.',
-    whySpecial: 'Picturesque green emerald hills, cool mist, and challenging hiking trails.'
-  },
-  {
-    id: 'gem-meponda',
-    title: 'Meponda Fresh Water Coves on Lake Niassa',
-    province: 'Niassa',
-    city: 'Lichinga',
-    image: 'https://images.unsplash.com/photo-1499793983690-e29da59ef1c2?auto=format&fit=crop&w=1000&q=80',
-    badge: 'Inland Ocean',
-    description: 'A 45-minute drive from Lichinga, Meponda fronts the crystalline freshwater of Lake Niassa, home to over 1,000 endemic brightly coloured cichlid fish.',
-    whySpecial: 'Crystal-clear freshwater snorkeling, mountain backdrops, and absolute serenity.'
-  }
-];
+// Published destinations are derived dynamically from genuine Firestore stays & experiences.
 
 // Accommodation categories to browse by
 const DISCOVER_CATEGORIES = [
@@ -294,6 +189,7 @@ export default function Discover() {
   const [loadingActivities, setLoadingActivities] = useState(true);
   const [loadingEateries, setLoadingEateries] = useState(false);
   const [eateryError, setEateryError] = useState<string | null>(null);
+  const [brokenMediaIds, setBrokenMediaIds] = useState<Record<string, boolean>>({});
 
   // Selected province filter from query param or internal state
   const provinceParam = searchParams.get('province') || 'all';
@@ -383,7 +279,7 @@ export default function Discover() {
             name: p.name,
             address: p.shortAddress || p.address,
             city: p.shortAddress?.split(',')[0] || 'Mozambique',
-            rating: p.rating || 4.5,
+            rating: typeof p.rating === 'number' ? p.rating : 0,
             userRatingCount: p.userRatingCount || 0,
             primaryType: p.primaryType || 'Restaurant',
             photoUrl
@@ -401,6 +297,7 @@ export default function Discover() {
   }, []);
 
   useEffect(() => {
+    if (!FEATURE_FLAGS.SHOW_EATERIES_FEATURE) return;
     fetchEateriesForProvince(selectedProvince);
   }, [selectedProvince, fetchEateriesForProvince]);
 
@@ -430,25 +327,74 @@ export default function Discover() {
     return prov.includes(target) || loc.includes(target) || city.includes(target);
   }, [selectedProvince]);
 
-  // Section 1: Trending Now (Filtered by province if selected)
+  // Section 1: Featured Stays (Genuine published listings, filtered by province)
   const trendingListings = useMemo(() => {
     return listings
       .filter((l) => matchesProvince(l.province, l.location, l.city))
-      .filter((l) => (l.rating && l.rating >= 4.8) || (l.images && l.images.length > 0))
+      .sort((a, b) => (b.rating || 0) - (a.rating || 0))
       .slice(0, 4);
   }, [listings, matchesProvince]);
 
-  // Section 2: Top Destinations (Filtered by province)
-  const filteredTopDestinations = useMemo(() => {
-    if (selectedProvince === 'all') return TOP_DESTINATIONS;
-    return TOP_DESTINATIONS.filter((d) => d.province.toLowerCase() === selectedProvince.toLowerCase());
-  }, [selectedProvince]);
+  // Section 2: Active Destinations (Dynamically aggregated from published stays & experiences)
+  const publishedDestinations = useMemo(() => {
+    interface DestinationBucket {
+      id: string;
+      city: string;
+      province: string;
+      staysCount: number;
+      experiencesCount: number;
+      image: string;
+    }
 
-  // Section 3: Hidden Gems (Filtered by province)
-  const filteredHiddenGems = useMemo(() => {
-    if (selectedProvince === 'all') return HIDDEN_GEMS;
-    return HIDDEN_GEMS.filter((g) => g.province.toLowerCase() === selectedProvince.toLowerCase());
-  }, [selectedProvince]);
+    const buckets = new Map<string, DestinationBucket>();
+
+    listings
+      .filter((l) => matchesProvince(l.province, l.location, l.city))
+      .forEach((l) => {
+        const city = (l.city || l.province || l.location || '').trim();
+        if (!city) return;
+        const key = city.toLowerCase();
+        const existing = buckets.get(key) || {
+          id: key,
+          city,
+          province: l.province || 'Mozambique',
+          staysCount: 0,
+          experiencesCount: 0,
+          image: ''
+        };
+        existing.staysCount += 1;
+        if (!existing.image && l.images?.[0]) {
+          existing.image = l.images[0];
+        }
+        buckets.set(key, existing);
+      });
+
+    activities
+      .filter((a) => a.status === 'published')
+      .filter((a) => selectedProvince === 'all' || matchesProvince(undefined, a.city, a.city))
+      .forEach((a) => {
+        const city = (a.city || '').trim();
+        if (!city) return;
+        const key = city.toLowerCase();
+        const existing = buckets.get(key) || {
+          id: key,
+          city,
+          province: selectedProvince !== 'all' ? selectedProvince : 'Mozambique',
+          staysCount: 0,
+          experiencesCount: 0,
+          image: ''
+        };
+        existing.experiencesCount += 1;
+        if (!existing.image && (a.coverImage || a.images?.[0])) {
+          existing.image = a.coverImage || a.images?.[0] || '';
+        }
+        buckets.set(key, existing);
+      });
+
+    return Array.from(buckets.values())
+      .sort((a, b) => (b.staysCount + b.experiencesCount) - (a.staysCount + a.experiencesCount))
+      .slice(0, 6);
+  }, [listings, activities, selectedProvince, matchesProvince]);
 
   // Section 4: Featured Experiences (Admin-curated / verified activities)
   const featuredExperiences = useMemo(() => {
@@ -509,7 +455,7 @@ export default function Discover() {
           id: `stay-${l.id}`,
           itemType: 'stay',
           title: l.title,
-          image: l.images[0] || 'https://images.unsplash.com/photo-1499793983690-e29da59ef1c2?auto=format&fit=crop&w=1000&q=80',
+          image: l.images?.[0] || '',
           locationText: l.city || l.province || 'Mozambique',
           rating: l.rating,
           offerName: pricing.offerName || (pricing.seasonalTag ? `${pricing.seasonalTag} Special` : undefined),
@@ -555,7 +501,7 @@ export default function Discover() {
           id: `exp-${a.id}`,
           itemType: 'experience',
           title: a.title,
-          image: a.coverImage || (a.images && a.images[0]) || 'https://images.unsplash.com/photo-1544551763-46a013bb70d5?auto=format&fit=crop&w=1200&q=80',
+          image: a.coverImage || (a.images && a.images[0]) || '',
           locationText: a.city || 'Mozambique',
           rating: a.rating,
           offerName: pricing.offerName || (pricing.seasonalTag ? `${pricing.seasonalTag} Special` : undefined),
@@ -669,13 +615,15 @@ export default function Discover() {
 
             {/* Quick Stats or Actions */}
             <div className="flex items-center gap-3 shrink-0">
-              <Link
-                to="/eateries"
-                className="px-4 py-2.5 bg-white border border-gray-200 hover:border-gray-300 text-gray-700 rounded-xl text-xs font-bold transition-all shadow-xs flex items-center gap-2"
-              >
-                <Utensils size={15} className="text-[#009A60]" />
-                <span>Eateries & Check-in</span>
-              </Link>
+              {FEATURE_FLAGS.SHOW_EATERIES_FEATURE && (
+                <Link
+                  to="/eateries"
+                  className="px-4 py-2.5 bg-white border border-gray-200 hover:border-gray-300 text-gray-700 rounded-xl text-xs font-bold transition-all shadow-xs flex items-center gap-2"
+                >
+                  <Utensils size={15} className="text-[#009A60]" />
+                  <span>Eateries & Check-in</span>
+                </Link>
+              )}
               <Link
                 to="/trips"
                 className="px-4 py-2.5 bg-[#009A60] hover:bg-[#008250] text-white rounded-xl text-xs font-bold transition-all shadow-xs flex items-center gap-2"
@@ -780,7 +728,7 @@ export default function Discover() {
       <div className="max-w-7xl mx-auto px-4 md:px-8 py-10 space-y-16">
 
         {/* ================================================================= */}
-        {/* 1. TRENDING NOW */}
+        {/* 1. FEATURED STAYS */}
         {/* ================================================================= */}
         <section id="trending-now">
           <div className="flex items-center justify-between mb-6">
@@ -790,10 +738,10 @@ export default function Discover() {
               </div>
               <div>
                 <h2 className="text-2xl font-black text-gray-900 tracking-tight">
-                  Trending Now
+                  Published Stays
                 </h2>
                 <p className="text-xs text-gray-500">
-                  Genuine stays in Mozambique with verified recent interest & guest ratings
+                  Available accommodations in Mozambique published by MozBook partner hosts
                 </p>
               </div>
             </div>
@@ -823,7 +771,7 @@ export default function Discover() {
                   location={listing.location}
                   price={listing.price}
                   rating={listing.rating}
-                  image={listing.images[0] || 'https://images.unsplash.com/photo-1499793983690-e29da59ef1c2?auto=format&fit=crop&w=1200&q=80'}
+                  image={listing.images?.[0] || ''}
                   dates={getDisplayAvailabilityText(listing)}
                   residenceType={listing.residenceType}
                   specialOffer={listing.specialOffer}
@@ -833,24 +781,30 @@ export default function Discover() {
           ) : (
             <div className="p-8 bg-white border border-gray-200 rounded-2xl text-center">
               <Compass size={32} className="mx-auto text-gray-400 mb-2" />
-              <h4 className="font-bold text-gray-900 text-sm">No Trending Stays In This Province Yet</h4>
+              <h4 className="font-bold text-gray-900 text-sm">
+                {selectedProvince !== 'all' ? `No Published Stays in ${selectedProvince} Yet` : 'No Published Stays Yet'}
+              </h4>
               <p className="text-xs text-gray-500 mt-1 max-w-md mx-auto">
-                No accommodation records matched “{selectedProvince}”. Try switching to All Mozambique to view all active stays.
+                {selectedProvince !== 'all'
+                  ? `No accommodation records matched “${selectedProvince}”. Try switching to All Mozambique to view all published stays.`
+                  : 'Partner accommodations will appear here as soon as hosts publish their properties.'}
               </p>
-              <button
-                type="button"
-                onClick={() => setSelectedProvince('all')}
-                className="mt-4 px-4 py-2 bg-gray-900 text-white rounded-xl text-xs font-bold"
-              >
-                Reset to All Mozambique
-              </button>
+              {selectedProvince !== 'all' && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedProvince('all')}
+                  className="mt-4 px-4 py-2 bg-gray-900 text-white rounded-xl text-xs font-bold cursor-pointer"
+                >
+                  Reset to All Mozambique
+                </button>
+              )}
             </div>
           )}
         </section>
 
 
         {/* ================================================================= */}
-        {/* 2. TOP DESTINATIONS */}
+        {/* 2. ACTIVE DESTINATIONS (FROM PUBLISHED PARTNER INVENTORY) */}
         {/* ================================================================= */}
         <section id="top-destinations">
           <div className="flex items-center justify-between mb-6">
@@ -860,141 +814,85 @@ export default function Discover() {
               </div>
               <div>
                 <h2 className="text-2xl font-black text-gray-900 tracking-tight">
-                  Top Destinations
+                  Destinations With Active Inventory
                 </h2>
                 <p className="text-xs text-gray-500">
-                  Iconic travel destinations across Mozambique with rich ecosystems & activities
+                  Cities & regions across Mozambique with currently published stays or experiences
                 </p>
               </div>
             </div>
           </div>
 
-          {filteredTopDestinations.length > 0 ? (
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-              {filteredTopDestinations.map((dest) => (
-                <div
-                  key={dest.id}
-                  onClick={() => handleDestinationSelect(dest.city)}
-                  className="group bg-white border border-gray-200 rounded-2xl overflow-hidden hover:shadow-xl transition-all cursor-pointer flex flex-col justify-between"
-                >
-                  <div className="relative aspect-[16/10] overflow-hidden bg-gray-100">
-                    <img
-                      src={dest.image}
-                      alt={dest.name}
-                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
-                    />
-                    <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-black/20 to-transparent"></div>
-                    <span className="absolute top-3 left-3 px-2.5 py-1 bg-white/90 backdrop-blur-xs text-gray-900 rounded-full text-[10px] font-bold">
-                      {dest.province}
-                    </span>
-                    <span className="absolute top-3 right-3 px-2.5 py-1 bg-blue-600/90 text-white rounded-full text-[10px] font-extrabold">
-                      {dest.tag}
-                    </span>
-                    <div className="absolute bottom-3 left-3 right-3 text-white">
-                      <h3 className="text-lg font-black leading-tight drop-shadow-sm">
-                        {dest.name}
-                      </h3>
-                    </div>
-                  </div>
-
-                  <div className="p-5 flex-1 flex flex-col justify-between">
-                    <p className="text-xs text-gray-600 leading-relaxed line-clamp-3">
-                      {dest.description}
-                    </p>
-                    <div className="mt-4 pt-3 border-t border-gray-100 flex items-center justify-between">
-                      <span className="text-[11px] font-semibold text-[#009A60]">
-                        Browse stays in {dest.city}
-                      </span>
-                      <ChevronRight size={14} className="text-[#009A60] group-hover:translate-x-1 transition-transform" />
-                    </div>
-                  </div>
-                </div>
+          {loadingListings && loadingActivities ? (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 animate-pulse">
+              {[1, 2, 3].map((i) => (
+                <div key={i} className="h-64 bg-gray-200 rounded-2xl"></div>
               ))}
+            </div>
+          ) : publishedDestinations.length > 0 ? (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+              {publishedDestinations.map((dest) => {
+                const countParts: string[] = [];
+                if (dest.staysCount > 0) countParts.push(`${dest.staysCount} stay${dest.staysCount === 1 ? '' : 's'}`);
+                if (dest.experiencesCount > 0) countParts.push(`${dest.experiencesCount} experience${dest.experiencesCount === 1 ? '' : 's'}`);
+                const hasImage = Boolean(dest.image && !brokenMediaIds[`dest-${dest.id}`]);
+
+                return (
+                  <div
+                    key={dest.id}
+                    onClick={() => handleDestinationSelect(dest.city)}
+                    className="group bg-white border border-gray-200 rounded-2xl overflow-hidden hover:shadow-xl transition-all cursor-pointer flex flex-col justify-between"
+                  >
+                    <div className="relative aspect-[16/10] overflow-hidden bg-gray-100">
+                      {hasImage ? (
+                        <img
+                          src={dest.image}
+                          alt={dest.city}
+                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                          onError={() => setBrokenMediaIds(prev => ({ ...prev, [`dest-${dest.id}`]: true }))}
+                        />
+                      ) : (
+                        <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-emerald-50 to-teal-100 text-[#009A60]">
+                          <MapPin size={32} className="opacity-60" />
+                        </div>
+                      )}
+                      <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-black/20 to-transparent"></div>
+                      <span className="absolute top-3 left-3 px-2.5 py-1 bg-white/90 backdrop-blur-xs text-gray-900 rounded-full text-[10px] font-bold">
+                        {dest.province}
+                      </span>
+                      <span className="absolute top-3 right-3 px-2.5 py-1 bg-[#009A60] text-white rounded-full text-[10px] font-extrabold">
+                        {countParts.join(' · ')}
+                      </span>
+                      <div className="absolute bottom-3 left-3 right-3 text-white">
+                        <h3 className="text-lg font-black leading-tight drop-shadow-sm">
+                          {dest.city}
+                        </h3>
+                      </div>
+                    </div>
+
+                    <div className="p-5 flex-1 flex flex-col justify-between">
+                      <p className="text-xs text-gray-600 leading-relaxed">
+                        {countParts.join(' and ')} currently published in {dest.city}.
+                      </p>
+                      <div className="mt-4 pt-3 border-t border-gray-100 flex items-center justify-between">
+                        <span className="text-[11px] font-semibold text-[#009A60]">
+                          Browse stays in {dest.city}
+                        </span>
+                        <ChevronRight size={14} className="text-[#009A60] group-hover:translate-x-1 transition-transform" />
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           ) : (
             <div className="p-8 bg-white border border-gray-200 rounded-2xl text-center">
               <MapPin size={32} className="mx-auto text-gray-400 mb-2" />
-              <p className="text-xs text-gray-500">
-                No featured destination cards directly pinned in {selectedProvince}. Explore nearby provincial highlights below.
-              </p>
-            </div>
-          )}
-        </section>
-
-
-        {/* ================================================================= */}
-        {/* 3. HIDDEN GEMS */}
-        {/* ================================================================= */}
-        <section id="hidden-gems">
-          <div className="flex items-center justify-between mb-6">
-            <div className="flex items-center gap-2.5">
-              <div className="p-2 bg-amber-100 text-amber-700 rounded-xl">
-                <Sparkles size={20} />
-              </div>
-              <div>
-                <h2 className="text-2xl font-black text-gray-900 tracking-tight">
-                  Hidden Gems
-                </h2>
-                <p className="text-xs text-gray-500">
-                  Off-the-beaten-path Mozambican retreats, highland escapes & pristine coastlines
-                </p>
-              </div>
-            </div>
-          </div>
-
-          {filteredHiddenGems.length > 0 ? (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-              {filteredHiddenGems.map((gem) => (
-                <div
-                  key={gem.id}
-                  className="bg-white border border-gray-200 rounded-2xl overflow-hidden hover:shadow-lg transition-all p-5 flex flex-col sm:flex-row gap-5"
-                >
-                  <div className="w-full sm:w-44 h-44 rounded-xl overflow-hidden bg-gray-100 shrink-0">
-                    <img
-                      src={gem.image}
-                      alt={gem.title}
-                      className="w-full h-full object-cover"
-                    />
-                  </div>
-                  <div className="flex-1 flex flex-col justify-between">
-                    <div>
-                      <div className="flex items-center justify-between gap-2 mb-1.5">
-                        <span className="text-[10px] font-bold text-amber-700 uppercase tracking-wider bg-amber-50 px-2 py-0.5 rounded-md border border-amber-200">
-                          {gem.badge}
-                        </span>
-                        <span className="text-[11px] text-gray-400 font-semibold">
-                          {gem.province}
-                        </span>
-                      </div>
-                      <h3 className="text-base font-bold text-gray-900 leading-snug">
-                        {gem.title}
-                      </h3>
-                      <p className="text-xs text-gray-600 mt-2 leading-relaxed">
-                        {gem.description}
-                      </p>
-                    </div>
-
-                    <div className="mt-3 pt-3 border-t border-gray-100 flex items-center justify-between">
-                      <div className="text-[11px] text-gray-500 italic">
-                        💡 {gem.whySpecial}
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => handleDestinationSelect(gem.city)}
-                        className="px-3 py-1.5 bg-gray-900 hover:bg-gray-800 text-white rounded-lg text-xs font-semibold whitespace-nowrap transition-colors"
-                      >
-                        Explore
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              ))}
-            </div>
-          ) : (
-            <div className="p-8 bg-white border border-gray-200 rounded-2xl text-center">
-              <Sparkles size={32} className="mx-auto text-gray-400 mb-2" />
-              <p className="text-xs text-gray-500">
-                No hidden gem records currently published for {selectedProvince}. View our Mozambique-wide gems above.
+              <h4 className="font-bold text-gray-900 text-sm">
+                No Published Destinations {selectedProvince !== 'all' ? `in ${selectedProvince} ` : ''}Yet
+              </h4>
+              <p className="text-xs text-gray-500 mt-1 max-w-md mx-auto">
+                Destinations appear here automatically as verified partners publish stays and experiences across Mozambique. Use the interactive provincial map below to explore provinces.
               </p>
             </div>
           )}
@@ -1012,10 +910,10 @@ export default function Discover() {
               </div>
               <div>
                 <h2 className="text-2xl font-black text-gray-900 tracking-tight">
-                  Featured Experiences
+                  Published Experiences
                 </h2>
                 <p className="text-xs text-gray-500">
-                  Verified ocean excursions, marine safaris & guided Mozambique expeditions
+                  Ocean excursions, safaris & guided Mozambique expeditions from verified operators
                 </p>
               </div>
             </div>
@@ -1037,17 +935,28 @@ export default function Discover() {
             </div>
           ) : featuredExperiences.length > 0 ? (
             <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-              {featuredExperiences.map((act) => (
+              {featuredExperiences.map((act) => {
+                const expImg = act.coverImage || act.images?.[0] || '';
+                const hasExpImage = Boolean(expImg && !brokenMediaIds[`exp-${act.id}`]);
+                return (
                 <div
                   key={act.id}
                   className="bg-white border border-gray-200 rounded-2xl overflow-hidden hover:shadow-lg transition-all flex flex-col justify-between group"
                 >
                   <div className="relative aspect-[16/10] bg-gray-100 overflow-hidden">
-                    <img
-                      src={act.coverImage || act.images?.[0] || 'https://images.unsplash.com/photo-1544551763-46a013bb70d5?auto=format&fit=crop&w=1000&q=80'}
-                      alt={act.title}
-                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                    />
+                    {hasExpImage ? (
+                      <img
+                        src={expImg}
+                        alt={act.title}
+                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                        onError={() => setBrokenMediaIds(prev => ({ ...prev, [`exp-${act.id}`]: true }))}
+                      />
+                    ) : (
+                      <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-emerald-50 to-teal-100 text-[#009A60]">
+                        <Compass size={32} className="opacity-50 mb-1" />
+                        <span className="text-[11px] font-medium text-gray-500">No photo uploaded</span>
+                      </div>
+                    )}
                     <span className="absolute top-3 left-3 px-2.5 py-1 bg-white/90 backdrop-blur-xs text-gray-900 rounded-full text-[10px] font-bold">
                       {act.category}
                     </span>
@@ -1095,7 +1004,8 @@ export default function Discover() {
                     </div>
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           ) : (
             <div className="p-8 bg-white border border-gray-200 rounded-2xl text-center">
@@ -1137,17 +1047,26 @@ export default function Discover() {
           {lastMinuteDeals.length > 0 ? (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
               {lastMinuteDeals.map((deal) => {
+                const hasDealImage = Boolean(deal.image && !brokenMediaIds[deal.id]);
                 return (
                   <div
                     key={deal.id}
                     className="bg-white border border-gray-200 rounded-2xl overflow-hidden hover:shadow-lg transition-all group flex flex-col justify-between"
                   >
                     <div className="relative aspect-square bg-gray-100 overflow-hidden">
-                      <img
-                        src={deal.image}
-                        alt={deal.title}
-                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                      />
+                      {hasDealImage ? (
+                        <img
+                          src={deal.image}
+                          alt={deal.title}
+                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                          onError={() => setBrokenMediaIds(prev => ({ ...prev, [deal.id]: true }))}
+                        />
+                      ) : (
+                        <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-emerald-50 to-teal-100 text-[#009A60]">
+                          <Tag size={32} className="opacity-50 mb-1" />
+                          <span className="text-[11px] font-medium text-gray-500">No photo uploaded</span>
+                        </div>
+                      )}
                       <div className="absolute top-3 left-3 px-2.5 py-1 bg-emerald-600 text-white rounded-full text-[10px] font-extrabold flex items-center gap-1 shadow-md">
                         <Tag size={12} />
                         <span>{deal.badgeText}</span>
@@ -1161,10 +1080,10 @@ export default function Discover() {
                       <div>
                         <div className="flex items-center justify-between text-xs text-gray-500 mb-1">
                           <span className="font-semibold">{deal.locationText}</span>
-                          {deal.rating && (
+                          {typeof deal.rating === 'number' && deal.rating > 0 && (
                             <span className="flex items-center gap-1 font-bold text-gray-900">
                               <Star size={13} className="text-amber-500 fill-amber-500" />
-                              {deal.rating}
+                              {deal.rating.toFixed(1)}
                             </span>
                           )}
                         </div>
@@ -1246,6 +1165,7 @@ export default function Discover() {
         {/* ================================================================= */}
         {/* 6. RESTAURANTS & EATERIES (Google Places live integration) */}
         {/* ================================================================= */}
+        {FEATURE_FLAGS.SHOW_EATERIES_FEATURE && (
         <section id="restaurants-eateries">
           <div className="flex items-center justify-between mb-6">
             <div className="flex items-center gap-2.5">
@@ -1322,8 +1242,12 @@ export default function Discover() {
 
                     <div className="mt-3 pt-3 border-t border-gray-100 flex items-center justify-between">
                       <div className="flex items-center gap-1 text-xs font-bold text-gray-900">
-                        <Star size={13} className="text-amber-500 fill-amber-500" />
-                        <span>{eatery.rating}</span>
+                        {eatery.rating > 0 && (
+                          <>
+                            <Star size={13} className="text-amber-500 fill-amber-500" />
+                            <span>{eatery.rating}</span>
+                          </>
+                        )}
                         {eatery.userRatingCount > 0 && (
                           <span className="text-gray-400 font-normal text-[10px]">
                             ({eatery.userRatingCount})
@@ -1351,6 +1275,7 @@ export default function Discover() {
             </div>
           )}
         </section>
+        )}
 
 
         {/* ================================================================= */}

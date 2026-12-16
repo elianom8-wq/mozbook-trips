@@ -588,15 +588,17 @@ export default function CreateActivityTrip() {
           reschedulingOption,
           fullRefundOnCancellation
         } : undefined,
-        status: targetStatus,
-        rating: 4.95,
-        reviewsCount: 12
+        status: targetStatus
       };
 
       if (isEditing && id) {
         await updateActivityTrip(id, payload);
       } else {
-        await createActivityTrip(payload);
+        await createActivityTrip({
+          ...payload,
+          rating: 0,
+          reviewsCount: 0
+        });
       }
 
       const targetTab = type === 'trip' ? 'trips' : 'activities';

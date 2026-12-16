@@ -46,6 +46,10 @@ const ListingCard: React.FC<ListingCardProps> = ({
   const offer = hasActiveDeal ? specialOffer : null;
   const promoBadgeLabel = formatPromotionBadgeLabel(pricing.evaluation);
 
+  const [imgFailed, setImgFailed] = React.useState(false);
+  const hasValidImage = Boolean(image && !imgFailed);
+  const hasRating = typeof rating === 'number' && rating > 0;
+
   return (
     <motion.div 
       initial={{ opacity: 0, y: 20 }}
@@ -55,12 +59,20 @@ const ListingCard: React.FC<ListingCardProps> = ({
     >
       <Link to={detailUrl}>
         <div className="relative aspect-square overflow-hidden rounded-xl mb-3 bg-gray-100">
-          <img 
-            src={image} 
-            alt={title} 
-            className="object-cover w-full h-full group-hover:scale-105 transition-transform duration-300"
-            referrerPolicy="no-referrer"
-          />
+          {hasValidImage ? (
+            <img 
+              src={image} 
+              alt={title} 
+              className="object-cover w-full h-full group-hover:scale-105 transition-transform duration-300"
+              referrerPolicy="no-referrer"
+              onError={() => setImgFailed(true)}
+            />
+          ) : (
+            <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-emerald-50 to-gray-100 text-gray-400 p-4 text-center">
+              <Tag size={28} className="text-emerald-500/50 mb-1.5" />
+              <span className="text-[11px] font-medium text-gray-500">No photo uploaded</span>
+            </div>
+          )}
           
           {/* Top Left: Residence Type Badge */}
           {residenceType && (
@@ -87,14 +99,16 @@ const ListingCard: React.FC<ListingCardProps> = ({
         
         <div className="flex justify-between items-start">
           <h3 className="font-semibold text-gray-900 truncate pr-2">{location}</h3>
-          <div className="flex items-center gap-1 shrink-0">
-            <Star size={14} fill="currentColor" className="text-gray-900" />
-            <span className="text-sm text-gray-900">{(rating ?? 0).toFixed(1)}</span>
-          </div>
+          {hasRating && (
+            <div className="flex items-center gap-1 shrink-0">
+              <Star size={14} fill="currentColor" className="text-gray-900" />
+              <span className="text-sm text-gray-900">{rating.toFixed(1)}</span>
+            </div>
+          )}
         </div>
         
         <p className="text-gray-500 text-sm truncate">{title}</p>
-        <p className="text-gray-500 text-xs mt-0.5">{dates || 'Flexible dates available'}</p>
+        <p className="text-gray-500 text-xs mt-0.5">{dates || 'Check availability'}</p>
         
         {/* Pricing line: Strikethrough if active special offer */}
         {hasActiveDeal ? (

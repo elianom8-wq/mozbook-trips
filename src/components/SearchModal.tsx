@@ -390,7 +390,7 @@ export default function SearchModal() {
               <div>
                 <div className="flex items-center justify-between mb-3">
                   <h4 className="text-xs font-bold uppercase tracking-wider text-gray-600">
-                    Popular Destinations in Mozambique
+                    Browse Regions in Mozambique
                   </h4>
                   <span className="text-[11px] text-[#009A60] font-semibold">
                     Click to select & continue

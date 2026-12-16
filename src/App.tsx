@@ -52,6 +52,7 @@ import {
   clearPostAuthRedirectPath,
   isPartnerOnboardingOrHostingPath
 } from './services/authSessionManager';
+import { FEATURE_FLAGS } from './config/featureFlags';
 
 function AppLayout() {
   const [showSettingsModal, setShowSettingsModal] = useState(false);
@@ -140,7 +141,16 @@ function AppLayout() {
 
         <Route path="/info-hub" element={<InfoHub />} />
         <Route path="/info" element={<Navigate to="/info-hub" replace />} />
-        <Route path="/eateries" element={<Eateries />} />
+        <Route
+          path="/eateries"
+          element={
+            FEATURE_FLAGS.SHOW_EATERIES_FEATURE ? (
+              <Eateries />
+            ) : (
+              <Navigate to="/discover" replace />
+            )
+          }
+        />
         <Route path="/trips" element={<MozBookTrips />} />
         <Route path="/emergency" element={<EmergencyDirectory />} />
         <Route path="/travel-companion" element={<TravelCompanion />} />
@@ -269,11 +279,13 @@ function AppLayout() {
             <div>
               <h4 className="font-semibold text-gray-900 mb-4">Explore Mozambique</h4>
               <ul className="space-y-2.5 text-sm text-gray-600">
-                <li>
-                  <Link to="/eateries" className="hover:underline hover:text-[#009A60]">
-                    Eateries & Social Check-In
-                  </Link>
-                </li>
+                {FEATURE_FLAGS.SHOW_EATERIES_FEATURE && (
+                  <li>
+                    <Link to="/eateries" className="hover:underline hover:text-[#009A60]">
+                      Eateries & Social Check-In
+                    </Link>
+                  </li>
+                )}
                 <li>
                   <Link to="/trips" className="hover:underline hover:text-[#009A60]">
                     MozBook Trips & Activities

@@ -62,10 +62,6 @@ const CATEGORIES = [
   { id: 'outdoor residence', label: 'Outdoor Glamping', icon: Tent },
 ];
 
-import { MOCK_LISTINGS } from '../data/mockListings';
-
-export { MOCK_LISTINGS };
-
 export default function Home() {
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
   const [listings, setListings] = useState<Listing[]>([]);
@@ -80,20 +76,9 @@ export default function Home() {
   const [isNearMeActive, setIsNearMeActive] = useState(false);
 
   useEffect(() => {
-    // Realtime subscription to listings
+    // Realtime subscription to genuine published Firestore listings only
     const unsubscribe = subscribeToListings((dbListings) => {
-      if (dbListings.length > 0) {
-        // Merge DB listings with mock listings for rich diversity
-        const merged = [...dbListings];
-        for (const mock of MOCK_LISTINGS) {
-          if (!merged.some(l => l.id === mock.id)) {
-            merged.push(mock);
-          }
-        }
-        setListings(merged);
-      } else {
-        setListings(MOCK_LISTINGS);
-      }
+      setListings(dbListings);
       setLoading(false);
     });
 

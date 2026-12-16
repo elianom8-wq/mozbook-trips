@@ -926,7 +926,7 @@ export default function CreateListing() {
         serviceFee: serviceFeeCheck.value ?? undefined,
         bedAndBreakfastFee: bbFeeCheck.value ?? undefined,
         minNights: getConfiguredMinNights(minNights) ?? undefined,
-        rating: 4.95,
+        rating: 0,
         images: photos.map((p) => p.url),
         labeledImages: photos,
         amenities: selectedAmenities,

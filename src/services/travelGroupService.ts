@@ -32,67 +32,7 @@ const STORAGE_MEMBERS_KEY = 'mozbook_group_members_cache';
 const STORAGE_INVITATIONS_KEY = 'mozbook_group_invitations_cache';
 const STORAGE_GROUP_BOOKINGS_KEY = 'mozbook_group_bookings_cache';
 
-// Seed demo group so new visitors immediately understand the feature
-const INITIAL_DEMO_GROUPS: TravelGroup[] = [
-  {
-    id: 'group_tofo_weekend_demo',
-    ownerId: 'demo_host_edson',
-    ownerName: 'Edson Machel',
-    ownerEmail: 'edson@mozbook.mz',
-    name: 'Tofo Weekend Explorers',
-    destination: 'Tofo, Inhambane',
-    startDate: addDaysToIsoDate(getTodayInMaputoIso(), 7),
-    endDate: addDaysToIsoDate(getTodayInMaputoIso(), 10),
-    description: 'Annual dive and coastal getaway with friends! Ocean safari, fresh seafood in Barra, and relaxing at the beach lodge.',
-    status: 'upcoming',
-    membersCount: 4,
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
-  }
-];
-
-const INITIAL_DEMO_MEMBERS: GroupMember[] = [
-  {
-    id: 'group_tofo_weekend_demo_demo_host_edson',
-    groupId: 'group_tofo_weekend_demo',
-    userId: 'demo_host_edson',
-    displayName: 'Edson Machel',
-    email: 'edson@mozbook.mz',
-    role: 'owner',
-    status: 'active',
-    joinedAt: new Date().toISOString(),
-  },
-  {
-    id: 'group_tofo_weekend_demo_sarah',
-    groupId: 'group_tofo_weekend_demo',
-    userId: 'sarah_user_id',
-    displayName: 'Sarah Jenkins',
-    email: 'sarah@example.com',
-    role: 'member',
-    status: 'active',
-    joinedAt: new Date().toISOString(),
-  },
-  {
-    id: 'group_tofo_weekend_demo_john',
-    groupId: 'group_tofo_weekend_demo',
-    userId: 'john_user_id',
-    displayName: 'John Doe',
-    email: 'john@example.com',
-    role: 'member',
-    status: 'active',
-    joinedAt: new Date().toISOString(),
-  },
-  {
-    id: 'group_tofo_weekend_demo_maria',
-    groupId: 'group_tofo_weekend_demo',
-    userId: 'maria_user_id',
-    displayName: 'Maria Santos',
-    email: 'maria@example.com',
-    role: 'member',
-    status: 'active',
-    joinedAt: new Date().toISOString(),
-  }
-];
+const REMOVED_DEMO_GROUP_ID = 'group_tofo_weekend_demo';
 
 // Helper to determine status based on dates in Africa/Maputo
 export function calculateGroupStatus(startDate: string, endDate: string): TravelGroupStatus {
@@ -102,14 +42,17 @@ export function calculateGroupStatus(startDate: string, endDate: string): Travel
   return 'upcoming';
 }
 
-function getStoredCache<T>(key: string, defaultVal: T[]): T[] {
+function getStoredCache<T>(key: string, defaultVal: T[] = []): T[] {
   try {
     const raw = localStorage.getItem(key);
     if (!raw) {
-      localStorage.setItem(key, JSON.stringify(defaultVal));
       return defaultVal;
     }
-    return JSON.parse(raw);
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return defaultVal;
+    return parsed.filter(
+      (item: any) => item?.id !== REMOVED_DEMO_GROUP_ID && item?.groupId !== REMOVED_DEMO_GROUP_ID
+    );
   } catch {
     return defaultVal;
   }
@@ -177,11 +120,11 @@ export const travelGroupService = {
     };
 
     // Save in Local Storage Cache first for instantaneous optimistic updates
-    const groups = getStoredCache<TravelGroup>(STORAGE_GROUPS_KEY, INITIAL_DEMO_GROUPS);
+    const groups = getStoredCache<TravelGroup>(STORAGE_GROUPS_KEY, []);
     groups.unshift(group);
     saveStoredCache(STORAGE_GROUPS_KEY, groups);
 
-    const members = getStoredCache<GroupMember>(STORAGE_MEMBERS_KEY, INITIAL_DEMO_MEMBERS);
+    const members = getStoredCache<GroupMember>(STORAGE_MEMBERS_KEY, []);
     members.push(ownerMember);
     saveStoredCache(STORAGE_MEMBERS_KEY, members);
 
@@ -213,7 +156,7 @@ export const travelGroupService = {
     }
 
     // Fallback to cache
-    const groups = getStoredCache<TravelGroup>(STORAGE_GROUPS_KEY, INITIAL_DEMO_GROUPS);
+    const groups = getStoredCache<TravelGroup>(STORAGE_GROUPS_KEY, []);
     const found = groups.find(g => g.id === groupId);
     if (found) {
       return {
@@ -268,7 +211,7 @@ export const travelGroupService = {
     };
 
     // Update Cache
-    const groups = getStoredCache<TravelGroup>(STORAGE_GROUPS_KEY, INITIAL_DEMO_GROUPS);
+    const groups = getStoredCache<TravelGroup>(STORAGE_GROUPS_KEY, []);
     const idx = groups.findIndex(g => g.id === groupId);
     if (idx >= 0) {
       groups[idx] = updated;
@@ -315,7 +258,7 @@ export const travelGroupService = {
     }
 
     // Also scan local cache for memberships
-    const cachedMembers = getStoredCache<GroupMember>(STORAGE_MEMBERS_KEY, INITIAL_DEMO_MEMBERS);
+    const cachedMembers = getStoredCache<GroupMember>(STORAGE_MEMBERS_KEY, []);
     cachedMembers.forEach(m => {
       if ((m.userId === userId || (userEmailLower && m.email.toLowerCase() === userEmailLower)) && 
           (m.status === 'active' || m.status === 'invited')) {
@@ -324,17 +267,15 @@ export const travelGroupService = {
     });
 
     // Also add groups owned directly
-    const cachedGroups = getStoredCache<TravelGroup>(STORAGE_GROUPS_KEY, INITIAL_DEMO_GROUPS);
+    const cachedGroups = getStoredCache<TravelGroup>(STORAGE_GROUPS_KEY, []);
     cachedGroups.forEach(g => {
       if (g.ownerId === userId || (userEmailLower && g.ownerEmail?.toLowerCase() === userEmailLower)) {
         userGroupIds.add(g.id);
       }
     });
 
-    // If demo group is present, also allow viewing for demo exploration
-    if (userGroupIds.size === 0) {
-      userGroupIds.add('group_tofo_weekend_demo');
-    }
+    // Filter out any legacy demo IDs if previously persisted
+    userGroupIds.delete(REMOVED_DEMO_GROUP_ID);
 
     const resultGroups: TravelGroup[] = [];
     for (const gid of Array.from(userGroupIds)) {
@@ -368,7 +309,7 @@ export const travelGroupService = {
       console.warn('Firestore fetch failed for getGroupMembers:', err);
     }
 
-    const cachedMembers = getStoredCache<GroupMember>(STORAGE_MEMBERS_KEY, INITIAL_DEMO_MEMBERS);
+    const cachedMembers = getStoredCache<GroupMember>(STORAGE_MEMBERS_KEY, []);
     return cachedMembers.filter(m => m.groupId === groupId);
   },
 
@@ -436,7 +377,7 @@ export const travelGroupService = {
       invitedBy: inviter.displayName || 'Organizer',
     };
 
-    const members = getStoredCache<GroupMember>(STORAGE_MEMBERS_KEY, INITIAL_DEMO_MEMBERS);
+    const members = getStoredCache<GroupMember>(STORAGE_MEMBERS_KEY, []);
     const existingIdx = members.findIndex(m => m.id === memberId);
     if (existingIdx >= 0) {
       members[existingIdx] = invitedMember;
@@ -626,7 +567,7 @@ export const travelGroupService = {
       invitedBy: inv.inviterName,
     };
 
-    const members = getStoredCache<GroupMember>(STORAGE_MEMBERS_KEY, INITIAL_DEMO_MEMBERS);
+    const members = getStoredCache<GroupMember>(STORAGE_MEMBERS_KEY, []);
     const cleanIdentifier = inv.inviteeIdentifier.toLowerCase();
     
     // Replace placeholder or existing record for this user
@@ -648,7 +589,7 @@ export const travelGroupService = {
 
     // Calculate updated active members count
     const activeCount = members.filter(m => m.groupId === inv!.groupId && m.status === 'active').length;
-    const groups = getStoredCache<TravelGroup>(STORAGE_GROUPS_KEY, INITIAL_DEMO_GROUPS);
+    const groups = getStoredCache<TravelGroup>(STORAGE_GROUPS_KEY, []);
     const gIdx = groups.findIndex(g => g.id === inv!.groupId);
     if (gIdx >= 0) {
       groups[gIdx].membersCount = activeCount;
@@ -735,7 +676,7 @@ export const travelGroupService = {
     }
 
     // Mark member record as declined if exists
-    const members = getStoredCache<GroupMember>(STORAGE_MEMBERS_KEY, INITIAL_DEMO_MEMBERS);
+    const members = getStoredCache<GroupMember>(STORAGE_MEMBERS_KEY, []);
     const mIdx = members.findIndex(m => m.groupId === inv.groupId && m.email.toLowerCase() === inv.inviteeIdentifier.toLowerCase());
     if (mIdx >= 0) {
       members[mIdx].status = 'declined';
@@ -775,7 +716,7 @@ export const travelGroupService = {
     }
 
     const now = new Date().toISOString();
-    const members = getStoredCache<GroupMember>(STORAGE_MEMBERS_KEY, INITIAL_DEMO_MEMBERS);
+    const members = getStoredCache<GroupMember>(STORAGE_MEMBERS_KEY, []);
     const mIdx = members.findIndex(m => m.groupId === groupId && m.userId === userId);
     if (mIdx >= 0) {
       members[mIdx].status = 'left';
@@ -813,7 +754,7 @@ export const travelGroupService = {
     }
 
     const now = new Date().toISOString();
-    const members = getStoredCache<GroupMember>(STORAGE_MEMBERS_KEY, INITIAL_DEMO_MEMBERS);
+    const members = getStoredCache<GroupMember>(STORAGE_MEMBERS_KEY, []);
     const mIdx = members.findIndex(m => m.groupId === groupId && (m.userId === memberUserId || m.id === memberUserId));
     if (mIdx >= 0) {
       members[mIdx].status = 'removed';
@@ -868,13 +809,13 @@ export const travelGroupService = {
       updatedAt: now,
     };
 
-    const groups = getStoredCache<TravelGroup>(STORAGE_GROUPS_KEY, INITIAL_DEMO_GROUPS);
+    const groups = getStoredCache<TravelGroup>(STORAGE_GROUPS_KEY, []);
     const gIdx = groups.findIndex(g => g.id === groupId);
     if (gIdx >= 0) groups[gIdx] = updatedGroup;
     saveStoredCache(STORAGE_GROUPS_KEY, groups);
 
     // 2. Update Member roles
-    const cachedMembers = getStoredCache<GroupMember>(STORAGE_MEMBERS_KEY, INITIAL_DEMO_MEMBERS);
+    const cachedMembers = getStoredCache<GroupMember>(STORAGE_MEMBERS_KEY, []);
     cachedMembers.forEach(m => {
       if (m.groupId === groupId) {
         if (m.userId === currentOwnerUserId) {

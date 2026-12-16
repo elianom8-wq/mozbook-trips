@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import fs from 'fs';
 import path from 'path';
-import { MOCK_LISTINGS } from '../../src/pages/Home';
+import { MOCK_LISTINGS } from '../../src/data/mockListings';
 
 /**
  * Phase 2 Security & Host Authorization Suite
@@ -478,14 +478,11 @@ describe('MozBook — Phase 2: Listing Visibility & Host Authorization Remediati
       expect(offersBlock).toContain('allow delete: if false;');
     });
 
-    it('Case 28: Showcase MOCK_LISTINGS are explicitly published and publicly resolvable via getListingById without auth', async () => {
+    it('Case 28: Showcase MOCK_LISTINGS are no longer exposed to customer detail pages via getListingById', async () => {
       const { getListingById } = await import('../../src/services/listingService');
       for (const m of MOCK_LISTINGS) {
-        expect(m.status).toBe('published');
         const resolved = await getListingById(m.id!);
-        expect(resolved).not.toBeNull();
-        expect(resolved?.id).toBe(m.id);
-        expect(resolved?.title).toBe(m.title);
+        expect(resolved).toBeNull();
       }
     });
 

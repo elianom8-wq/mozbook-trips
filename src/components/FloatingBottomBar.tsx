@@ -1,6 +1,7 @@
 import React from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import { Info, Utensils, AlertTriangle } from 'lucide-react';
+import { FEATURE_FLAGS } from '../config/featureFlags';
 
 export default function FloatingBottomBar() {
   const location = useLocation();
@@ -24,24 +25,28 @@ export default function FloatingBottomBar() {
       hoverColor: 'hover:bg-[#e6f7f0]',
       activeBg: 'bg-[#e6f7f0]/80',
     },
-    {
-      id: 'eateries',
-      label: 'Eateries & Check-in',
-      path: '/eateries',
-      icon: (isActive: boolean) => (
-        <Utensils
-          size={24}
-          strokeWidth={2}
-          className={`transition-all duration-200 ${
-            isActive
-              ? 'text-[#009A60] scale-110 drop-shadow-[0_2px_8px_rgba(0,154,96,0.3)]'
-              : 'text-[#00C49F] hover:text-[#009A60]'
-          }`}
-        />
-      ),
-      hoverColor: 'hover:bg-[#e6f7f0]',
-      activeBg: 'bg-[#e6f7f0]/80',
-    },
+    ...(FEATURE_FLAGS.SHOW_EATERIES_FEATURE
+      ? [
+          {
+            id: 'eateries',
+            label: 'Eateries & Check-in',
+            path: '/eateries',
+            icon: (isActive: boolean) => (
+              <Utensils
+                size={24}
+                strokeWidth={2}
+                className={`transition-all duration-200 ${
+                  isActive
+                    ? 'text-[#009A60] scale-110 drop-shadow-[0_2px_8px_rgba(0,154,96,0.3)]'
+                    : 'text-[#00C49F] hover:text-[#009A60]'
+                }`}
+              />
+            ),
+            hoverColor: 'hover:bg-[#e6f7f0]',
+            activeBg: 'bg-[#e6f7f0]/80',
+          },
+        ]
+      : []),
     {
       id: 'trips',
       label: 'MozBook Trips',

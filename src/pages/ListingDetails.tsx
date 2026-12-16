@@ -15,12 +15,7 @@ import {
   Clock,
   ArrowRight,
   Calendar as CalendarIcon,
-  Navigation,
-  Utensils,
-  Compass,
   Trees,
-  Landmark,
-  ShoppingBag,
   Building2,
   Building,
   Palmtree,
@@ -54,7 +49,7 @@ import {
   Bed,
   Users
 } from 'lucide-react';
-import { getListingById, Listing, NearbyPlace, formatOfferDateRange, formatPhysicalAddress } from '../services/listingService';
+import { getListingById, Listing, formatOfferDateRange, formatPhysicalAddress } from '../services/listingService';
 import { evaluatePromotion, formatPromotionBadgeLabel, getEffectiveListingOfferPrice } from '../utils/pricingEngine';
 import { travelGroupService } from '../services/travelGroupService';
 import { useAuth } from '../context/AuthContext';
@@ -81,14 +76,6 @@ const TYPE_ICONS: Record<string, React.ComponentType<{ size?: number; className?
   'beachfront residence': Palmtree,
   'apartment home residence': HomeIcon,
   'outdoor residence': Tent,
-};
-
-const CATEGORY_MAP: Record<string, { label: string; icon: React.ComponentType<{ size?: number; className?: string }>; color: string }> = {
-  restaurant: { label: 'Restaurant & Dining', icon: Utensils, color: 'text-orange-600 bg-orange-50 border-orange-200' },
-  activity: { label: 'Activity & Adventure', icon: Compass, color: 'text-sky-600 bg-sky-50 border-sky-200' },
-  nature: { label: 'Nature & Parks', icon: Trees, color: 'text-emerald-600 bg-emerald-50 border-emerald-200' },
-  culture: { label: 'Culture & Sightseeing', icon: Landmark, color: 'text-purple-600 bg-purple-50 border-purple-200' },
-  shopping: { label: 'Shopping & Markets', icon: ShoppingBag, color: 'text-pink-600 bg-pink-50 border-pink-200' },
 };
 
 const getAmenityIcon = (iconName: string) => {
@@ -118,7 +105,6 @@ export default function ListingDetails() {
   const [searchParams] = useSearchParams();
   const [listing, setListing] = useState<Listing | null>(null);
   const [loading, setLoading] = useState(true);
-  const [activeNearbyCategory, setActiveNearbyCategory] = useState<string>('all');
   const [copiedShare, setCopiedShare] = useState(false);
   const [isSaved, setIsSaved] = useState(false);
   const { login, user, isAdmin } = useAuth();
@@ -250,19 +236,11 @@ export default function ListingDetails() {
         label: i === 0 ? 'Main View' : i === 1 ? 'Lounge' : 'Bedroom'
       }));
 
-  const mainPhoto = labeledImages[0] || {
-    url: 'https://images.unsplash.com/photo-1499793983690-e29da59ef1c2?auto=format&fit=crop&w=1200&q=80',
-    label: 'Main View'
-  };
+  const mainPhoto = labeledImages[0] || null;
   const galleryPhotos = labeledImages.slice(1, 5);
 
   const residenceType = listing.residenceType || 'beachfront residence';
   const TypeIcon = TYPE_ICONS[residenceType] || HomeIcon;
-
-  const nearbyPlaces: NearbyPlace[] = listing.nearbyPlaces || [];
-  const filteredNearby = activeNearbyCategory === 'all' 
-    ? nearbyPlaces 
-    : nearbyPlaces.filter(p => p.category === activeNearbyCategory);
 
   const handleShare = () => {
     navigator.clipboard?.writeText(window.location.href);
@@ -270,7 +248,21 @@ export default function ListingDetails() {
     setTimeout(() => setCopiedShare(false), 2000);
   };
 
-  const amenities = listing.amenities || ['wifi', 'ac', 'pool', 'kitchen'];
+  const amenities = Array.isArray(listing.amenities) ? listing.amenities : [];
+  const hasGenuineRating = typeof listing.rating === 'number' && listing.rating > 0;
+  const capacityParts: string[] = [];
+  if (typeof listing.maxGuests === 'number' && listing.maxGuests > 0) {
+    capacityParts.push(`${listing.maxGuests} ${listing.maxGuests === 1 ? 'guest' : 'guests'}`);
+  }
+  if (typeof listing.bedrooms === 'number' && listing.bedrooms > 0) {
+    capacityParts.push(`${listing.bedrooms} ${listing.bedrooms === 1 ? 'bedroom' : 'bedrooms'}`);
+  }
+  if (typeof listing.beds === 'number' && listing.beds > 0) {
+    capacityParts.push(`${listing.beds} ${listing.beds === 1 ? 'bed' : 'beds'}`);
+  }
+  if (typeof listing.bathrooms === 'number' && listing.bathrooms > 0) {
+    capacityParts.push(`${listing.bathrooms} ${listing.bathrooms === 1 ? 'bath' : 'baths'}`);
+  }
   const linkedGroupId = searchParams.get('groupId') || searchParams.get('travelGroupId');
   const activeAccommodations = Array.isArray(listing.accommodations)
     ? listing.accommodations.filter((acc) => acc && acc.active !== false)
@@ -377,14 +369,16 @@ export default function ListingDetails() {
         <h1 className="text-2xl md:text-3xl font-bold text-gray-900 mb-2">{listing.title}</h1>
         
         <div className="flex flex-wrap items-center justify-between gap-4 text-sm">
-          <div className="flex items-center gap-4 font-semibold text-gray-800">
-            <div className="flex items-center gap-1">
-              <Star size={16} className="text-amber-500 fill-amber-500" />
-              <span>{listing.rating ? listing.rating.toFixed(1) : '4.95'}</span>
-            </div>
-            <span className="text-gray-400">·</span>
-            <span className="text-gray-600 font-normal">Superhost Status</span>
-            <span className="text-gray-400">·</span>
+          <div className="flex items-center gap-3 font-semibold text-gray-800">
+            {hasGenuineRating && (
+              <>
+                <div className="flex items-center gap-1">
+                  <Star size={16} className="text-amber-500 fill-amber-500" />
+                  <span>{listing.rating.toFixed(1)}</span>
+                </div>
+                <span className="text-gray-400">·</span>
+              </>
+            )}
             <span className="underline">{listing.location}</span>
           </div>
 
@@ -477,16 +471,25 @@ export default function ListingDetails() {
       {/* Image Gallery with Labeled Photos */}
       <div className="grid grid-cols-1 md:grid-cols-4 gap-2 rounded-2xl overflow-hidden aspect-[16/9] md:aspect-[21/9] mb-10 shadow-xs border border-gray-100">
         <div className={`${galleryPhotos.length > 0 ? 'md:col-span-2' : 'col-span-4'} h-full relative group`}>
-          <img 
-            src={mainPhoto.url} 
-            alt={mainPhoto.label || listing.title} 
-            className="w-full h-full object-cover hover:brightness-95 transition-all" 
-            referrerPolicy="no-referrer" 
-          />
-          {mainPhoto.label && (
-            <span className="absolute bottom-3 left-3 bg-black/75 text-white text-xs font-semibold px-2.5 py-1 rounded-md backdrop-blur-xs">
-              {mainPhoto.label}
-            </span>
+          {mainPhoto ? (
+            <>
+              <img 
+                src={mainPhoto.url} 
+                alt={mainPhoto.label || listing.title} 
+                className="w-full h-full object-cover hover:brightness-95 transition-all" 
+                referrerPolicy="no-referrer" 
+              />
+              {mainPhoto.label && (
+                <span className="absolute bottom-3 left-3 bg-black/75 text-white text-xs font-semibold px-2.5 py-1 rounded-md backdrop-blur-xs">
+                  {mainPhoto.label}
+                </span>
+              )}
+            </>
+          ) : (
+            <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-emerald-50 to-gray-100 text-gray-500">
+              <HomeIcon size={36} className="text-[#009A60]/40 mb-2" />
+              <span className="text-xs font-semibold">No property photos uploaded yet</span>
+            </div>
           )}
         </div>
 
@@ -521,13 +524,13 @@ export default function ListingDetails() {
               <h2 className="text-xl font-bold text-gray-900 capitalize">
                 Entire {residenceType} hosted by {listing.hostName || 'Mozbook Host'}
               </h2>
-              <div className="flex items-center gap-2 text-gray-500 text-sm mt-1">
-                <span>
-                  {listing.maxGuests || 4} {(listing.maxGuests || 4) === 1 ? 'guest' : 'guests'} · {listing.bedrooms || 2} {(listing.bedrooms || 2) === 1 ? 'bedroom' : 'bedrooms'} · {listing.beds || 2} {(listing.beds || 2) === 1 ? 'bed' : 'beds'} · {listing.bathrooms || 2} {(listing.bathrooms || 2) === 1 ? 'bath' : 'baths'}
-                </span>
+              <div className="flex flex-wrap items-center gap-2 text-gray-500 text-sm mt-1">
+                {capacityParts.length > 0 && (
+                  <span>{capacityParts.join(' · ')}</span>
+                )}
                 {listing.isHostVerified && (
                   <>
-                    <span>·</span>
+                    {capacityParts.length > 0 && <span>·</span>}
                     <span className="text-emerald-700 font-semibold flex items-center gap-1">
                       <ShieldCheck size={14} /> ID Verified Host
                     </span>
@@ -791,6 +794,7 @@ export default function ListingDetails() {
           )}
 
           {/* Amenities Section */}
+          {amenities.length > 0 && (
           <div className="pb-6 border-b border-gray-200 space-y-4">
             <div>
               <h3 className="text-xl font-bold text-gray-900">What this residence offers</h3>
@@ -826,87 +830,7 @@ export default function ListingDetails() {
               })}
             </div>
           </div>
-
-          {/* What's Nearby Section */}
-          <div className="pb-6 border-b border-gray-200 space-y-4">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div>
-                <h3 className="text-xl font-bold text-gray-900">What's nearby?</h3>
-                <p className="text-sm text-gray-500">
-                  Confirmed surrounding restaurants, activities, beaches, and local sights.
-                </p>
-              </div>
-              <span className="text-xs font-semibold px-2.5 py-1 bg-gray-100 text-gray-700 rounded-full w-fit">
-                {nearbyPlaces.length} surrounding spots
-              </span>
-            </div>
-
-            {/* Filter Pills */}
-            {nearbyPlaces.length > 0 && (
-              <div className="flex items-center gap-2 overflow-x-auto pb-1">
-                {['all', 'restaurant', 'activity', 'nature', 'culture', 'shopping'].map((cat) => (
-                  <button
-                    key={cat}
-                    onClick={() => setActiveNearbyCategory(cat)}
-                    className={`px-3 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap transition-colors capitalize ${
-                      activeNearbyCategory === cat
-                        ? 'bg-gray-900 text-white'
-                        : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
-                    }`}
-                  >
-                    {cat === 'all' ? 'All Nearby Spots' : cat}
-                  </button>
-                ))}
-              </div>
-            )}
-
-            {filteredNearby.length === 0 ? (
-              <div className="p-6 bg-gray-50 rounded-xl text-center text-gray-500 text-sm">
-                No nearby spots in this category.
-              </div>
-            ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                {filteredNearby.map((place, idx) => {
-                  const conf = CATEGORY_MAP[place.category] || CATEGORY_MAP.activity;
-                  const Icon = conf.icon;
-
-                  return (
-                    <div
-                      key={idx}
-                      className="p-4 bg-white border border-gray-200 rounded-xl hover:border-gray-300 transition-all shadow-2xs space-y-2"
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="flex items-center gap-2.5">
-                          <div className={`p-2 rounded-lg border ${conf.color}`}>
-                            <Icon size={16} />
-                          </div>
-                          <div>
-                            <h4 className="font-bold text-gray-900 text-sm">{place.name}</h4>
-                            <span className="text-xs text-gray-500 font-medium">
-                              {conf.label.split(' & ')[0]}
-                            </span>
-                          </div>
-                        </div>
-
-                        {place.distance && (
-                          <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-gray-600 bg-gray-100 px-2 py-0.5 rounded-md shrink-0">
-                            <Navigation size={10} />
-                            {place.distance}
-                          </span>
-                        )}
-                      </div>
-
-                      {place.description && (
-                        <p className="text-xs text-gray-600 leading-relaxed">
-                          {place.description}
-                        </p>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
+          )}
 
           {/* Location on GPS & Map */}
           <div className="space-y-4">
@@ -1238,10 +1162,12 @@ export default function ListingDetails() {
                         </div>
                       )}
                     </div>
-                    <div className="flex items-center gap-1 text-sm font-bold text-gray-900 bg-gray-50 px-2.5 py-1 rounded-lg border border-gray-100 shrink-0">
-                      <Star size={14} className="text-amber-500 fill-amber-500" />
-                      <span>{listing.rating ? listing.rating.toFixed(1) : '4.95'}</span>
-                    </div>
+                    {hasGenuineRating && (
+                      <div className="flex items-center gap-1 text-sm font-bold text-gray-900 bg-gray-50 px-2.5 py-1 rounded-lg border border-gray-100 shrink-0">
+                        <Star size={14} className="text-amber-500 fill-amber-500" />
+                        <span>{listing.rating.toFixed(1)}</span>
+                      </div>
+                    )}
                   </div>
 
                   {activeAccommodations.length > 0 && (
