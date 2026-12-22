@@ -62,6 +62,16 @@ import {
   formatPhysicalAddress
 } from '../services/listingService';
 import {
+  assertNoInlineBase64Images,
+  deduplicateListingMedia,
+  deleteStoragePaths,
+  ImageStorageMetadata,
+  isInlineBase64Image,
+  normalizeListingGallery,
+  uploadOptimizedImage,
+  validateUploadImageFile,
+} from '../services/imageOptimizationService';
+import {
   getConfiguredMinNights,
   getEffectiveListingAvailabilityWindow,
 } from '../utils/minimumStay';
@@ -195,6 +205,11 @@ export default function EditListing() {
   const [newPhotoLabel, setNewPhotoLabel] = useState('Lounge');
   const [cameraModalOpen, setCameraModalOpen] = useState(false);
   const fileUploadRef = useRef<HTMLInputElement | null>(null);
+  const [uploadingPhotos, setUploadingPhotos] = useState(false);
+  const [photoUploadProgress, setPhotoUploadProgress] = useState(0);
+  const [photoUploadError, setPhotoUploadError] = useState<string | null>(null);
+  const [photoStoragePathsByUrl, setPhotoStoragePathsByUrl] = useState<Record<string, string[]>>({});
+  const [photoMetadataByUrl, setPhotoMetadataByUrl] = useState<Record<string, ImageStorageMetadata>>({});
 
   // Host Verification Status
   const [hostVerification, setHostVerification] = useState<HostVerification | null>(null);
@@ -304,13 +319,24 @@ export default function EditListing() {
         }
         setSelectedAmenities(listingData.amenities || []);
         
-        if (listingData.labeledImages && listingData.labeledImages.length > 0) {
-          setPhotos(listingData.labeledImages);
-        } else if (listingData.images && listingData.images.length > 0) {
-          setPhotos(listingData.images.map((url, i) => ({
-            url,
-            label: i === 0 ? 'Main View' : `Room Photo #${i + 1}`
-          })));
+        const normalizedGallery = normalizeListingGallery(listingData);
+        if (normalizedGallery.length > 0) {
+          setPhotos(
+            normalizedGallery.map((item, i) => ({
+              url: item.url,
+              label: item.label || (i === 0 ? 'Main View' : `Room Photo #${i + 1}`),
+            }))
+          );
+          const metaMap: Record<string, ImageStorageMetadata> = {};
+          const pathsMap: Record<string, string[]> = {};
+          for (const item of normalizedGallery) {
+            if (item.metadata) metaMap[item.url] = item.metadata;
+            if (item.storagePaths) {
+              pathsMap[item.url] = Object.values(item.storagePaths).filter(Boolean) as string[];
+            }
+          }
+          setPhotoMetadataByUrl(metaMap);
+          setPhotoStoragePathsByUrl(pathsMap);
         }
 
         setNearbyPlaces(listingData.nearbyPlaces || []);
@@ -438,12 +464,64 @@ export default function EditListing() {
     );
   };
 
+  const uploadAndAppendListingPhoto = async (input: File | Blob, defaultLabel: string) => {
+    if (!user?.uid) {
+      setPhotoUploadError('Please sign in before uploading property photos.');
+      return;
+    }
+    const validation = validateUploadImageFile(input, {
+      fileName: (input as File).name || 'listing_photo.jpg',
+    });
+    if (!validation.valid) {
+      setPhotoUploadError(validation.error || 'Unsupported image file.');
+      return;
+    }
+    setPhotoUploadError(null);
+    setUploadingPhotos(true);
+    setPhotoUploadProgress(5);
+    try {
+      const metadata = await uploadOptimizedImage(
+        input,
+        {
+          category: 'listings',
+          userId: user.uid,
+          scopeId: id || 'edit_listing',
+          variants: ['thumbnail', 'card', 'gallery', 'full'],
+          fileName: (input as File).name || 'listing_photo.jpg',
+        },
+        (pct) => setPhotoUploadProgress(pct)
+      );
+      const displayUrl = metadata.variants.gallery || metadata.url;
+      const paths = Object.values(metadata.storagePaths).filter(Boolean) as string[];
+      setPhotoStoragePathsByUrl((prev) => ({ ...prev, [displayUrl]: paths }));
+      setPhotoMetadataByUrl((prev) => ({ ...prev, [displayUrl]: metadata }));
+      setPhotos((prev) => [
+        ...prev,
+        {
+          url: displayUrl,
+          label: newPhotoLabel.trim() || defaultLabel,
+        },
+      ]);
+    } catch (err: any) {
+      setPhotoUploadError(err?.message || 'Photo upload failed. Please try again.');
+    } finally {
+      setUploadingPhotos(false);
+      setPhotoUploadProgress(0);
+    }
+  };
+
   const handleAddPhoto = () => {
-    if (!newPhotoUrl.trim()) return;
+    const trimmed = newPhotoUrl.trim();
+    if (!trimmed) return;
+    if (isInlineBase64Image(trimmed)) {
+      setPhotoUploadError('Inline base64 image data URLs are not permitted. Please upload files directly or enter an HTTPS image URL.');
+      return;
+    }
+    setPhotoUploadError(null);
     setPhotos([
       ...photos,
       {
-        url: newPhotoUrl.trim(),
+        url: trimmed,
         label: newPhotoLabel.trim() || 'Residence Photo'
       }
     ]);
@@ -451,36 +529,35 @@ export default function EditListing() {
     setNewPhotoLabel('Lounge');
   };
 
-  const handleCameraCapture = (dataUrl: string) => {
-    setPhotos((prev) => [
-      ...prev,
-      {
-        url: dataUrl,
-        label: newPhotoLabel.trim() || 'Captured Room Photo',
-      },
-    ]);
+  const handleCameraCapture = (dataUrl: string, fileBlob?: Blob) => {
     setCameraModalOpen(false);
+    if (fileBlob) {
+      void uploadAndAppendListingPhoto(fileBlob, 'Captured Room Photo');
+      return;
+    }
+    if (!isInlineBase64Image(dataUrl)) {
+      setPhotos((prev) => [
+        ...prev,
+        {
+          url: dataUrl,
+          label: newPhotoLabel.trim() || 'Captured Room Photo',
+        },
+      ]);
+      return;
+    }
+    fetch(dataUrl)
+      .then((res) => res.blob())
+      .then((blob) => uploadAndAppendListingPhoto(blob, 'Captured Room Photo'))
+      .catch(() => setPhotoUploadError('Failed to process captured photo for upload.'));
   };
 
-  const handleDeviceFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      const dataUrl = event.target?.result as string;
-      if (dataUrl) {
-        setPhotos((prev) => [
-          ...prev,
-          {
-            url: dataUrl,
-            label: newPhotoLabel.trim() || 'Uploaded Room Photo',
-          },
-        ]);
-      }
-    };
-    reader.readAsDataURL(file);
+  const handleDeviceFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
     e.target.value = '';
+    if (!files || files.length === 0) return;
+    for (const file of Array.from<File>(files)) {
+      await uploadAndAppendListingPhoto(file, 'Uploaded Room Photo');
+    }
   };
 
   const handleUpdatePhotoLabel = (index: number, newLabel: string) => {
@@ -490,6 +567,10 @@ export default function EditListing() {
   };
 
   const handleRemovePhoto = (index: number) => {
+    const removed = photos[index];
+    if (removed?.url && user?.uid && photoStoragePathsByUrl[removed.url]?.length) {
+      void deleteStoragePaths(photoStoragePathsByUrl[removed.url], user.uid);
+    }
     setPhotos(photos.filter((_, i) => i !== index));
   };
 
@@ -613,11 +694,29 @@ export default function EditListing() {
       }
     }
 
+    if (uploadingPhotos) {
+      setSubmitError('Please wait for photo uploads to complete before saving.');
+      return;
+    }
+
     setIsSubmitting(true);
     setSubmitError(null);
     setSaveSuccessMessage(null);
 
     try {
+      const { images: dedupedImages, labeledImages: dedupedLabels, imageMetadata } = deduplicateListingMedia(
+        photos,
+        photoMetadataByUrl
+      );
+      assertNoInlineBase64Images(
+        {
+          images: dedupedImages,
+          labeledImages: dedupedLabels,
+          accommodations: isMultiUnitActive ? accommodations : [],
+        },
+        'Listing photos'
+      );
+
       const structuredAddressDetails: PhysicalAddress = {
         country: country.trim() || 'Mozambique',
         province: province.trim(),
@@ -653,8 +752,9 @@ export default function EditListing() {
         serviceFee: serviceFeeCheck.value,
         bedAndBreakfastFee: bbFeeCheck.value,
         minNights: getConfiguredMinNights(minNights) ?? null,
-        images: photos.map((p) => p.url),
-        labeledImages: photos,
+        images: dedupedImages,
+        labeledImages: dedupedLabels,
+        ...(imageMetadata.length > 0 ? { imageMetadata } : {}),
         amenities: selectedAmenities,
         category: residenceType,
         city: city.trim(),
@@ -1048,6 +1148,8 @@ export default function EditListing() {
               onChange={setAccommodations}
               currency={currency}
               lodgeSpecialOffer={specialOffer}
+              userId={user?.uid}
+              listingScopeId={id || 'edit_listing_units'}
               onSyncBasePrice={(suggestedPrice) => {
                 if (suggestedPrice > 0) {
                   setPrice(suggestedPrice);
@@ -1552,7 +1654,8 @@ export default function EditListing() {
                     <button
                       type="button"
                       onClick={() => setCameraModalOpen(true)}
-                      className="px-3.5 py-1.5 bg-[#009A60] hover:bg-[#008250] text-white rounded-lg text-xs font-bold transition-colors flex items-center gap-1.5 cursor-pointer"
+                      disabled={uploadingPhotos}
+                      className="px-3.5 py-1.5 bg-[#009A60] hover:bg-[#008250] disabled:opacity-60 text-white rounded-lg text-xs font-bold transition-colors flex items-center gap-1.5 cursor-pointer"
                     >
                       <Camera size={14} /> Take Photo with Camera
                     </button>
@@ -1561,17 +1664,40 @@ export default function EditListing() {
                       ref={fileUploadRef}
                       type="file"
                       accept="image/*"
+                      multiple
                       className="hidden"
                       onChange={handleDeviceFileUpload}
                     />
                     <button
                       type="button"
                       onClick={() => fileUploadRef.current?.click()}
-                      className="px-3.5 py-1.5 bg-white hover:bg-gray-100 border border-gray-300 text-gray-700 rounded-lg text-xs font-bold transition-colors flex items-center gap-1.5 cursor-pointer"
+                      disabled={uploadingPhotos}
+                      className="px-3.5 py-1.5 bg-white hover:bg-gray-100 disabled:opacity-60 border border-gray-300 text-gray-700 rounded-lg text-xs font-bold transition-colors flex items-center gap-1.5 cursor-pointer"
                     >
-                      <Upload size={14} /> Upload from Phone / Files
+                      <Upload size={14} /> {uploadingPhotos ? `Uploading ${photoUploadProgress}%...` : 'Upload from Phone / Files'}
                     </button>
                   </div>
+
+                  {uploadingPhotos && (
+                    <div className="space-y-1">
+                      <div className="w-full h-1.5 bg-gray-200 rounded-full overflow-hidden">
+                        <div
+                          className="h-full bg-[#009A60] transition-all duration-200"
+                          style={{ width: `${photoUploadProgress}%` }}
+                        />
+                      </div>
+                      <p className="text-[11px] text-gray-600">
+                        Optimizing & uploading photo ({photoUploadProgress}%)...
+                      </p>
+                    </div>
+                  )}
+
+                  {photoUploadError && (
+                    <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-lg text-xs text-rose-700 flex items-start gap-2">
+                      <AlertCircle size={14} className="shrink-0 mt-0.5" />
+                      <span>{photoUploadError}</span>
+                    </div>
+                  )}
                 </div>
 
                 {/* Previews with Editable Labels */}

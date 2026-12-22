@@ -28,6 +28,7 @@ import { calculateCustomerExperiencePriceBreakdown } from '../../src/utils/listi
 import { getActivityRegularBasePrice, getEffectiveActivityOfferPrice } from '../../src/services/activityTripService';
 import { resolveActivityEffectiveBasePrice } from '../../src/server/listingAuthorization';
 import { formatOfferDateRange } from '../../src/services/listingService';
+import * as firebaseEnv from '../../src/config/firebaseEnvironment';
 import { createHmac } from 'crypto';
 
 let activeAdminDbMock: any = null;
@@ -405,6 +406,9 @@ describe('Phase 1C — Global Booking Date Rule, Payment Safety & Pricing Parity
 
   describe('3. Payment Intent & PaySuite Webhook Date / Hold Guards', () => {
     it('rejects createPaymentIntent for past start dates or expired holds without in-flight grace', async () => {
+      vi.spyOn(firebaseEnv, 'getFirestoreRestDocumentUrl').mockImplementation(
+        (coll, id) => `http://127.0.0.1:8080/v1/projects/demo-mozbookings-test/databases/(default)/documents/${coll}/${id}`
+      );
       const today = getTodayInMaputoIso();
       const yesterday = addDaysToIsoDate(today, -1);
       const tomorrow = addDaysToIsoDate(today, 1);

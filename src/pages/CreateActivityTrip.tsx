@@ -55,6 +55,14 @@ import {
   getPromotionStatusInMaputo,
   validatePromotionDraft,
 } from '../utils/pricingEngine';
+import {
+  assertNoInlineBase64Images,
+  deleteStoragePaths,
+  ImageStorageMetadata,
+  isInlineBase64Image,
+  uploadOptimizedImage,
+  validateUploadImageFile,
+} from '../services/imageOptimizationService';
 
 // Preset sample photos for Mozambique experiences
 const PRESET_PHOTOS = [
@@ -220,6 +228,22 @@ export default function CreateActivityTrip() {
   const [videos, setVideos] = useState<string[]>([]);
   const [showCameraModal, setShowCameraModal] = useState<boolean>(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const [uploadingImages, setUploadingImages] = useState<boolean>(false);
+  const [uploadProgress, setUploadProgress] = useState<number>(0);
+  const [uploadError, setUploadError] = useState<string>('');
+  const [storagePathsByUrl, setStoragePathsByUrl] = useState<Record<string, string[]>>({});
+  const [imageMetaByUrl, setImageMetaByUrl] = useState<Record<string, ImageStorageMetadata>>({});
+  const activityScopeIdRef = useRef<string>(
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? `act_${crypto.randomUUID()}`
+      : `act_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+  );
+  const idempotencyKeyRef = useRef<string>(
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `idem_act_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`
+  );
+  const isSubmittingRef = useRef<boolean>(false);
 
   // Status
   const [status, setStatus] = useState<ActivityTripStatus>('published');
@@ -417,34 +441,84 @@ export default function CreateActivityTrip() {
     }
   };
 
-  const handleDeviceUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files;
-    if (!files || files.length === 0) return;
-    Array.from(files).forEach((file: File) => {
-      const reader = new FileReader();
-      reader.onload = (event) => {
-        if (event.target?.result) {
-          const url = event.target.result as string;
-          setImages(prev => [...prev, url]);
-          if (!coverImage) setCoverImage(url);
-        }
-      };
-      reader.readAsDataURL(file);
+  const uploadAndAppendActivityPhoto = async (input: File | Blob) => {
+    if (!user?.uid) {
+      setUploadError('Please sign in before uploading activity photos.');
+      return;
+    }
+    const check = validateUploadImageFile(input, {
+      fileName: (input as File).name || 'activity_photo.jpg',
     });
+    if (!check.valid) {
+      setUploadError(check.error || 'Unsupported image format.');
+      return;
+    }
+    setUploadError('');
+    setUploadingImages(true);
+    setUploadProgress(5);
+    try {
+      const metadata = await uploadOptimizedImage(
+        input,
+        {
+          category: 'activities',
+          userId: user.uid,
+          scopeId: id || activityScopeIdRef.current,
+          variants: ['thumbnail', 'card', 'gallery', 'full'],
+          fileName: (input as File).name || 'activity_photo.jpg',
+        },
+        (pct) => setUploadProgress(pct)
+      );
+      const url = metadata.variants.gallery || metadata.url;
+      const paths = Object.values(metadata.storagePaths).filter(Boolean) as string[];
+      setStoragePathsByUrl((prev) => ({ ...prev, [url]: paths }));
+      setImageMetaByUrl((prev) => ({ ...prev, [url]: metadata }));
+      setImages((prev) => [...prev, url]);
+      setCoverImage((prevCover) => prevCover || url);
+    } catch (err: any) {
+      setUploadError(err?.message || 'Image upload failed. Please try again.');
+    } finally {
+      setUploadingImages(false);
+      setUploadProgress(0);
+    }
   };
 
-  const handleCameraCapture = (url: string) => {
-    setImages(prev => [...prev, url]);
-    if (!coverImage) setCoverImage(url);
+  const handleDeviceUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    e.target.value = '';
+    if (!files || files.length === 0) return;
+    for (const file of Array.from<File>(files)) {
+      await uploadAndAppendActivityPhoto(file);
+    }
+  };
+
+  const handleCameraCapture = (url: string, fileBlob?: Blob) => {
     setShowCameraModal(false);
+    if (fileBlob) {
+      void uploadAndAppendActivityPhoto(fileBlob);
+      return;
+    }
+    if (!isInlineBase64Image(url)) {
+      setImages((prev) => [...prev, url]);
+      if (!coverImage) setCoverImage(url);
+      return;
+    }
+    fetch(url)
+      .then((res) => res.blob())
+      .then((blob) => uploadAndAppendActivityPhoto(blob))
+      .catch(() => setUploadError('Failed to process captured photo for upload.'));
   };
 
   const addImageUrl = () => {
-    if (newImageUrl.trim()) {
-      setImages(prev => [...prev, newImageUrl.trim()]);
-      if (!coverImage) setCoverImage(newImageUrl.trim());
-      setNewImageUrl('');
+    const trimmed = newImageUrl.trim();
+    if (!trimmed) return;
+    if (isInlineBase64Image(trimmed)) {
+      setUploadError('Inline base64 image data URLs are not permitted. Please upload files or enter an HTTPS image URL.');
+      return;
     }
+    setUploadError('');
+    setImages((prev) => [...prev, trimmed]);
+    if (!coverImage) setCoverImage(trimmed);
+    setNewImageUrl('');
   };
 
   const addVideoUrl = () => {
@@ -456,7 +530,12 @@ export default function CreateActivityTrip() {
 
   // Submit Handler
   const handleSubmit = async (targetStatus: ActivityTripStatus) => {
+    if (isSubmittingRef.current || isSubmitting) return;
     setErrorMsg('');
+    if (uploadingImages) {
+      setErrorMsg('Please wait for image uploads to finish before saving.');
+      return;
+    }
     if (!title.trim()) {
       setErrorMsg('Please enter an experience title.');
       setCurrentStep(1);
@@ -468,12 +547,21 @@ export default function CreateActivityTrip() {
       return;
     }
 
+    isSubmittingRef.current = true;
     setIsSubmitting(true);
     try {
       const finalCity = city === 'Other' && customCity.trim() ? customCity.trim() : city;
       const finalCategory = category === 'Other' && customCategory.trim() ? customCategory.trim() : category;
       const finalDuration = duration === 'Custom' && customDuration.trim() ? customDuration.trim() : duration;
       const primaryPhoto = coverImage || images[0] || 'https://images.unsplash.com/photo-1544551763-46a013bb70d5?auto=format&fit=crop&w=1200&q=80';
+      const resolvedImages = images.length > 0 ? Array.from(new Set(images)) : [primaryPhoto];
+      assertNoInlineBase64Images(
+        { images: resolvedImages, coverImage: primaryPhoto },
+        'Activity media'
+      );
+      const imageMetadata = resolvedImages
+        .map((url) => imageMetaByUrl[url])
+        .filter((m): m is ImageStorageMetadata => Boolean(m));
 
       const activeRegularPrice =
         pricingType === 'per_group'
@@ -569,8 +657,10 @@ export default function CreateActivityTrip() {
         pricePerBooking: pricePerBooking || 0,
         currency: 'MZN',
         specialOffer: candidateSpecialOffer,
-        images: images.length > 0 ? images : [primaryPhoto],
+        images: resolvedImages,
         coverImage: primaryPhoto,
+        ...(imageMetadata.length > 0 ? { imageMetadata } : {}),
+        idempotencyKey: idempotencyKeyRef.current,
         videos,
         vehicleType: vehicleType.trim(),
         included,
@@ -607,6 +697,7 @@ export default function CreateActivityTrip() {
       console.error('Error saving activity/trip:', err);
       setErrorMsg(err?.message || 'Failed to save experience. Please check your configuration and try again.');
     } finally {
+      isSubmittingRef.current = false;
       setIsSubmitting(false);
     }
   };
@@ -2079,21 +2170,44 @@ export default function CreateActivityTrip() {
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
-                className="px-4 py-2.5 rounded-xl border border-gray-300 text-xs font-bold text-gray-800 hover:bg-gray-100 flex items-center gap-2 transition-colors"
+                disabled={uploadingImages}
+                className="px-4 py-2.5 rounded-xl border border-gray-300 text-xs font-bold text-gray-800 hover:bg-gray-100 disabled:opacity-60 flex items-center gap-2 transition-colors"
               >
                 <Upload size={14} className="text-[#009A60]" />
-                <span>Upload from Device</span>
+                <span>{uploadingImages ? `Uploading ${uploadProgress}%...` : 'Upload from Device'}</span>
               </button>
 
               <button
                 type="button"
                 onClick={() => setShowCameraModal(true)}
-                className="px-4 py-2.5 rounded-xl border border-gray-300 text-xs font-bold text-gray-800 hover:bg-gray-100 flex items-center gap-2 transition-colors"
+                disabled={uploadingImages}
+                className="px-4 py-2.5 rounded-xl border border-gray-300 text-xs font-bold text-gray-800 hover:bg-gray-100 disabled:opacity-60 flex items-center gap-2 transition-colors"
               >
                 <Camera size={14} className="text-[#009A60]" />
                 <span>Take Live Photo</span>
               </button>
             </div>
+
+            {uploadingImages && (
+              <div className="space-y-1">
+                <div className="w-full h-1.5 bg-gray-200 rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-[#009A60] transition-all duration-200"
+                    style={{ width: `${uploadProgress}%` }}
+                  />
+                </div>
+                <p className="text-[11px] text-gray-600">
+                  Optimizing & uploading experience photo ({uploadProgress}%)...
+                </p>
+              </div>
+            )}
+
+            {uploadError && (
+              <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-700 flex items-start gap-2">
+                <AlertCircle size={14} className="shrink-0 mt-0.5" />
+                <span>{uploadError}</span>
+              </div>
+            )}
 
             {/* Paste Image URL */}
             <div className="flex gap-2">
@@ -2176,6 +2290,9 @@ export default function CreateActivityTrip() {
                         <button
                           type="button"
                           onClick={() => {
+                            if (user?.uid && storagePathsByUrl[imgUrl]?.length) {
+                              void deleteStoragePaths(storagePathsByUrl[imgUrl], user.uid);
+                            }
                             const filtered = images.filter((_, i) => i !== idx);
                             setImages(filtered);
                             if (isCover && filtered.length > 0) setCoverImage(filtered[0]);

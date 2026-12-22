@@ -66,6 +66,15 @@ import {
   PhysicalAddress,
   formatPhysicalAddress
 } from '../services/listingService';
+import {
+  assertNoInlineBase64Images,
+  deduplicateListingMedia,
+  deleteStoragePaths,
+  ImageStorageMetadata,
+  isInlineBase64Image,
+  uploadOptimizedImage,
+  validateUploadImageFile,
+} from '../services/imageOptimizationService';
 import { getConfiguredMinNights, getTodayInMaputoIso } from '../utils/minimumStay';
 import { RESIDENCE_TYPES } from '../data/residenceTypes';
 import { AMENITIES_LIST } from '../data/amenities';
@@ -229,6 +238,22 @@ export default function CreateListing() {
   const [newPhotoLabel, setNewPhotoLabel] = useState('Main Bedroom');
   const [cameraModalOpen, setCameraModalOpen] = useState(false);
   const fileUploadRef = useRef<HTMLInputElement | null>(null);
+  const [uploadingPhotos, setUploadingPhotos] = useState(false);
+  const [photoUploadProgress, setPhotoUploadProgress] = useState(0);
+  const [photoUploadError, setPhotoUploadError] = useState<string | null>(null);
+  const [photoStoragePathsByUrl, setPhotoStoragePathsByUrl] = useState<Record<string, string[]>>({});
+  const [photoMetadataByUrl, setPhotoMetadataByUrl] = useState<Record<string, ImageStorageMetadata>>({});
+  const listingScopeIdRef = useRef<string>(
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? `stay_${crypto.randomUUID()}`
+      : `stay_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+  );
+  const idempotencyKeyRef = useRef<string>(
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `idem_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`
+  );
+  const isSubmittingRef = useRef<boolean>(false);
 
   // Nearby Places (preserved for draft/existing listing compatibility)
   const [nearbyPlaces, setNearbyPlaces] = useState<NearbyPlace[]>([]);
@@ -296,7 +321,7 @@ export default function CreateListing() {
     usePhysicalAddress,
     pinSource,
     selectedAmenities,
-    photos,
+    photos: photos.filter((p) => !isInlineBase64Image(p.url)),
     nearbyPlaces,
     savedAt: new Date().toISOString()
   });
@@ -740,12 +765,64 @@ export default function CreateListing() {
     }
   };
 
+  const uploadAndAppendListingPhoto = async (input: File | Blob, defaultLabel: string) => {
+    if (!user?.uid) {
+      setPhotoUploadError('Please sign in before uploading property photos.');
+      return;
+    }
+    const validation = validateUploadImageFile(input, {
+      fileName: (input as File).name || 'listing_photo.jpg',
+    });
+    if (!validation.valid) {
+      setPhotoUploadError(validation.error || 'Unsupported image file.');
+      return;
+    }
+    setPhotoUploadError(null);
+    setUploadingPhotos(true);
+    setPhotoUploadProgress(5);
+    try {
+      const metadata = await uploadOptimizedImage(
+        input,
+        {
+          category: 'listings',
+          userId: user.uid,
+          scopeId: listingScopeIdRef.current,
+          variants: ['thumbnail', 'card', 'gallery', 'full'],
+          fileName: (input as File).name || 'listing_photo.jpg',
+        },
+        (pct) => setPhotoUploadProgress(pct)
+      );
+      const displayUrl = metadata.variants.gallery || metadata.url;
+      const paths = Object.values(metadata.storagePaths).filter(Boolean) as string[];
+      setPhotoStoragePathsByUrl((prev) => ({ ...prev, [displayUrl]: paths }));
+      setPhotoMetadataByUrl((prev) => ({ ...prev, [displayUrl]: metadata }));
+      setPhotos((prev) => [
+        ...prev,
+        {
+          url: displayUrl,
+          label: newPhotoLabel.trim() || defaultLabel,
+        },
+      ]);
+    } catch (err: any) {
+      setPhotoUploadError(err?.message || 'Photo upload failed. Please try again.');
+    } finally {
+      setUploadingPhotos(false);
+      setPhotoUploadProgress(0);
+    }
+  };
+
   const handleAddPhoto = () => {
-    if (!newPhotoUrl.trim()) return;
+    const trimmed = newPhotoUrl.trim();
+    if (!trimmed) return;
+    if (isInlineBase64Image(trimmed)) {
+      setPhotoUploadError('Inline base64 image data URLs are not permitted. Please upload files directly or enter an HTTPS image URL.');
+      return;
+    }
+    setPhotoUploadError(null);
     setPhotos([
       ...photos,
       {
-        url: newPhotoUrl.trim(),
+        url: trimmed,
         label: newPhotoLabel.trim() || 'Residence Photo'
       }
     ]);
@@ -753,36 +830,35 @@ export default function CreateListing() {
     setNewPhotoLabel('Lounge');
   };
 
-  const handleCameraCapture = (dataUrl: string) => {
-    setPhotos((prev) => [
-      ...prev,
-      {
-        url: dataUrl,
-        label: newPhotoLabel.trim() || 'Captured Room Photo',
-      },
-    ]);
+  const handleCameraCapture = (dataUrl: string, fileBlob?: Blob) => {
     setCameraModalOpen(false);
+    if (fileBlob) {
+      void uploadAndAppendListingPhoto(fileBlob, 'Captured Room Photo');
+      return;
+    }
+    if (!isInlineBase64Image(dataUrl)) {
+      setPhotos((prev) => [
+        ...prev,
+        {
+          url: dataUrl,
+          label: newPhotoLabel.trim() || 'Captured Room Photo',
+        },
+      ]);
+      return;
+    }
+    fetch(dataUrl)
+      .then((res) => res.blob())
+      .then((blob) => uploadAndAppendListingPhoto(blob, 'Captured Room Photo'))
+      .catch(() => setPhotoUploadError('Failed to process captured photo for upload.'));
   };
 
-  const handleDeviceFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      const dataUrl = event.target?.result as string;
-      if (dataUrl) {
-        setPhotos((prev) => [
-          ...prev,
-          {
-            url: dataUrl,
-            label: newPhotoLabel.trim() || 'Uploaded Room Photo',
-          },
-        ]);
-      }
-    };
-    reader.readAsDataURL(file);
+  const handleDeviceFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
     e.target.value = '';
+    if (!files || files.length === 0) return;
+    for (const file of Array.from<File>(files)) {
+      await uploadAndAppendListingPhoto(file, 'Uploaded Room Photo');
+    }
   };
 
   const handleUpdatePhotoLabel = (index: number, newLabel: string) => {
@@ -792,6 +868,10 @@ export default function CreateListing() {
   };
 
   const handleRemovePhoto = (index: number) => {
+    const removed = photos[index];
+    if (removed?.url && user?.uid && photoStoragePathsByUrl[removed.url]?.length) {
+      void deleteStoragePaths(photoStoragePathsByUrl[removed.url], user.uid);
+    }
     setPhotos(photos.filter((_, i) => i !== index));
   };
 
@@ -809,8 +889,16 @@ export default function CreateListing() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmittingRef.current || isSubmitting) {
+      return;
+    }
     if (!user) {
       login();
+      return;
+    }
+
+    if (uploadingPhotos) {
+      setSubmitError('Please wait for your photo uploads to finish before saving.');
       return;
     }
 
@@ -887,10 +975,24 @@ export default function CreateListing() {
       return;
     }
 
+    isSubmittingRef.current = true;
     setIsSubmitting(true);
     setSubmitError(null);
 
     try {
+      const { images: dedupedImages, labeledImages: dedupedLabels, imageMetadata } = deduplicateListingMedia(
+        photos,
+        photoMetadataByUrl
+      );
+      assertNoInlineBase64Images(
+        {
+          images: dedupedImages,
+          labeledImages: dedupedLabels,
+          accommodations: isMultiUnitActive ? accommodations : [],
+        },
+        'Listing photos'
+      );
+
       const structuredAddressDetails: PhysicalAddress = {
         country: country.trim() || 'Mozambique',
         province: province.trim(),
@@ -927,8 +1029,10 @@ export default function CreateListing() {
         bedAndBreakfastFee: bbFeeCheck.value ?? undefined,
         minNights: getConfiguredMinNights(minNights) ?? undefined,
         rating: 0,
-        images: photos.map((p) => p.url),
-        labeledImages: photos,
+        images: dedupedImages,
+        labeledImages: dedupedLabels,
+        ...(imageMetadata.length > 0 ? { imageMetadata } : {}),
+        idempotencyKey: idempotencyKeyRef.current,
         amenities: selectedAmenities,
         hostId: user.uid,
         hostName: user.displayName || 'Mozbook Host',
@@ -996,6 +1100,7 @@ export default function CreateListing() {
     } catch (err: any) {
       setSubmitError(err?.message || 'Error occurred while saving listing.');
     } finally {
+      isSubmittingRef.current = false;
       setIsSubmitting(false);
     }
   };
@@ -1424,6 +1529,8 @@ export default function CreateListing() {
               onChange={setAccommodations}
               currency={currency}
               lodgeSpecialOffer={specialOffer}
+              userId={user?.uid}
+              listingScopeId={listingScopeIdRef.current}
               onSyncBasePrice={(suggestedPrice) => {
                 if (suggestedPrice > 0) {
                   setPrice(suggestedPrice);
@@ -1968,7 +2075,8 @@ export default function CreateListing() {
                       <button
                         type="button"
                         onClick={() => setCameraModalOpen(true)}
-                        className="px-3.5 py-2 bg-[#009A60] hover:bg-[#008250] text-white rounded-lg text-xs font-bold transition-colors flex items-center gap-1.5 shadow-xs cursor-pointer"
+                        disabled={uploadingPhotos}
+                        className="px-3.5 py-2 bg-[#009A60] hover:bg-[#008250] disabled:opacity-60 text-white rounded-lg text-xs font-bold transition-colors flex items-center gap-1.5 shadow-xs cursor-pointer"
                         title="Use device camera to photograph room"
                       >
                         <Camera size={15} />
@@ -1979,23 +2087,46 @@ export default function CreateListing() {
                         ref={fileUploadRef}
                         type="file"
                         accept="image/*"
+                        multiple
                         className="hidden"
                         onChange={handleDeviceFileUpload}
                       />
                       <button
                         type="button"
                         onClick={() => fileUploadRef.current?.click()}
-                        className="px-3.5 py-2 bg-white hover:bg-gray-100 border border-gray-300 text-gray-700 rounded-lg text-xs font-bold transition-colors flex items-center gap-1.5 cursor-pointer"
+                        disabled={uploadingPhotos}
+                        className="px-3.5 py-2 bg-white hover:bg-gray-100 disabled:opacity-60 border border-gray-300 text-gray-700 rounded-lg text-xs font-bold transition-colors flex items-center gap-1.5 cursor-pointer"
                       >
                         <Upload size={15} />
-                        <span>Upload from Phone / Files</span>
+                        <span>{uploadingPhotos ? `Uploading ${photoUploadProgress}%...` : 'Upload from Phone / Files'}</span>
                       </button>
                     </div>
 
                     <span className="text-[11px] text-gray-500">
-                      Camera permission is asked once off and saved.
+                      Photos are automatically compressed and stored securely.
                     </span>
                   </div>
+
+                  {uploadingPhotos && (
+                    <div className="space-y-1">
+                      <div className="w-full h-1.5 bg-gray-200 rounded-full overflow-hidden">
+                        <div
+                          className="h-full bg-[#009A60] transition-all duration-200"
+                          style={{ width: `${photoUploadProgress}%` }}
+                        />
+                      </div>
+                      <p className="text-[11px] text-gray-600">
+                        Optimizing & uploading photo ({photoUploadProgress}%)...
+                      </p>
+                    </div>
+                  )}
+
+                  {photoUploadError && (
+                    <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-lg text-xs text-rose-700 flex items-start gap-2">
+                      <AlertCircle size={14} className="shrink-0 mt-0.5" />
+                      <span>{photoUploadError}</span>
+                    </div>
+                  )}
                 </div>
 
                 {/* Photo Previews with Editable Labels */}

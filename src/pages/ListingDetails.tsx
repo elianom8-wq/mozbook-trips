@@ -47,9 +47,25 @@ import {
   Tag,
   Sparkles,
   Bed,
-  Users
+  Users,
+  AlertCircle,
+  RefreshCw,
+  Lock
 } from 'lucide-react';
-import { getListingById, Listing, formatOfferDateRange, formatPhysicalAddress } from '../services/listingService';
+import {
+  getListingByIdWithStatus,
+  Listing,
+  ListingFetchErrorKind,
+  ListingFetchResult,
+  formatOfferDateRange,
+  formatPhysicalAddress,
+} from '../services/listingService';
+import {
+  buildImageSrcSet,
+  ImageVariantsMap,
+  normalizeListingGallery,
+  resolveListingImageUrl,
+} from '../services/imageOptimizationService';
 import { evaluatePromotion, formatPromotionBadgeLabel, getEffectiveListingOfferPrice } from '../utils/pricingEngine';
 import { travelGroupService } from '../services/travelGroupService';
 import { useAuth } from '../context/AuthContext';
@@ -104,7 +120,12 @@ export default function ListingDetails() {
   const { id } = useParams<{ id: string }>();
   const [searchParams] = useSearchParams();
   const [listing, setListing] = useState<Listing | null>(null);
+  const [fetchStatus, setFetchStatus] = useState<ListingFetchResult['status'] | 'idle'>('idle');
+  const [fetchErrorKind, setFetchErrorKind] = useState<ListingFetchErrorKind | undefined>(undefined);
   const [loading, setLoading] = useState(true);
+  const [retryNonce, setRetryNonce] = useState(0);
+  const [failedImageKeys, setFailedImageKeys] = useState<Record<string, boolean>>({});
+  const [hostPhotoFailed, setHostPhotoFailed] = useState(false);
   const [copiedShare, setCopiedShare] = useState(false);
   const [isSaved, setIsSaved] = useState(false);
   const { login, user, isAdmin } = useAuth();
@@ -133,29 +154,66 @@ export default function ListingDetails() {
     setBookingError(null);
   }, [id, searchParams]);
 
+  // Keep selected accommodation synchronized with query params without re-fetching Firestore
   useEffect(() => {
-    if (id) {
-      setLoading(true);
-      getListingById(id)
-        .then(data => {
-          setListing(data);
-          const activeUnits = Array.isArray(data?.accommodations)
-            ? data.accommodations.filter((u) => u && u.active !== false)
-            : [];
-          const paramUnitId = searchParams.get('accommodationId');
-          const defaultUnit =
-            (paramUnitId && activeUnits.find((u) => u.id === paramUnitId)) || activeUnits[0] || null;
-          setSelectedAccommodationId(defaultUnit?.id || null);
-          setLoading(false);
-        })
-        .catch(err => {
-          console.warn('Could not load listing details:', err);
-          setListing(null);
-          setSelectedAccommodationId(null);
-          setLoading(false);
-        });
+    if (!listing) return;
+    const activeUnits = Array.isArray(listing.accommodations)
+      ? listing.accommodations.filter((u) => u && u.active !== false)
+      : [];
+    const paramUnitId = searchParams.get('accommodationId');
+    const matched =
+      (paramUnitId && activeUnits.find((u) => u.id === paramUnitId)) || activeUnits[0] || null;
+    setSelectedAccommodationId(matched?.id || null);
+  }, [listing, searchParams]);
+
+  const prevUserUidRef = React.useRef<string | undefined>(user?.uid);
+  useEffect(() => {
+    if (prevUserUidRef.current !== user?.uid) {
+      prevUserUidRef.current = user?.uid;
+      if (fetchStatus === 'permission_denied') {
+        setRetryNonce((n) => n + 1);
+      }
     }
-  }, [id, searchParams]);
+  }, [user?.uid, fetchStatus]);
+
+  useEffect(() => {
+    if (!id) {
+      setListing(null);
+      setFetchStatus('not_found');
+      setFetchErrorKind(undefined);
+      setLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    setLoading(true);
+    setFailedImageKeys({});
+    setHostPhotoFailed(false);
+
+    getListingByIdWithStatus(id)
+      .then((result) => {
+        if (cancelled) return;
+        setFetchStatus(result.status);
+        setFetchErrorKind(result.errorKind);
+        setListing(result.listing);
+        if (!result.listing) {
+          setSelectedAccommodationId(null);
+        }
+        setLoading(false);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setListing(null);
+        setFetchStatus('error');
+        setFetchErrorKind('unknown');
+        setSelectedAccommodationId(null);
+        setLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [id, retryNonce]);
 
   if (loading) return (
     <div className="max-w-7xl mx-auto px-4 md:px-8 py-8 animate-pulse">
@@ -172,13 +230,120 @@ export default function ListingDetails() {
       </div>
     </div>
   );
-  
-  if (!listing) return (
-    <div className="flex flex-col justify-center items-center h-[60vh] gap-4">
-      <h2 className="text-2xl font-bold">Listing not found</h2>
-      <button onClick={() => navigate('/')} className="px-6 py-2 bg-[#009A60] hover:bg-[#008250] text-white rounded-lg transition-colors">Go back home</button>
-    </div>
-  );
+
+  if (!listing) {
+    if (fetchStatus === 'permission_denied') {
+      return (
+        <div data-testid="listing-permission-denied" className="max-w-xl mx-auto px-4 py-24 text-center space-y-6">
+          <div className="w-16 h-16 rounded-2xl bg-amber-100 text-amber-800 flex items-center justify-center mx-auto border-2 border-amber-300">
+            <Lock size={30} className="text-amber-700" />
+          </div>
+          <div className="space-y-2">
+            <div className="inline-flex items-center gap-1.5 px-3 py-1 bg-amber-100 text-amber-900 rounded-full text-xs font-bold border border-amber-300">
+              <ShieldCheck size={14} />
+              <span>Accommodation Restricted or Unpublished</span>
+            </div>
+            <h2 className="text-2xl sm:text-3xl font-extrabold text-gray-900 tracking-tight">
+              Accommodation Currently Unavailable
+            </h2>
+            <p className="text-sm text-gray-600 max-w-md mx-auto leading-relaxed">
+              This property is currently unpublished, awaiting host verification, or restricted from public viewing.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+            <Link
+              to="/discover"
+              className="inline-flex items-center gap-2 px-6 py-3 bg-[#009A60] hover:bg-[#008250] text-white text-sm font-bold rounded-xl transition-colors shadow-sm"
+            >
+              <span>Explore Verified MozBook Stays</span>
+              <ArrowRight size={16} />
+            </Link>
+            {!user && (
+              <button
+                type="button"
+                onClick={() => void login()}
+                className="inline-flex items-center gap-2 px-5 py-3 bg-white border border-gray-300 hover:bg-gray-50 text-gray-800 text-sm font-bold rounded-xl transition-colors cursor-pointer"
+              >
+                <span>Host? Sign In to Preview</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setRetryNonce((n) => n + 1)}
+              className="inline-flex items-center gap-1.5 px-4 py-3 text-gray-600 hover:text-gray-900 text-sm font-semibold cursor-pointer"
+            >
+              <RefreshCw size={15} />
+              <span>Retry</span>
+            </button>
+          </div>
+        </div>
+      );
+    }
+
+    if (fetchStatus === 'error') {
+      const errorHeadline =
+        fetchErrorKind === 'quota'
+          ? 'Temporarily High Demand'
+          : fetchErrorKind === 'network'
+          ? 'Connection Issue'
+          : 'Unable to Load Property';
+      const errorDescription =
+        fetchErrorKind === 'quota'
+          ? 'We are experiencing high demand right now and could not load this property. Please wait a moment and try again.'
+          : fetchErrorKind === 'network'
+          ? 'We could not connect to load this property. Please check your internet connection and try again.'
+          : 'We could not load this property page right now. Please try again in a moment.';
+
+      return (
+        <div data-testid="listing-fetch-error" className="max-w-xl mx-auto px-4 py-24 text-center space-y-6">
+          <div className="w-16 h-16 rounded-2xl bg-rose-50 text-rose-600 flex items-center justify-center mx-auto border border-rose-200">
+            <AlertCircle size={32} />
+          </div>
+          <div className="space-y-2">
+            <h2 className="text-2xl sm:text-3xl font-extrabold text-gray-900 tracking-tight">
+              {errorHeadline}
+            </h2>
+            <p className="text-sm text-gray-600 max-w-md mx-auto leading-relaxed">
+              {errorDescription}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+            <button
+              type="button"
+              onClick={() => setRetryNonce((n) => n + 1)}
+              className="inline-flex items-center gap-2 px-6 py-3 bg-[#009A60] hover:bg-[#008250] text-white text-sm font-bold rounded-xl transition-colors shadow-sm cursor-pointer"
+            >
+              <RefreshCw size={16} />
+              <span>Try Again</span>
+            </button>
+            <Link
+              to="/discover"
+              className="inline-flex items-center gap-2 px-5 py-3 bg-white border border-gray-300 hover:bg-gray-50 text-gray-800 text-sm font-bold rounded-xl transition-colors"
+            >
+              <span>Browse Stays</span>
+            </Link>
+          </div>
+        </div>
+      );
+    }
+
+    return (
+      <div data-testid="listing-not-found" className="flex flex-col justify-center items-center h-[60vh] gap-4 px-4 text-center">
+        <h2 className="text-2xl font-bold text-gray-900">Listing not found</h2>
+        <p className="text-sm text-gray-500 max-w-md">
+          This accommodation may have been removed or the link is no longer active.
+        </p>
+        <div className="flex items-center gap-3">
+          <button onClick={() => navigate('/')} className="px-6 py-2.5 bg-[#009A60] hover:bg-[#008250] text-white font-semibold rounded-xl transition-colors cursor-pointer">
+            Go back home
+          </button>
+          <Link to="/discover" className="px-5 py-2.5 border border-gray-300 text-gray-700 font-semibold rounded-xl hover:bg-gray-50 transition-colors">
+            Explore Discover
+          </Link>
+        </div>
+      </div>
+    );
+  }
 
   const isListingOwner = Boolean(
     user && listing.hostId && user.uid === listing.hostId
@@ -191,6 +356,11 @@ export default function ListingDetails() {
   const isUnpublished = Boolean(
     listing.status && listing.status !== 'published'
   );
+  const isRestrictedStatus =
+    listing.status === 'rejected' ||
+    listing.status === 'suspended' ||
+    listing.status === 'archived' ||
+    listing.status === 'paused';
 
   const isShowcaseListing = isShowcaseListingId(listing.id);
   const configuredMinNights = getConfiguredMinNights(listing.minNights);
@@ -199,20 +369,26 @@ export default function ListingDetails() {
   // Requirement 3: Keep listings hidden from public search, Discover, and guest-facing accommodation pages until approval
   if (isUnpublished && !canPreviewUnpublished) {
     return (
-      <div className="max-w-xl mx-auto px-4 py-24 text-center space-y-6">
+      <div data-testid="listing-unpublished-blocked" className="max-w-xl mx-auto px-4 py-24 text-center space-y-6">
         <div className="w-16 h-16 rounded-2xl bg-amber-100 text-amber-800 flex items-center justify-center mx-auto border-2 border-amber-300">
-          <Clock size={32} className="text-amber-700" />
+          {isRestrictedStatus ? (
+            <Lock size={30} className="text-amber-700" />
+          ) : (
+            <Clock size={32} className="text-amber-700" />
+          )}
         </div>
         <div className="space-y-2">
           <div className="inline-flex items-center gap-1.5 px-3 py-1 bg-amber-100 text-amber-900 rounded-full text-xs font-bold border border-amber-300">
             <ShieldCheck size={14} />
-            <span>Listing Awaiting Approval</span>
+            <span>{isRestrictedStatus ? 'Listing Currently Restricted' : 'Listing Awaiting Approval'}</span>
           </div>
           <h2 className="text-2xl sm:text-3xl font-extrabold text-gray-900 tracking-tight">
-            Accommodation Currently Unpublished
+            {isRestrictedStatus ? 'Accommodation Currently Unavailable' : 'Accommodation Currently Unpublished'}
           </h2>
           <p className="text-sm text-gray-600 max-w-md mx-auto leading-relaxed">
-            This property is currently awaiting host verification review by MozBook Operations and is not open for public viewing or booking. Once verified, it will be published and available to reserve.
+            {isRestrictedStatus
+              ? 'This property is currently inactive or restricted and is not accepting public reservations at this time.'
+              : 'This property is currently awaiting host verification review by MozBook Operations and is not open for public viewing or booking. Once verified, it will be published and available to reserve.'}
           </p>
         </div>
         <div className="pt-2">
@@ -228,16 +404,10 @@ export default function ListingDetails() {
     );
   }
 
-  // Prepare images with labels
-  const labeledImages = listing.labeledImages && listing.labeledImages.length > 0
-    ? listing.labeledImages
-    : (listing.images || []).map((url, i) => ({
-        url,
-        label: i === 0 ? 'Main View' : i === 1 ? 'Lounge' : 'Bedroom'
-      }));
-
-  const mainPhoto = labeledImages[0] || null;
-  const galleryPhotos = labeledImages.slice(1, 5);
+  // Normalize gallery across deduplicated (imageIndex + images[]) and legacy (labeledImages[].url / images[]) structures
+  const normalizedGallery = normalizeListingGallery(listing);
+  const mainPhoto = normalizedGallery[0] || null;
+  const galleryPhotos = normalizedGallery.slice(1, 5);
 
   const residenceType = listing.residenceType || 'beachfront residence';
   const TypeIcon = TYPE_ICONS[residenceType] || HomeIcon;
@@ -469,50 +639,109 @@ export default function ListingDetails() {
       )}
 
       {/* Image Gallery with Labeled Photos */}
-      <div className="grid grid-cols-1 md:grid-cols-4 gap-2 rounded-2xl overflow-hidden aspect-[16/9] md:aspect-[21/9] mb-10 shadow-xs border border-gray-100">
-        <div className={`${galleryPhotos.length > 0 ? 'md:col-span-2' : 'col-span-4'} h-full relative group`}>
-          {mainPhoto ? (
-            <>
-              <img 
-                src={mainPhoto.url} 
-                alt={mainPhoto.label || listing.title} 
-                className="w-full h-full object-cover hover:brightness-95 transition-all" 
-                referrerPolicy="no-referrer" 
-              />
-              {mainPhoto.label && (
-                <span className="absolute bottom-3 left-3 bg-black/75 text-white text-xs font-semibold px-2.5 py-1 rounded-md backdrop-blur-xs">
-                  {mainPhoto.label}
-                </span>
-              )}
-            </>
-          ) : (
-            <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-emerald-50 to-gray-100 text-gray-500">
-              <HomeIcon size={36} className="text-[#009A60]/40 mb-2" />
-              <span className="text-xs font-semibold">No property photos uploaded yet</span>
-            </div>
-          )}
-        </div>
+      {(() => {
+        const mainVariantBroken = Boolean(failedImageKeys['main-variant']);
+        const mainBroken = Boolean(failedImageKeys['main-broken']);
+        const mainResolvedVariant = mainPhoto ? resolveListingImageUrl(mainPhoto, 'gallery') : '';
+        const mainSrc = mainPhoto
+          ? mainVariantBroken
+            ? mainPhoto.url
+            : (mainResolvedVariant || mainPhoto.url)
+          : '';
+        const mainSrcSet =
+          mainPhoto && !mainVariantBroken ? buildImageSrcSet(mainPhoto.variants) : undefined;
+        const showMainPhoto = Boolean(mainPhoto && mainSrc && !mainBroken);
 
-        {galleryPhotos.length > 0 && (
-          <div className="hidden md:grid grid-cols-2 grid-rows-2 col-span-2 gap-2 h-full">
-            {galleryPhotos.map((photo, i) => (
-              <div key={i} className="relative group h-full">
-                <img 
-                  src={photo.url} 
-                  alt={photo.label || `${listing.title} photo ${i + 2}`} 
-                  className="w-full h-full object-cover hover:brightness-95 transition-all" 
-                  referrerPolicy="no-referrer" 
-                />
-                {photo.label && (
-                  <span className="absolute bottom-2 left-2 bg-black/75 text-white text-[11px] font-semibold px-2 py-0.5 rounded-md backdrop-blur-xs">
-                    {photo.label}
-                  </span>
-                )}
+        return (
+          <div className="grid grid-cols-1 md:grid-cols-4 gap-2 rounded-2xl overflow-hidden aspect-[16/9] md:aspect-[21/9] mb-10 shadow-xs border border-gray-100">
+            <div className={`${galleryPhotos.length > 0 ? 'md:col-span-2' : 'col-span-4'} h-full relative group`}>
+              {showMainPhoto && mainPhoto ? (
+                <>
+                  <img 
+                    src={mainSrc}
+                    srcSet={mainSrcSet}
+                    sizes={
+                      mainSrcSet
+                        ? galleryPhotos.length > 0
+                          ? '(max-width: 768px) 100vw, 50vw'
+                          : '100vw'
+                        : undefined
+                    }
+                    alt={mainPhoto.label || listing.title}
+                    decoding="async"
+                    className="w-full h-full object-cover hover:brightness-95 transition-all" 
+                    referrerPolicy="no-referrer"
+                    onError={() => {
+                      if (!mainVariantBroken && mainResolvedVariant && mainPhoto.url && mainResolvedVariant !== mainPhoto.url) {
+                        setFailedImageKeys((prev) => ({ ...prev, 'main-variant': true }));
+                      } else {
+                        setFailedImageKeys((prev) => ({ ...prev, 'main-broken': true }));
+                      }
+                    }}
+                  />
+                  {mainPhoto.label && (
+                    <span className="absolute bottom-3 left-3 bg-black/75 text-white text-xs font-semibold px-2.5 py-1 rounded-md backdrop-blur-xs">
+                      {mainPhoto.label}
+                    </span>
+                  )}
+                </>
+              ) : (
+                <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-emerald-50 to-gray-100 text-gray-500">
+                  <HomeIcon size={36} className="text-[#009A60]/40 mb-2" />
+                  <span className="text-xs font-semibold">No property photos uploaded yet</span>
+                </div>
+              )}
+            </div>
+
+            {galleryPhotos.length > 0 && (
+              <div className="hidden md:grid grid-cols-2 grid-rows-2 col-span-2 gap-2 h-full">
+                {galleryPhotos.map((photo, i) => {
+                  const variantKey = `gallery-${i}-variant`;
+                  const brokenKey = `gallery-${i}-broken`;
+                  const variantBroken = Boolean(failedImageKeys[variantKey]);
+                  const photoBroken = Boolean(failedImageKeys[brokenKey]);
+                  const resolvedPhotoSrc = resolveListingImageUrl(photo, 'gallery');
+                  const photoSrc = variantBroken ? photo.url : (resolvedPhotoSrc || photo.url);
+                  const photoSrcSet = !variantBroken ? buildImageSrcSet(photo.variants) : undefined;
+
+                  return (
+                    <div key={i} className="relative group h-full bg-gray-100">
+                      {photoSrc && !photoBroken ? (
+                        <img 
+                          src={photoSrc}
+                          srcSet={photoSrcSet}
+                          sizes={photoSrcSet ? '(max-width: 768px) 100vw, 25vw' : undefined}
+                          alt={photo.label || `${listing.title} photo ${i + 2}`}
+                          loading="lazy"
+                          decoding="async"
+                          className="w-full h-full object-cover hover:brightness-95 transition-all" 
+                          referrerPolicy="no-referrer"
+                          onError={() => {
+                            if (!variantBroken && resolvedPhotoSrc && photo.url && resolvedPhotoSrc !== photo.url) {
+                              setFailedImageKeys((prev) => ({ ...prev, [variantKey]: true }));
+                            } else {
+                              setFailedImageKeys((prev) => ({ ...prev, [brokenKey]: true }));
+                            }
+                          }}
+                        />
+                      ) : (
+                        <div className="w-full h-full flex items-center justify-center bg-gradient-to-br from-emerald-50 to-gray-100 text-gray-400">
+                          <HomeIcon size={24} className="text-[#009A60]/40" />
+                        </div>
+                      )}
+                      {photo.label && (
+                        <span className="absolute bottom-2 left-2 bg-black/75 text-white text-[11px] font-semibold px-2 py-0.5 rounded-md backdrop-blur-xs">
+                          {photo.label}
+                        </span>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
-            ))}
+            )}
           </div>
-        )}
-      </div>
+        );
+      })()}
 
       {/* Main Content Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-12">
@@ -549,8 +778,14 @@ export default function ListingDetails() {
                 <span>Contact Host</span>
               </Link>
               <div className="w-14 h-14 bg-gray-200 rounded-full overflow-hidden shrink-0 border-2 border-white shadow-sm">
-                {listing.hostPhoto ? (
-                  <img src={listing.hostPhoto} alt="" className="w-full h-full object-cover" referrerPolicy="no-referrer" />
+                {listing.hostPhoto && !hostPhotoFailed ? (
+                  <img
+                    src={listing.hostPhoto}
+                    alt=""
+                    className="w-full h-full object-cover"
+                    referrerPolicy="no-referrer"
+                    onError={() => setHostPhotoFailed(true)}
+                  />
                 ) : (
                   <div className="w-full h-full bg-[#009A60] text-white flex items-center justify-center font-bold text-lg">
                     {(listing.hostName || 'M').charAt(0).toUpperCase()}
@@ -675,18 +910,57 @@ export default function ListingDetails() {
                     >
                       <div>
                         <div className="relative aspect-16/9 bg-gray-100 overflow-hidden">
-                          {acc.photos && acc.photos.length > 0 ? (
-                            <img
-                              src={acc.photos[0]}
-                              alt={acc.name}
-                              className="w-full h-full object-cover"
-                              referrerPolicy="no-referrer"
-                            />
-                          ) : (
-                            <div className="w-full h-full flex items-center justify-center text-gray-400">
-                              <Bed size={28} />
-                            </div>
-                          )}
+                          {(() => {
+                            const accPrimaryRaw = Array.isArray(acc.photos)
+                              ? acc.photos.find((p) => typeof p === 'string' && p.trim().length > 0)?.trim() || ''
+                              : '';
+                            const accVariants =
+                              ((acc as any).imageVariants as ImageVariantsMap | undefined) ||
+                              ((acc as any).imageMetadata?.[0]?.variants as ImageVariantsMap | undefined);
+                            const accResolved = resolveListingImageUrl(
+                              {
+                                url: accPrimaryRaw,
+                                images: acc.photos,
+                                imageVariants: accVariants,
+                                imageMetadata: (acc as any).imageMetadata,
+                              },
+                              'card'
+                            );
+                            const accVariantKey = `unit-${acc.id}-variant`;
+                            const accBrokenKey = `unit-${acc.id}-broken`;
+                            const accVariantBroken = Boolean(failedImageKeys[accVariantKey]);
+                            const accBroken = Boolean(failedImageKeys[accBrokenKey]);
+                            const accSrc = accVariantBroken ? accPrimaryRaw : (accResolved || accPrimaryRaw);
+                            const accSrcSet = !accVariantBroken ? buildImageSrcSet(accVariants) : undefined;
+
+                            if (accSrc && !accBroken) {
+                              return (
+                                <img
+                                  src={accSrc}
+                                  srcSet={accSrcSet}
+                                  sizes={accSrcSet ? '(max-width: 768px) 100vw, 50vw' : undefined}
+                                  alt={acc.name}
+                                  loading="lazy"
+                                  decoding="async"
+                                  className="w-full h-full object-cover"
+                                  referrerPolicy="no-referrer"
+                                  onError={() => {
+                                    if (!accVariantBroken && accResolved && accPrimaryRaw && accResolved !== accPrimaryRaw) {
+                                      setFailedImageKeys((prev) => ({ ...prev, [accVariantKey]: true }));
+                                    } else {
+                                      setFailedImageKeys((prev) => ({ ...prev, [accBrokenKey]: true }));
+                                    }
+                                  }}
+                                />
+                              );
+                            }
+
+                            return (
+                              <div className="w-full h-full flex items-center justify-center text-gray-400">
+                                <Bed size={28} />
+                              </div>
+                            );
+                          })()}
 
                           <span className="absolute top-3 left-3 bg-black/75 backdrop-blur-xs text-white text-xs font-bold px-2.5 py-1 rounded-lg">
                             {acc.units} {acc.units === 1 ? 'unit available' : 'units available'}
@@ -954,7 +1228,7 @@ export default function ListingDetails() {
                     listingTitle: listing.title,
                     listingCity: listing.city,
                     listingLocation: listing.location,
-                    listingImage: listing.images?.[0] || '',
+                    listingImage: mainPhoto?.url || listing.images?.[0] || '',
                     hostId: listing.hostId,
                     userId: currentUser.uid,
                     customerName: currentUser.displayName || 'Guest Traveler',
@@ -992,7 +1266,7 @@ export default function ListingDetails() {
                           title: newBooking.listingTitle || listing.title,
                           city: newBooking.listingCity || listing.city,
                           location: newBooking.listingLocation || listing.location,
-                          image: newBooking.listingImage || listing.images?.[0],
+                          image: newBooking.listingImage || mainPhoto?.url || listing.images?.[0],
                           dateOrStartDate: newBooking.checkInDate || newBooking.startDate,
                           endDate: newBooking.checkOutDate || newBooking.endDate,
                           totalAmount: newBooking.totalAmount,

@@ -29,6 +29,11 @@ import {
   hasAdminPermission,
   isMasterAdminIdentity 
 } from "./src/server/adminAuth";
+import {
+  DEFAULT_ADMIN_FINANCIAL_CACHE_TTL_MS,
+  getOrComputeAdminFinancialOverview,
+  invalidateAdminFinancialOverviewCache
+} from "./src/server/adminFinancialsCache";
 import { PaySuiteError, getProductionWebhookUrl, requestPaySuitePayment } from "./src/server/paysuiteClient";
 import {
   reserveExperienceInventory,
@@ -1019,11 +1024,31 @@ async function startServer() {
       }
 
       const targetHostId = requestedHostId || user.uid;
+      const rawLimit = Number(req.query.limit);
+      const safeLimit =
+        Number.isFinite(rawLimit) && rawLimit > 0
+          ? Math.min(Math.floor(rawLimit), 100)
+          : 50;
+
       const adminDb = getPrivilegedFirestore();
-      const snap = await adminDb
-        .collection("host_notifications")
-        .where("hostId", "==", targetHostId)
-        .get();
+      let snap: any;
+      try {
+        snap = await adminDb
+          .collection("host_notifications")
+          .where("hostId", "==", targetHostId)
+          .orderBy("createdAt", "desc")
+          .limit(safeLimit)
+          .get();
+      } catch (indexErr: any) {
+        // Fallback when composite index (hostId ASC, createdAt DESC) is unavailable:
+        // still strictly bound the Firestore read server-side.
+        console.warn("[API] /api/partner/notifications ordered query fallback:", indexErr?.message || indexErr);
+        snap = await adminDb
+          .collection("host_notifications")
+          .where("hostId", "==", targetHostId)
+          .limit(safeLimit)
+          .get();
+      }
 
       const notifications: any[] = [];
       snap.forEach((docSnap: any) => {
@@ -1033,12 +1058,11 @@ async function startServer() {
       notifications.sort(
         (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
       );
-      const sliced = notifications.slice(0, 50);
-      const unreadCount = sliced.filter((n) => !n.read).length;
+      const unreadCount = notifications.filter((n) => !n.read).length;
 
       res.status(200).json({
         success: true,
-        notifications: sliced,
+        notifications,
         unreadCount,
       });
     } catch (err: any) {
@@ -1124,9 +1148,13 @@ async function startServer() {
         return;
       }
 
-      const adminDb = getPrivilegedFirestore();
+      const forceRefresh = req.query.refresh === 'true' || req.query.refresh === '1';
 
-      // Parallel fetch across authoritative collections
+      const { payload: cachedPayload, fromCache, cachedAt } = await getOrComputeAdminFinancialOverview(
+        async () => {
+          const adminDb = getPrivilegedFirestore();
+
+          // Parallel fetch across authoritative collections
       const [
         bookingsSnap,
         actBookingsSnap,
@@ -1509,10 +1537,20 @@ async function startServer() {
         categoryBreakdown,
       };
 
+          return { summary, transactions };
+        },
+        { forceRefresh }
+      );
+
       res.status(200).json({
         success: true,
-        summary,
-        transactions
+        summary: cachedPayload.summary,
+        transactions: cachedPayload.transactions,
+        cacheMeta: {
+          fromCache,
+          cachedAt,
+          ttlMs: DEFAULT_ADMIN_FINANCIAL_CACHE_TTL_MS,
+        }
       });
     } catch (err: any) {
       console.error("[API] /api/admin/financials/overview error:", err);
@@ -1540,6 +1578,7 @@ async function startServer() {
         return;
       }
 
+      invalidateAdminFinancialOverviewCache('refund_approval');
       res.status(200).json({
         success: true,
         message: "Refund approval authorization verified.",
@@ -1568,6 +1607,7 @@ async function startServer() {
         return;
       }
 
+      invalidateAdminFinancialOverviewCache('payout_approval');
       res.status(200).json({
         success: true,
         message: "Transaction payout authorization verified.",
@@ -1735,6 +1775,9 @@ async function startServer() {
       const rawBody = (req as any).rawBody || Buffer.from(JSON.stringify(req.body), 'utf8');
 
       const result = await processPaySuiteWebhook(req.body, rawBody, signature);
+      if (result.success) {
+        invalidateAdminFinancialOverviewCache('paysuite_webhook');
+      }
 
       res.status(result.statusCode).json({
         success: result.success,
@@ -1784,6 +1827,7 @@ async function startServer() {
           customerUserId: user.uid,
           customerEmail: user.email || data.customerEmail
         });
+        invalidateAdminFinancialOverviewCache('booking_reserved_stay');
         res.status(200).json({ success: true, booking });
       } else {
         const booking = await reserveExperienceInventory({
@@ -1791,6 +1835,7 @@ async function startServer() {
           customerUserId: user.uid,
           customerEmail: user.email || data.customerEmail
         });
+        invalidateAdminFinancialOverviewCache('booking_reserved_experience');
         res.status(200).json({ success: true, booking });
       }
     } catch (err: any) {
@@ -1860,6 +1905,7 @@ async function startServer() {
         operatorUser: user
       });
 
+      invalidateAdminFinancialOverviewCache('booking_cancelled');
       res.status(200).json(result);
     } catch (err: any) {
       console.error("[API] /api/partner/bookings/cancel error:", err);
@@ -1938,6 +1984,7 @@ async function startServer() {
         authenticatedUser: user
       });
 
+      invalidateAdminFinancialOverviewCache('refund_created');
       res.status(200).json(result);
     } catch (err: any) {
       console.error("[API] /api/refunds/create error:", err);
@@ -2063,6 +2110,7 @@ async function startServer() {
       const updatedRefund = await syncPaySuiteRefundStatus(refundId);
       const responseRefund = isPartnerOrAdmin ? updatedRefund : sanitizeRefundForCustomer(updatedRefund);
 
+      invalidateAdminFinancialOverviewCache('refund_synced');
       res.status(200).json({ success: true, refund: responseRefund });
     } catch (err: any) {
       console.error("[API] /api/refunds/:refundId/sync error:", err);
@@ -3581,16 +3629,26 @@ Output strictly a JSON object matching this schema:
     });
   });
 
-  // Vite middleware for development
+  // Vite middleware for development (bind port immediately so cold-boot health checks never time out waiting for Vite startup)
   if (process.env.NODE_ENV !== "production") {
-    const vite = await createViteServer({
+    const vitePromise = createViteServer({
       server: {
         middlewareMode: true,
         hmr: false,
       },
       appType: "spa",
     });
-    app.use(vite.middlewares);
+    vitePromise.catch((err) => {
+      console.error("[Server] Failed to initialize Vite dev middleware:", err);
+    });
+    app.use(async (req, res, next) => {
+      try {
+        const vite = await vitePromise;
+        vite.middlewares(req, res, next);
+      } catch (err) {
+        next(err);
+      }
+    });
   } else {
     const distPath = path.join(process.cwd(), 'dist');
     // Guard against serving any server-side bundle or sourcemap

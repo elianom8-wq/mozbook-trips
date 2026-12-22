@@ -3,10 +3,15 @@ import { Camera, RefreshCw, Check, X, AlertTriangle, Smartphone, Upload, ShieldC
 import { permissionService, PHONE_SETTINGS_GUIDES } from '../services/permissionService';
 import PermissionPromptModal from './PermissionPromptModal';
 
+import {
+  optimizeImageToVariants,
+  validateUploadImageFile,
+} from '../services/imageOptimizationService';
+
 interface CameraCaptureModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onCapture: (dataUrl: string) => void;
+  onCapture: (dataUrl: string, fileBlob?: Blob) => void;
   title: string;
   subtitle?: string;
 }
@@ -24,16 +29,27 @@ export default function CameraCaptureModal({
 
   const [stream, setStream] = useState<MediaStream | null>(null);
   const [capturedPhoto, setCapturedPhoto] = useState<string | null>(null);
+  const [capturedBlob, setCapturedBlob] = useState<Blob | null>(null);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
   const [showPromptModal, setShowPromptModal] = useState(false);
   const [showSettingsGuide, setShowSettingsGuide] = useState(false);
   const [guideOs, setGuideOs] = useState<'iOS' | 'Android' | 'Desktop'>('iOS');
 
+  const revokePreviewUrl = (url: string | null) => {
+    if (url && url.startsWith('blob:')) {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {}
+    }
+  };
+
   useEffect(() => {
     if (!isOpen) {
       stopCamera();
+      revokePreviewUrl(capturedPhoto);
       setCapturedPhoto(null);
+      setCapturedBlob(null);
       setCameraError(null);
       setShowPromptModal(false);
       setShowSettingsGuide(false);
@@ -107,43 +123,90 @@ export default function CameraCaptureModal({
     const video = videoRef.current;
     const canvas = canvasRef.current;
 
-    canvas.width = video.videoWidth || 1280;
-    canvas.height = video.videoHeight || 720;
+    const srcW = video.videoWidth || 1280;
+    const srcH = video.videoHeight || 720;
+    const maxDim = 1920;
+    const scale = srcW > maxDim || srcH > maxDim ? Math.min(maxDim / srcW, maxDim / srcH) : 1;
+
+    canvas.width = Math.max(1, Math.round(srcW * scale));
+    canvas.height = Math.max(1, Math.round(srcH * scale));
     const ctx = canvas.getContext('2d');
     if (ctx) {
       ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-      const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
-      setCapturedPhoto(dataUrl);
-      stopCamera();
+      if (typeof canvas.toBlob === 'function') {
+        canvas.toBlob(
+          (blob) => {
+            if (blob) {
+              revokePreviewUrl(capturedPhoto);
+              const objUrl = URL.createObjectURL(blob);
+              setCapturedBlob(blob);
+              setCapturedPhoto(objUrl);
+              stopCamera();
+            } else {
+              const fallbackUrl = canvas.toDataURL('image/jpeg', 0.85);
+              setCapturedBlob(null);
+              setCapturedPhoto(fallbackUrl);
+              stopCamera();
+            }
+          },
+          'image/jpeg',
+          0.86
+        );
+      } else {
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+        setCapturedBlob(null);
+        setCapturedPhoto(dataUrl);
+        stopCamera();
+      }
     }
   };
 
   const handleRetake = () => {
+    revokePreviewUrl(capturedPhoto);
     setCapturedPhoto(null);
+    setCapturedBlob(null);
     startCamera();
   };
 
   const handleConfirm = () => {
     if (capturedPhoto) {
-      onCapture(capturedPhoto);
+      onCapture(capturedPhoto, capturedBlob || undefined);
       onClose();
     }
   };
 
-  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      const dataUrl = event.target?.result as string;
-      if (dataUrl) {
-        setCapturedPhoto(dataUrl);
+    const validation = validateUploadImageFile(file);
+    if (!validation.valid) {
+      setCameraError(validation.error || 'Unsupported image file.');
+      return;
+    }
+
+    try {
+      const optimized = await optimizeImageToVariants(file, { variants: ['gallery'] });
+      const galleryVariant = optimized.variants.gallery;
+      if (galleryVariant) {
+        revokePreviewUrl(capturedPhoto);
+        const objUrl = URL.createObjectURL(galleryVariant.blob);
+        setCapturedBlob(galleryVariant.blob);
+        setCapturedPhoto(objUrl);
         stopCamera();
         setCameraError(null);
+        return;
       }
-    };
-    reader.readAsDataURL(file);
+    } catch (err: any) {
+      console.warn('Camera fallback file optimization notice:', err);
+    }
+
+    revokePreviewUrl(capturedPhoto);
+    const objUrl = URL.createObjectURL(file);
+    setCapturedBlob(file);
+    setCapturedPhoto(objUrl);
+    stopCamera();
+    setCameraError(null);
   };
 
   if (!isOpen) return null;

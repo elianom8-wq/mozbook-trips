@@ -20,6 +20,7 @@ steps:
       - --source=.
       - --region=europe-west1
       - --project=$PROJECT_ID
+      - --update-env-vars=NODE_ENV=production,APP_ENV=production
       - --allow-unauthenticated
       - --quiet
 

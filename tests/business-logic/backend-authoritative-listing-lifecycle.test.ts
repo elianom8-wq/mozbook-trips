@@ -4,7 +4,8 @@ import {
   getActivitiesTrips,
   applyFilters,
   getActivityTripById,
-  updateActivityTrip
+  updateActivityTrip,
+  clearPublishedActivitiesCache
 } from '../../src/services/activityTripService';
 import {
   createListing,
@@ -311,6 +312,8 @@ vi.mock('firebase/firestore', () => {
     }),
     query: vi.fn((coll) => ({ collName: coll.collName })),
     where: vi.fn(() => ({})),
+    orderBy: vi.fn(() => ({})),
+    limit: vi.fn((n: number) => ({ limit: n })),
     serverTimestamp: vi.fn(() => ({ seconds: Date.now() / 1000 })),
     writeBatch: vi.fn(() => ({
       update: vi.fn((docRef, updates) => {
@@ -338,6 +341,7 @@ describe('Backend-Authoritative Listing Persistence & Publication Lifecycle', ()
     memoryBookings.clear();
     memorySuspendedHosts.clear();
     memorySuspendedUsers.clear();
+    clearPublishedActivitiesCache();
     localStorage.clear();
     vi.restoreAllMocks();
   });

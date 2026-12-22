@@ -42,10 +42,13 @@ export default function AdminDashboard() {
   const [refreshing, setRefreshing] = useState(false);
   const [claimChecking, setClaimChecking] = useState(false);
 
-  const fetchDashboardData = async () => {
+  const fetchDashboardData = async (forceRefresh = false) => {
     try {
+      if (forceRefresh) {
+        adminService.clearCache();
+      }
       const [kpis, recentLogs] = await Promise.all([
-        adminService.getPlatformKPIs(),
+        adminService.getPlatformKPIs({ forceRefresh }),
         adminService.getRecentAuditLogs(15),
       ]);
       setStats(kpis);
@@ -64,7 +67,7 @@ export default function AdminDashboard() {
 
   const handleRefresh = async () => {
     setRefreshing(true);
-    await fetchDashboardData();
+    await fetchDashboardData(true);
   };
 
   const handleCheckClaims = async () => {

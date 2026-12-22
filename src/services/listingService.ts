@@ -9,10 +9,19 @@ import {
   where, 
   serverTimestamp,
   onSnapshot,
-  orderBy
+  orderBy,
+  limit,
+  startAfter,
+  QueryDocumentSnapshot,
+  DocumentData
 } from 'firebase/firestore';
 import { db, auth } from '../firebase';
 import { isShowcaseListingId } from '../data/mockListings';
+import {
+  assertNoInlineBase64Images,
+  ImageStorageMetadata,
+  ImageVariantsMap,
+} from './imageOptimizationService';
 import {
   BedAndBreakfastGuestBasis,
   stripInternalFinancialFields,
@@ -212,7 +221,8 @@ export interface NearbyPlace {
 }
 
 export interface LabeledImage {
-  url: string;
+  url?: string;
+  imageIndex?: number;
   label?: string;
 }
 
@@ -308,6 +318,9 @@ export interface Listing {
   rating: number;
   images: string[];
   labeledImages?: LabeledImage[];
+  imageMetadata?: ImageStorageMetadata[];
+  primaryImageVariants?: ImageVariantsMap;
+  idempotencyKey?: string;
   amenities?: string[];
   hostId: string;
   hostName?: string;
@@ -406,6 +419,253 @@ export const getHostListings = async (hostId: string): Promise<Listing[]> => {
   } catch (error) {
     console.error('Error fetching host listings:', error);
     return [];
+  }
+};
+
+export interface ListingsPageResult {
+  items: Listing[];
+  nextCursor: QueryDocumentSnapshot<DocumentData> | null;
+  hasMore: boolean;
+}
+
+export function toListingCardSummary(docId: string, data: Record<string, any>): Listing {
+  const rawImages = Array.isArray(data.images)
+    ? data.images.filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
+    : [];
+  const rawLabeled = Array.isArray(data.labeledImages) ? data.labeledImages : [];
+  const firstLabeled = rawLabeled[0];
+  const primaryIndex =
+    firstLabeled &&
+    typeof firstLabeled.imageIndex === 'number' &&
+    Number.isInteger(firstLabeled.imageIndex) &&
+    firstLabeled.imageIndex >= 0 &&
+    firstLabeled.imageIndex < rawImages.length
+      ? firstLabeled.imageIndex
+      : 0;
+
+  const rawMetaList = Array.isArray(data.imageMetadata) ? data.imageMetadata : [];
+  const primaryImageCandidate = rawImages[primaryIndex] || rawImages[0] || '';
+  const matchesPrimaryUrl = (m: any): boolean => {
+    if (!m) return false;
+    if (!primaryImageCandidate) return true;
+    if (m.url === primaryImageCandidate) return true;
+    return Object.values(m.variants || {}).some(
+      (v) => typeof v === 'string' && v.trim() === primaryImageCandidate
+    );
+  };
+  const indexedMeta = rawMetaList[primaryIndex];
+  const firstMeta =
+    (matchesPrimaryUrl(indexedMeta) ? indexedMeta : undefined) ||
+    rawMetaList.find((m: any) => matchesPrimaryUrl(m)) ||
+    (!primaryImageCandidate ? rawMetaList[0] : undefined);
+
+  const primaryVariants: ImageVariantsMap | undefined =
+    data.primaryImageVariants || firstMeta?.variants;
+  const firstLabeledUrl =
+    typeof firstLabeled?.url === 'string' && firstLabeled.url.trim()
+      ? firstLabeled.url.trim()
+      : '';
+  const firstImage =
+    primaryVariants?.card ||
+    primaryVariants?.thumbnail ||
+    primaryVariants?.gallery ||
+    primaryVariants?.full ||
+    firstLabeledUrl ||
+    primaryImageCandidate ||
+    firstMeta?.url ||
+    '';
+
+  const rawDesc = typeof data.description === 'string' ? data.description : '';
+  const summaryDesc = rawDesc.length > 240 ? `${rawDesc.slice(0, 237)}...` : rawDesc;
+
+  return {
+    id: docId,
+    title: data.title || 'Untitled Property',
+    description: summaryDesc,
+    location: data.location || '',
+    residenceType: data.residenceType,
+    price: Number(data.price) || 0,
+    rating: Number(data.rating) || 0,
+    images: firstImage ? [firstImage] : [],
+    ...(firstMeta ? { imageMetadata: [firstMeta] } : {}),
+    ...(primaryVariants ? { primaryImageVariants: primaryVariants } : {}),
+    hostId: data.hostId || '',
+    hostName: data.hostName,
+    isHostVerified: Boolean(data.isHostVerified),
+    category: data.category,
+    city: data.city,
+    province: data.province,
+    country: data.country,
+    maxGuests: data.maxGuests,
+    bedrooms: data.bedrooms,
+    beds: data.beds,
+    bathrooms: data.bathrooms,
+    minNights: data.minNights,
+    availableFrom: data.availableFrom ?? null,
+    availableTo: data.availableTo ?? null,
+    dates: data.dates ?? null,
+    hasConfiguredBookingWindow: data.hasConfiguredBookingWindow,
+    coordinates: data.coordinates,
+    specialOffer: data.specialOffer ?? null,
+    status: data.status,
+    createdAt: data.createdAt,
+    updatedAt: data.updatedAt,
+  };
+}
+
+export const getListingsPage = async (options?: {
+  category?: string;
+  pageSize?: number;
+  cursor?: QueryDocumentSnapshot<DocumentData> | null;
+  includeUnpublished?: boolean;
+  lightweight?: boolean;
+}): Promise<ListingsPageResult> => {
+  const path = COLLECTION;
+  const pageSize = Math.min(Math.max(options?.pageSize ?? 12, 1), 50);
+  try {
+    const constraints: any[] = [];
+    if (!options?.includeUnpublished) {
+      constraints.push(where('status', '==', 'published'));
+    }
+    if (options?.category && options.category !== 'all') {
+      constraints.push(where('category', '==', options.category));
+    }
+    if (options?.cursor) {
+      constraints.push(startAfter(options.cursor));
+    }
+    constraints.push(limit(pageSize + 1));
+
+    const q = query(collection(db, path), ...constraints);
+    const snapshot = await getDocs(q);
+    const hasMore = snapshot.docs.length > pageSize;
+    const pageDocs = hasMore ? snapshot.docs.slice(0, pageSize) : snapshot.docs;
+    const useLightweight = options?.lightweight !== false;
+
+    let items = pageDocs.map((d) =>
+      useLightweight
+        ? toListingCardSummary(d.id, d.data())
+        : ({ id: d.id, ...d.data() } as Listing)
+    );
+    if (!options?.includeUnpublished) {
+      items = items.filter((l) => l.status === 'published');
+    }
+
+    return {
+      items,
+      nextCursor: hasMore && pageDocs.length > 0 ? pageDocs[pageDocs.length - 1] : null,
+      hasMore,
+    };
+  } catch (error: any) {
+    if (error?.code === 'permission-denied' || error?.message?.includes('permission-denied')) {
+      console.warn('Paginated listing read permission denied, returning empty page.');
+      return { items: [], nextCursor: null, hasMore: false };
+    }
+    throw new Error(
+      error instanceof Error ? error.message : 'Unable to load listings from Firestore.'
+    );
+  }
+};
+
+export type ListingFetchErrorKind = 'quota' | 'network' | 'payload_too_large' | 'unknown';
+
+export interface ListingFetchResult {
+  listing: Listing | null;
+  status: 'ok' | 'not_found' | 'permission_denied' | 'error';
+  errorKind?: ListingFetchErrorKind;
+  error?: string;
+}
+
+export const getListingByIdWithStatus = async (id: string): Promise<ListingFetchResult> => {
+  if (!id || isShowcaseListingId(id)) {
+    return { listing: null, status: 'not_found' };
+  }
+
+  try {
+    const docRef = doc(db, COLLECTION, id);
+    const snapshot = await getDoc(docRef);
+    if (snapshot.exists()) {
+      return {
+        listing: { id: snapshot.id, ...snapshot.data() } as Listing,
+        status: 'ok',
+      };
+    }
+    return { listing: null, status: 'not_found' };
+  } catch (error: any) {
+    const code = String(error?.code || '').toLowerCase();
+    const message = String(error?.message || error || '');
+    const normalized = message.toLowerCase();
+
+    if (code === 'not-found' || normalized.includes('not-found')) {
+      return { listing: null, status: 'not_found' };
+    }
+
+    if (
+      code === 'permission-denied' ||
+      normalized.includes('permission-denied') ||
+      normalized.includes('missing or insufficient permissions')
+    ) {
+      console.warn(`Listing ${id} read permission denied.`);
+      return {
+        listing: null,
+        status: 'permission_denied',
+        error: 'This accommodation is currently unavailable for public viewing.',
+      };
+    }
+
+    if (
+      normalized.includes('message larger than max') ||
+      normalized.includes('max message size')
+    ) {
+      console.warn(`Listing ${id} exceeded client message size limit.`);
+      return {
+        listing: null,
+        status: 'error',
+        errorKind: 'payload_too_large',
+        error: 'This property page could not be loaded right now. Please try again shortly.',
+      };
+    }
+
+    if (
+      code === 'resource-exhausted' ||
+      normalized.includes('quota') ||
+      normalized.includes('429') ||
+      normalized.includes('resource exhausted') ||
+      normalized.includes('rate limit')
+    ) {
+      console.warn(`Listing ${id} read temporarily limited by service quota.`);
+      return {
+        listing: null,
+        status: 'error',
+        errorKind: 'quota',
+        error: 'High demand right now — we could not load this property. Please try again in a moment.',
+      };
+    }
+
+    if (
+      code === 'unavailable' ||
+      code === 'deadline-exceeded' ||
+      code === 'aborted' ||
+      normalized.includes('network') ||
+      normalized.includes('offline') ||
+      normalized.includes('failed to fetch') ||
+      normalized.includes('timeout')
+    ) {
+      console.warn(`Listing ${id} network/availability error (${code || 'unknown'}).`);
+      return {
+        listing: null,
+        status: 'error',
+        errorKind: 'network',
+        error: 'Connection issue while loading property details. Please check your network and retry.',
+      };
+    }
+
+    console.warn(`Listing ${id} unexpected read failure (${code || 'unknown'}).`);
+    return {
+      listing: null,
+      status: 'error',
+      errorKind: 'unknown',
+      error: 'Unable to load property details right now. Please retry.',
+    };
   }
 };
 
@@ -620,6 +880,13 @@ export const createListing = async (listing: Omit<Listing, 'id' | 'createdAt'>):
     }
   }
 
+  const base64Check = assertNoInlineBase64Images(listing);
+  if (!base64Check.valid) {
+    throw new Error(
+      `Inline base64 images cannot be saved in Firestore (${base64Check.offendingPaths.join(', ')}). Please upload photos to Firebase Storage first.`
+    );
+  }
+
   const requestBody = sanitizeFirestorePayload(
     stripListingJsonTimestamps(
       stripInternalFinancialFields({
@@ -656,6 +923,13 @@ export const updateListing = async (id: string, updates: Partial<Listing>): Prom
   const idToken = await currentUser.getIdToken();
   if (!idToken) {
     throw new Error('Authentication required: Missing valid session token.');
+  }
+
+  const base64Check = assertNoInlineBase64Images(updates);
+  if (!base64Check.valid) {
+    throw new Error(
+      `Inline base64 images cannot be saved in Firestore (${base64Check.offendingPaths.join(', ')}). Please upload photos to Firebase Storage first.`
+    );
   }
 
   const cleanPayload = sanitizeFirestorePayload(
@@ -780,33 +1054,166 @@ export const getListingSpecialOffer = async (listingId: string): Promise<Special
   }
 };
 
+const DEFAULT_LISTING_SUBSCRIPTION_CACHE_TTL_MS = 60_000;
+
+type SharedListingStream = {
+  subscribers: Set<{
+    callback: (listings: Listing[]) => void;
+    onError?: (error: Error) => void;
+  }>;
+  latest: Listing[] | null;
+  unsubscribeFirestore: () => void;
+};
+
+const sharedListingStreams = new Map<string, SharedListingStream>();
+const cachedListingSnapshots = new Map<string, { value: Listing[]; expiresAt: number }>();
+
+/**
+ * Clears cached listing snapshots used across Home/Discover navigation.
+ */
+export const clearListingsSubscriptionCache = (): void => {
+  cachedListingSnapshots.clear();
+};
+
 export const subscribeToListings = (
   callback: (listings: Listing[]) => void,
-  options?: { includeUnpublished?: boolean }
+  options?: {
+    includeUnpublished?: boolean;
+    maxResults?: number;
+    lightweight?: boolean;
+    cacheTtlMs?: number;
+    forceRefresh?: boolean;
+    onError?: (error: Error) => void;
+  }
 ) => {
   const path = COLLECTION;
-  const constraints: any[] = [];
-  if (!options?.includeUnpublished) {
-    constraints.push(where('status', '==', 'published'));
-  }
-  const q = constraints.length > 0
-    ? query(collection(db, path), ...constraints)
-    : collection(db, path);
+  const maxResults = Math.min(Math.max(options?.maxResults ?? 24, 1), 100);
+  const includeUnpublished = Boolean(options?.includeUnpublished);
+  const lightweight = Boolean(options?.lightweight);
+  const cacheTtlMs = Math.max(0, options?.cacheTtlMs ?? 0);
+  const forceRefresh = Boolean(options?.forceRefresh);
+  const streamKey = `${includeUnpublished ? 'all' : 'pub'}:${maxResults}:${lightweight ? 'lw' : 'full'}`;
 
-  return onSnapshot(q, (snapshot) => {
-    let listings = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Listing));
-    if (!options?.includeUnpublished) {
-      listings = listings.filter(l => l.status === 'published');
+  let isDisposed = false;
+  let detachFromStream: (() => void) | null = null;
+  let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const entry = { callback, onError: options?.onError };
+
+  const attachLiveStream = () => {
+    if (isDisposed) return;
+
+    let stream = sharedListingStreams.get(streamKey);
+    if (!stream) {
+      const constraints: any[] = [];
+      if (!includeUnpublished) {
+        constraints.push(where('status', '==', 'published'));
+      }
+      constraints.push(limit(maxResults));
+      const q = query(collection(db, path), ...constraints);
+
+      const newStream: SharedListingStream = {
+        subscribers: new Set([entry]),
+        latest: null,
+        unsubscribeFirestore: () => {},
+      };
+      sharedListingStreams.set(streamKey, newStream);
+
+      const unsub = onSnapshot(
+        q,
+        (snapshot) => {
+          let listings = snapshot.docs.map((d) =>
+            lightweight
+              ? toListingCardSummary(d.id, d.data())
+              : ({ id: d.id, ...d.data() } as Listing)
+          );
+          if (!includeUnpublished) {
+            listings = listings.filter((l) => l.status === 'published');
+          }
+          newStream.latest = listings;
+          cachedListingSnapshots.set(streamKey, {
+            value: listings,
+            expiresAt: Date.now() + DEFAULT_LISTING_SUBSCRIPTION_CACHE_TTL_MS,
+          });
+          newStream.subscribers.forEach((sub) => {
+            sub.callback(listings);
+          });
+        },
+        (error: any) => {
+          if (error?.code === 'permission-denied' || error?.message?.includes('permission-denied')) {
+            console.warn('Subscription permission denied, returning empty list.');
+            newStream.subscribers.forEach((sub) => sub.callback([]));
+            return;
+          }
+          const activeSubs = Array.from(newStream.subscribers);
+          sharedListingStreams.delete(streamKey);
+          try {
+            newStream.unsubscribeFirestore();
+          } catch {
+            // ignore teardown error
+          }
+          let handledByAny = false;
+          activeSubs.forEach((sub) => {
+            if (sub.onError) {
+              handledByAny = true;
+              sub.onError(error instanceof Error ? error : new Error(String(error)));
+            }
+          });
+          if (!handledByAny) {
+            handleFirestoreError(error, OperationType.GET, path);
+          }
+        }
+      );
+
+      newStream.unsubscribeFirestore = unsub;
+      stream = newStream;
+    } else {
+      stream.subscribers.add(entry);
+      if (stream.latest !== null) {
+        callback(stream.latest);
+      }
     }
-    callback(listings);
-  }, (error: any) => {
-    if (error?.code === 'permission-denied' || error?.message?.includes('permission-denied')) {
-      console.warn('Subscription permission denied, returning empty list.');
-      callback([]);
-      return;
+
+    detachFromStream = () => {
+      const current = sharedListingStreams.get(streamKey);
+      if (!current) return;
+      current.subscribers.delete(entry);
+      if (current.subscribers.size === 0) {
+        sharedListingStreams.delete(streamKey);
+        current.unsubscribeFirestore();
+      }
+    };
+  };
+
+  // Serve warm cached snapshot immediately when requested (e.g. Home <-> Discover navigation)
+  // and defer opening a new Firestore listener until the TTL window expires.
+  const cached = cacheTtlMs > 0 && !forceRefresh ? cachedListingSnapshots.get(streamKey) : undefined;
+  const activeStream = sharedListingStreams.get(streamKey);
+  if (cached && !activeStream && Date.now() < cached.expiresAt) {
+    callback(cached.value);
+    const remainingMs = Math.max(0, Math.min(cacheTtlMs, cached.expiresAt - Date.now()));
+    refreshTimer = setTimeout(() => {
+      refreshTimer = null;
+      attachLiveStream();
+    }, remainingMs);
+  } else {
+    if (forceRefresh) {
+      cachedListingSnapshots.delete(streamKey);
     }
-    handleFirestoreError(error, OperationType.GET, path);
-  });
+    attachLiveStream();
+  }
+
+  return () => {
+    isDisposed = true;
+    if (refreshTimer) {
+      clearTimeout(refreshTimer);
+      refreshTimer = null;
+    }
+    if (detachFromStream) {
+      detachFromStream();
+      detachFromStream = null;
+    }
+  };
 };
 
 // -------------------------------------------------------------
@@ -859,9 +1266,9 @@ export const getSuggestedNearbyPlaces = async (
   const normCity = city?.trim().toLowerCase();
   const normProv = province?.trim().toLowerCase();
 
-  // 1. Fetch from crowdsourced community_places collection
+  // 1. Fetch from crowdsourced community_places collection (bounded)
   try {
-    const commSnap = await getDocs(collection(db, COMMUNITY_COLLECTION));
+    const commSnap = await getDocs(query(collection(db, COMMUNITY_COLLECTION), limit(20)));
     commSnap.docs.forEach(doc => {
       const data = doc.data() as CommunityPlaceRecord;
       const matchCity = !normCity || data.city?.toLowerCase().includes(normCity);
@@ -881,9 +1288,9 @@ export const getSuggestedNearbyPlaces = async (
     console.warn('Could not fetch community_places:', e);
   }
 
-  // 2. Fetch existing listings to aggregate community nearby places (only published listings are visible to public)
+  // 2. Fetch existing listings to aggregate community nearby places (only published listings are visible to public, bounded)
   try {
-    const snapshot = await getDocs(query(collection(db, COLLECTION), where('status', '==', 'published')));
+    const snapshot = await getDocs(query(collection(db, COLLECTION), where('status', '==', 'published'), limit(20)));
     const allListings = snapshot.docs.map(d => d.data() as Listing);
 
     for (const listing of allListings) {
@@ -1133,6 +1540,10 @@ export interface HostVerification {
   docPhotoUrl?: string;
   docFrontPhotoUrl?: string;
   docBackPhotoUrl?: string;
+  docFrontStoragePath?: string;
+  docBackStoragePath?: string;
+  docFrontMetadata?: ImageStorageMetadata;
+  docBackMetadata?: ImageStorageMetadata;
   expiryDate?: string;
   issueDate?: string;
   dateOfBirth?: string;
@@ -1230,6 +1641,12 @@ export const sendRenewalReminder = async (payload: {
 
 export const submitHostVerification = async (data: Omit<HostVerification, 'id' | 'createdAt' | 'status'>) => {
   const path = VERIFICATIONS_COLLECTION;
+  const base64Check = assertNoInlineBase64Images(data);
+  if (!base64Check.valid) {
+    throw new Error(
+      `Inline base64 images cannot be stored in Firestore verification records (${base64Check.offendingPaths.join(', ')}).`
+    );
+  }
   try {
     const payload = sanitizeFirestorePayload({
       ...data,

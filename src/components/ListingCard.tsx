@@ -7,6 +7,13 @@ import { formatPromotionBadgeLabel, getEffectiveListingOfferPrice } from '../uti
 import { useOptionalSearch } from '../context/SearchContext';
 import { sanitizeSearchDateRange } from '../utils/minimumStay';
 
+import {
+  buildImageSrcSet,
+  ImageStorageMetadata,
+  ImageVariantsMap,
+  resolveListingImageUrl,
+} from '../services/imageOptimizationService';
+
 interface ListingCardProps {
   id: string;
   title: string;
@@ -14,6 +21,8 @@ interface ListingCardProps {
   price: number;
   rating: number;
   image: string;
+  imageVariants?: ImageVariantsMap | null;
+  imageMetadata?: ImageStorageMetadata[];
   distance?: string;
   dates?: string;
   residenceType?: string;
@@ -27,6 +36,8 @@ const ListingCard: React.FC<ListingCardProps> = ({
   price, 
   rating, 
   image, 
+  imageVariants,
+  imageMetadata,
   distance, 
   dates,
   residenceType,
@@ -46,8 +57,45 @@ const ListingCard: React.FC<ListingCardProps> = ({
   const offer = hasActiveDeal ? specialOffer : null;
   const promoBadgeLabel = formatPromotionBadgeLabel(pricing.evaluation);
 
-  const [imgFailed, setImgFailed] = React.useState(false);
-  const hasValidImage = Boolean(image && !imgFailed);
+  const effectiveVariants = imageVariants || imageMetadata?.[0]?.variants || null;
+  const preferredImage = resolveListingImageUrl(
+    {
+      url: image,
+      variants: effectiveVariants ?? undefined,
+      imageMetadata,
+    },
+    'card'
+  );
+  const candidateImages = React.useMemo(() => {
+    const rawCandidates = [
+      preferredImage,
+      image,
+      effectiveVariants?.gallery,
+      effectiveVariants?.full,
+      effectiveVariants?.thumbnail,
+    ];
+    const seen = new Set<string>();
+    const list: string[] = [];
+    for (const c of rawCandidates) {
+      if (typeof c === 'string') {
+        const trimmed = c.trim();
+        if (trimmed && !seen.has(trimmed)) {
+          seen.add(trimmed);
+          list.push(trimmed);
+        }
+      }
+    }
+    return list;
+  }, [preferredImage, image, effectiveVariants]);
+
+  const [fallbackIndex, setFallbackIndex] = React.useState(0);
+  React.useEffect(() => {
+    setFallbackIndex(0);
+  }, [preferredImage, image]);
+
+  const activeImageSrc = candidateImages[fallbackIndex] || '';
+  const activeSrcSet = fallbackIndex === 0 ? buildImageSrcSet(effectiveVariants) : undefined;
+  const hasValidImage = Boolean(activeImageSrc);
   const hasRating = typeof rating === 'number' && rating > 0;
 
   return (
@@ -61,11 +109,15 @@ const ListingCard: React.FC<ListingCardProps> = ({
         <div className="relative aspect-square overflow-hidden rounded-xl mb-3 bg-gray-100">
           {hasValidImage ? (
             <img 
-              src={image} 
+              src={activeImageSrc}
+              srcSet={activeSrcSet}
+              sizes={activeSrcSet ? '(max-width: 640px) 100vw, (max-width: 1024px) 50vw, 25vw' : undefined}
               alt={title} 
+              loading="lazy"
+              decoding="async"
               className="object-cover w-full h-full group-hover:scale-105 transition-transform duration-300"
               referrerPolicy="no-referrer"
-              onError={() => setImgFailed(true)}
+              onError={() => setFallbackIndex((prev) => prev + 1)}
             />
           ) : (
             <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-emerald-50 to-gray-100 text-gray-400 p-4 text-center">

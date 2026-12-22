@@ -120,17 +120,22 @@ export default function HostActivitiesDashboard() {
   const [rescheduleNotesInput, setRescheduleNotesInput] = useState('');
   const [isRescheduling, setIsRescheduling] = useState(false);
 
-  // Load data
+  // Load data strictly scoped to the authenticated host (only invoked on explicit user actions, never on redirect mount)
   const loadData = async () => {
+    if (!user?.uid) {
+      setIsLoading(false);
+      return;
+    }
+
     setIsLoading(true);
     try {
-      const allItems = user?.uid ? await getActivitiesTrips({ hostId: user.uid }) : [];
+      const allItems = await getActivitiesTrips({ hostId: user.uid });
       setItems(allItems);
 
-      const allBookings = await getHostBookings();
+      const allBookings = await getHostBookings(user.uid);
       setBookings(allBookings);
 
-      const earn = await getHostEarnings();
+      const earn = await getHostEarnings(user.uid);
       setEarnings(earn);
     } catch (e) {
       console.error('Failed to load host activities data:', e);
@@ -156,10 +161,6 @@ export default function HostActivitiesDashboard() {
     searchParams.set('tab', targetTab);
     navigate(`/partner/dashboard?${searchParams.toString()}`, { replace: true });
   }, [location.search, navigate]);
-
-  useEffect(() => {
-    loadData();
-  }, []);
 
   // Filter items by type and status and query
   const activitiesList = items.filter(i => i.type === 'activity');

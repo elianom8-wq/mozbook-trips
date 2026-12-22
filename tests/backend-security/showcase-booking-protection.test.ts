@@ -6,6 +6,7 @@ import { getListingById } from '../../src/services/listingService';
 import { createStayBooking } from '../../src/services/bookingService';
 import * as paymentService from '../../src/server/paymentService';
 import * as paysuiteClient from '../../src/server/paysuiteClient';
+import * as firebaseEnv from '../../src/config/firebaseEnvironment';
 import {
   reserveStayInventory,
   reserveStayInventoryInMemory,
@@ -217,6 +218,9 @@ describe('Showcase Property Booking, Inventory & Payment Protection', () => {
     }
 
     // B. Booking document retrieved from Firestore referencing a showcase listingId
+    const restUrlSpy = vi
+      .spyOn(firebaseEnv, 'getFirestoreRestDocumentUrl')
+      .mockImplementation((coll, id) => `http://127.0.0.1:8080/v1/projects/demo-mozbookings-test/databases/(default)/documents/${coll}/${id}`);
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
       ok: true,
       status: 200,
@@ -247,6 +251,7 @@ describe('Showcase Property Booking, Inventory & Payment Protection', () => {
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(paysuiteSpy).not.toHaveBeenCalled();
+    restUrlSpy.mockRestore();
   });
 
   it('6. Preserves reservation eligibility for genuine published properties', async () => {

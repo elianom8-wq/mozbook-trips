@@ -8,7 +8,8 @@ import {
   query,
   where,
   serverTimestamp,
-  orderBy
+  orderBy,
+  limit
 } from 'firebase/firestore';
 import { db, auth } from '../firebase';
 import {
@@ -20,6 +21,7 @@ import {
 import { calculateCommission } from '../config/platformCommission';
 import { OperatorInventoryDebit } from '../types/payment';
 import { sanitizeFirestorePayload } from './listingService';
+import { assertNoInlineBase64Images } from './imageOptimizationService';
 import {
   stripInternalFinancialFields,
   validateHostFeeInput,
@@ -186,6 +188,23 @@ export interface GetActivitiesTripsOptions {
   city?: string;
   hostId?: string;
   includeUnpublished?: boolean;
+  limitCount?: number;
+  forceRefresh?: boolean;
+}
+
+const PUBLISHED_ACTIVITIES_CACHE_TTL_MS = 60_000;
+const DEFAULT_PUBLIC_ACTIVITIES_LIMIT = 100;
+const MAX_PUBLIC_ACTIVITIES_LIMIT = 200;
+
+let publishedActivitiesCache: { value: ActivityTrip[]; expiresAt: number } | null = null;
+let inFlightPublishedActivities: Promise<ActivityTrip[]> | null = null;
+
+/**
+ * Clears the shared cache of published activities & trips.
+ */
+export function clearPublishedActivitiesCache(): void {
+  publishedActivitiesCache = null;
+  inFlightPublishedActivities = null;
 }
 
 export interface AuthorizationContext {
@@ -217,64 +236,128 @@ export async function getActivitiesTrips(
   options?: GetActivitiesTripsOptions,
   authContext?: AuthorizationContext
 ): Promise<ActivityTrip[]> {
-  const itemMap = new Map<string, ActivityTrip>();
-
   const currentUser = auth.currentUser;
   const isAdmin = authContext?.isCallerAuthorizedAdmin ?? isCallerAdmin(currentUser);
   const currentUid = authContext?.currentUid ?? currentUser?.uid;
   const isHostSelfQuery = Boolean(options?.hostId && currentUid && currentUid === options.hostId);
   const includeUnpublished = Boolean(options?.includeUnpublished && isAdmin);
+  const isPublicCatalogQuery = !includeUnpublished && !options?.hostId;
+  const requestedLimit =
+    typeof options?.limitCount === 'number' && Number.isFinite(options.limitCount) && options.limitCount > 0
+      ? Math.min(Math.floor(options.limitCount), MAX_PUBLIC_ACTIVITIES_LIMIT)
+      : DEFAULT_PUBLIC_ACTIVITIES_LIMIT;
+  const canUsePublicCache =
+    isPublicCatalogQuery &&
+    !options?.forceRefresh &&
+    requestedLimit === DEFAULT_PUBLIC_ACTIVITIES_LIMIT;
 
-  try {
-    const coll = collection(db, 'activities_trips');
-    let snapshot;
-
-    if (includeUnpublished) {
-      // Authorized administrator query: reads all documents
-      snapshot = await getDocs(coll);
-    } else if (isHostSelfQuery && options?.hostId) {
-      // Authenticated host inspecting their own listings: reads own items including drafts
-      const q = query(coll, where('hostId', '==', options.hostId));
-      snapshot = await getDocs(q);
-    } else if (options?.hostId) {
-      // Public / third-party query for a host's offerings: strictly published only
-      const q = query(coll, where('hostId', '==', options.hostId), where('status', '==', 'published'));
-      snapshot = await getDocs(q);
-    } else {
-      // General public traveler query: strictly published items only
-      const q = query(coll, where('status', '==', 'published'));
-      snapshot = await getDocs(q);
-    }
-
-    if (!snapshot.empty) {
-      snapshot.forEach(docSnap => {
-        itemMap.set(docSnap.id, { id: docSnap.id, ...docSnap.data() } as ActivityTrip);
-      });
-    }
-  } catch (err) {
-    console.warn('Firestore fetch failed, checking local:', err);
-  }
-
-  // 2. Merge authorized host local drafts for host self-queries ONLY
-  // Authoritative rules:
-  // - Firestore documents take absolute precedence over local cache (already in itemMap)
-  // - Public queries and third parties NEVER receive local-only cache or demo items.
-  if (isHostSelfQuery && options?.hostId) {
-    const localItems = getLocalActivities();
-    localItems.forEach(item => {
-      if (itemMap.has(item.id)) return;
-      if (item.hostId === options.hostId) {
-        itemMap.set(item.id, {
-          ...item,
-          status: 'draft',
-          isLocalDraft: true
-        });
-      }
+  if (canUsePublicCache && publishedActivitiesCache && Date.now() < publishedActivitiesCache.expiresAt) {
+    return applyFilters(publishedActivitiesCache.value, options, {
+      isCallerAuthorizedAdmin: isAdmin,
+      currentUid
     });
   }
 
-  const allItems = Array.from(itemMap.values());
-  return applyFilters(allItems, options, {
+  const runFetch = async (): Promise<{ items: ActivityTrip[]; fetchedFromFirestore: boolean }> => {
+    const itemMap = new Map<string, ActivityTrip>();
+    let fetchedFromFirestore = false;
+
+    try {
+      const coll = collection(db, 'activities_trips');
+      let snapshot;
+
+      if (includeUnpublished) {
+        // Authorized administrator query: reads all documents
+        snapshot = await getDocs(coll);
+      } else if (isHostSelfQuery && options?.hostId) {
+        // Authenticated host inspecting their own listings: reads own items including drafts
+        const q = query(coll, where('hostId', '==', options.hostId));
+        snapshot = await getDocs(q);
+      } else if (options?.hostId) {
+        // Public / third-party query for a host's offerings: strictly published only
+        const q = query(coll, where('hostId', '==', options.hostId), where('status', '==', 'published'));
+        snapshot = await getDocs(q);
+      } else {
+        // General public traveler query: strictly published items only, bounded
+        const q = query(coll, where('status', '==', 'published'), limit(requestedLimit));
+        snapshot = await getDocs(q);
+      }
+
+      fetchedFromFirestore = true;
+      if (!snapshot.empty) {
+        snapshot.forEach(docSnap => {
+          itemMap.set(docSnap.id, { id: docSnap.id, ...docSnap.data() } as ActivityTrip);
+        });
+      }
+    } catch (err) {
+      console.warn('Firestore fetch failed, checking local:', err);
+    }
+
+    // 2. Merge authorized host local drafts for host self-queries ONLY
+    // Authoritative rules:
+    // - Firestore documents take absolute precedence over local cache (already in itemMap)
+    // - Public queries and third parties NEVER receive local-only cache or demo items.
+    if (isHostSelfQuery && options?.hostId) {
+      const localItems = getLocalActivities();
+      localItems.forEach(item => {
+        if (itemMap.has(item.id)) return;
+        if (item.hostId === options.hostId) {
+          itemMap.set(item.id, {
+            ...item,
+            status: 'draft',
+            isLocalDraft: true
+          });
+        }
+      });
+    }
+
+    return { items: Array.from(itemMap.values()), fetchedFromFirestore };
+  };
+
+  if (canUsePublicCache) {
+    if (inFlightPublishedActivities) {
+      const sharedItems = await inFlightPublishedActivities;
+      return applyFilters(sharedItems, options, {
+        isCallerAuthorizedAdmin: isAdmin,
+        currentUid
+      });
+    }
+
+    const loadTask = (async () => {
+      const { items, fetchedFromFirestore } = await runFetch();
+      if (fetchedFromFirestore) {
+        const publishedOnly = items.filter((i) => i.status === 'published');
+        publishedActivitiesCache = {
+          value: publishedOnly,
+          expiresAt: Date.now() + PUBLISHED_ACTIVITIES_CACHE_TTL_MS,
+        };
+        return publishedOnly;
+      }
+      return items;
+    })();
+
+    inFlightPublishedActivities = loadTask;
+    try {
+      const sharedItems = await loadTask;
+      return applyFilters(sharedItems, options, {
+        isCallerAuthorizedAdmin: isAdmin,
+        currentUid
+      });
+    } finally {
+      if (inFlightPublishedActivities === loadTask) {
+        inFlightPublishedActivities = null;
+      }
+    }
+  }
+
+  const { items, fetchedFromFirestore } = await runFetch();
+  if (isPublicCatalogQuery && fetchedFromFirestore && requestedLimit === DEFAULT_PUBLIC_ACTIVITIES_LIMIT) {
+    publishedActivitiesCache = {
+      value: items.filter((i) => i.status === 'published'),
+      expiresAt: Date.now() + PUBLISHED_ACTIVITIES_CACHE_TTL_MS,
+    };
+  }
+  return applyFilters(items, options, {
     isCallerAuthorizedAdmin: isAdmin,
     currentUid
   });
@@ -326,9 +409,14 @@ export function applyFilters(
  */
 export async function getPublishedActivitiesTrips(
   city?: string,
-  category?: string
+  category?: string,
+  options?: { forceRefresh?: boolean; limitCount?: number }
 ): Promise<ActivityTrip[]> {
-  const all = await getActivitiesTrips({ status: 'published' });
+  const all = await getActivitiesTrips({
+    status: 'published',
+    forceRefresh: options?.forceRefresh,
+    limitCount: options?.limitCount,
+  });
   return all.filter(item => {
     if (city && city.toLowerCase() !== 'all' && item.city.toLowerCase() !== city.toLowerCase()) {
       return false;
@@ -439,6 +527,11 @@ export async function createActivityTrip(
     }
   }
 
+  assertNoInlineBase64Images(
+    { images: data.images, coverImage: data.coverImage },
+    'Activity media'
+  );
+
   const requestBody = sanitizeFirestorePayload(
     stripActivityJsonTimestamps(
       stripInternalFinancialFields({
@@ -465,6 +558,7 @@ export async function createActivityTrip(
   const created = resJson.activity as ActivityTrip;
   const local = getLocalActivities();
   saveLocalActivities([created, ...local.filter(i => i.id !== created.id)]);
+  clearPublishedActivitiesCache();
   return created;
 }
 
@@ -523,6 +617,11 @@ export async function updateActivityTrip(
     }
   }
 
+  assertNoInlineBase64Images(
+    { images: updates.images, coverImage: updates.coverImage },
+    'Activity media'
+  );
+
   const requestBody = sanitizeFirestorePayload(
     stripActivityJsonTimestamps(stripInternalFinancialFields({ ...updates }))
   );
@@ -544,6 +643,7 @@ export async function updateActivityTrip(
   const updatedRecord = resJson.activity as ActivityTrip;
   const local = getLocalActivities();
   saveLocalActivities([updatedRecord, ...local.filter(i => i.id !== id)]);
+  clearPublishedActivitiesCache();
   return updatedRecord;
 }
 
@@ -578,6 +678,7 @@ export async function deleteActivityTrip(id: string): Promise<boolean> {
   const local = getLocalActivities();
   const filtered = local.filter(i => i.id !== id);
   saveLocalActivities(filtered);
+  clearPublishedActivitiesCache();
   return true;
 }
 

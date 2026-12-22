@@ -31,7 +31,7 @@ import {
   ActivityBooking 
 } from '../types/activityTrip';
 import { 
-  getActivitiesTrips, 
+  getPublishedActivitiesTrips, 
   createActivityBooking,
   getRemainingCapacity,
   getEffectiveActivityOfferPrice
@@ -94,11 +94,11 @@ export default function MozBookTrips() {
     isDateBlocked: false
   });
 
-  // Load published items from service
-  const loadPublishedActivities = async () => {
+  // Load published items from shared cached service
+  const loadPublishedActivities = async (forceRefresh = false) => {
     setIsLoading(true);
     try {
-      const items = await getActivitiesTrips({ status: 'published' });
+      const items = await getPublishedActivitiesTrips(undefined, undefined, { forceRefresh });
       setActivities(items);
     } catch (e) {
       console.error('Failed to load published activities:', e);

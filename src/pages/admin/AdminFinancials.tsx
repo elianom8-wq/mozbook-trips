@@ -54,10 +54,10 @@ export default function AdminFinancials() {
   const [selectedTx, setSelectedTx] = useState<AdminFinancialTransaction | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  const loadFinancialData = async () => {
+  const loadFinancialData = async (forceRefresh = false) => {
     try {
       setError(null);
-      const res = await adminService.getFinancialSummary();
+      const res = await adminService.getFinancialSummary({ forceRefresh });
       setSummary(res.summary);
       setTransactions(res.transactions);
     } catch (err: any) {
@@ -75,7 +75,7 @@ export default function AdminFinancials() {
 
   const handleRefresh = async () => {
     setRefreshing(true);
-    await loadFinancialData();
+    await loadFinancialData(true);
   };
 
   const copyToClipboard = (text: string, id: string) => {

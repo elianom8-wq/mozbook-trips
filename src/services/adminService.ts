@@ -2,18 +2,196 @@ import {
   collection, 
   doc, 
   setDoc, 
+  getDoc,
   getDocs, 
+  getCountFromServer,
   query, 
   where,
+  orderBy,
+  startAfter,
+  documentId,
   limit,
   serverTimestamp
 } from 'firebase/firestore';
 import { db, auth } from '../firebase';
 import { AdminAuditLog, AdminStats, AdminUser, UserActivitySummary, AdminHost, AdminProperty, AdminActivityTrip, AdminUnifiedBooking, AdminBookingCategory, AdminFinancialSummary, AdminFinancialTransaction } from '../types/admin';
-import { getActivitiesTrips } from './activityTripService';
 import { calculateCommission } from '../config/platformCommission';
 import { calculateDocumentExpiry } from './listingService';
+import { normalizeListingGallery } from './imageOptimizationService';
 import { getTodayInMaputoIso } from '../utils/minimumStay';
+
+export const ADMIN_CACHE_TTL_MS = 60_000;
+export const DEFAULT_ADMIN_PAGE_SIZE = 50;
+export const MAX_ADMIN_PAGE_SIZE = 200;
+const MAX_FULL_LIST_PAGES = 10;
+const FIRESTORE_IN_QUERY_LIMIT = 30;
+
+export interface AdminPaginationOptions {
+  pageSize?: number;
+  cursor?: string | null;
+  status?: string;
+  forceRefresh?: boolean;
+}
+
+export interface AdminPageResult<T> {
+  items: T[];
+  nextCursor: string | null;
+  hasMore: boolean;
+  pageSize: number;
+}
+
+export interface AdminBookingsPaginationOptions extends AdminPaginationOptions {
+  category?: 'all' | AdminBookingCategory;
+  stayCursor?: string | null;
+  activityCursor?: string | null;
+  includeStays?: boolean;
+  includeActivities?: boolean;
+}
+
+export interface AdminBookingsPageResult extends AdminPageResult<AdminUnifiedBooking> {
+  stayCursor: string | null;
+  activityCursor: string | null;
+  hasMoreStays: boolean;
+  hasMoreActivities: boolean;
+}
+
+interface TtlCacheEntry<T> {
+  value: T;
+  expiresAt: number;
+}
+
+const docCache = new Map<string, TtlCacheEntry<Record<string, any> | null>>();
+const verifiedHostCache = new Map<string, TtlCacheEntry<boolean>>();
+let hostsCache: TtlCacheEntry<AdminHost[]> | null = null;
+let inFlightHosts: Promise<AdminHost[]> | null = null;
+let financialSummaryCache: TtlCacheEntry<{ summary: AdminFinancialSummary; transactions: AdminFinancialTransaction[] }> | null = null;
+let inFlightFinancialSummary: Promise<{ summary: AdminFinancialSummary; transactions: AdminFinancialTransaction[] }> | null = null;
+
+function normalizePageSize(raw?: number): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return DEFAULT_ADMIN_PAGE_SIZE;
+  return Math.min(MAX_ADMIN_PAGE_SIZE, Math.max(1, Math.floor(n)));
+}
+
+function chunkArray<T>(items: T[], chunkSize: number = FIRESTORE_IN_QUERY_LIMIT): T[][] {
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += chunkSize) {
+    chunks.push(items.slice(i, i + chunkSize));
+  }
+  return chunks;
+}
+
+async function getCachedDoc(collectionName: string, id: string): Promise<Record<string, any> | null> {
+  if (!id) return null;
+  const key = `${collectionName}/${id}`;
+  const now = Date.now();
+  const hit = docCache.get(key);
+  if (hit && now < hit.expiresAt) {
+    return hit.value;
+  }
+  try {
+    const snap = await getDoc(doc(db, collectionName, id));
+    const value = snap && typeof snap.exists === 'function' && snap.exists() ? (snap.data() || null) : null;
+    docCache.set(key, { value, expiresAt: now + ADMIN_CACHE_TTL_MS });
+    return value;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchDocsMapByIds(collectionName: string, ids: string[]): Promise<Map<string, Record<string, any>>> {
+  const uniqueIds = Array.from(new Set(ids.filter(Boolean)));
+  const result = new Map<string, Record<string, any>>();
+  if (uniqueIds.length === 0) return result;
+
+  const entries = await Promise.all(
+    uniqueIds.map(async (id) => {
+      const data = await getCachedDoc(collectionName, id);
+      return [id, data] as const;
+    })
+  );
+  entries.forEach(([id, data]) => {
+    if (data) result.set(id, data);
+  });
+  return result;
+}
+
+async function fetchVerifiedHostSet(hostIds: string[], usersMap: Map<string, Record<string, any>>): Promise<Set<string>> {
+  const uniqueIds = Array.from(new Set(hostIds.filter(Boolean)));
+  const verified = new Set<string>();
+  if (uniqueIds.length === 0) return verified;
+
+  const now = Date.now();
+  const missing: string[] = [];
+
+  uniqueIds.forEach((uid) => {
+    const userData = usersMap.get(uid);
+    if (userData?.verificationStatus === 'verified') {
+      verified.add(uid);
+      verifiedHostCache.set(uid, { value: true, expiresAt: now + ADMIN_CACHE_TTL_MS });
+      return;
+    }
+    const cached = verifiedHostCache.get(uid);
+    if (cached && now < cached.expiresAt) {
+      if (cached.value) verified.add(uid);
+    } else {
+      missing.push(uid);
+    }
+  });
+
+  if (missing.length > 0) {
+    const chunks = chunkArray(missing, FIRESTORE_IN_QUERY_LIMIT);
+    await Promise.all(
+      chunks.map(async (chunk) => {
+        try {
+          const q = query(collection(db, 'verifications'), where('userId', 'in', chunk));
+          const snap = await getDocs(q);
+          const foundVerified = new Set<string>();
+          snap.forEach((vDoc: any) => {
+            const v = vDoc.data();
+            const uid = v.userId || vDoc.id;
+            if (v.status === 'verified' && uid) {
+              foundVerified.add(uid);
+              verified.add(uid);
+            }
+          });
+          chunk.forEach((uid) => {
+            verifiedHostCache.set(uid, { value: foundVerified.has(uid), expiresAt: Date.now() + ADMIN_CACHE_TTL_MS });
+          });
+        } catch {
+          // Leave unverified on lookup failure without widening to a full collection scan
+        }
+      })
+    );
+  }
+
+  return verified;
+}
+
+function clearAdminServiceCache(): void {
+  docCache.clear();
+  verifiedHostCache.clear();
+  hostsCache = null;
+  inFlightHosts = null;
+  financialSummaryCache = null;
+  inFlightFinancialSummary = null;
+}
+
+function formatIsoTimestamp(raw: any): string {
+  if (!raw) return new Date().toISOString();
+  if (typeof raw === 'string') return raw;
+  if (typeof raw.toDate === 'function') {
+    try {
+      return raw.toDate().toISOString();
+    } catch {
+      return new Date().toISOString();
+    }
+  }
+  if (typeof raw === 'object' && 'seconds' in raw) {
+    return new Date(raw.seconds * 1000).toISOString();
+  }
+  return new Date().toISOString();
+}
 
 const STORAGE_AUDIT_LOGS_KEY = 'mozbook_admin_audit_logs_cache';
 
@@ -35,6 +213,13 @@ function saveStoredLogs(logs: AdminAuditLog[]): void {
 }
 
 export const adminService = {
+  /**
+   * Clears short-lived in-memory admin read caches (call after mutations or manual refresh).
+   */
+  clearCache(): void {
+    clearAdminServiceCache();
+  },
+
   /**
    * Record an administrative event to the admin_audit_logs collection.
    * Never logs passwords or sensitive credentials.
@@ -111,37 +296,48 @@ export const adminService = {
   },
 
   /**
-   * Retrieve recent admin audit logs.
-   * Handles Firestore timestamps, string dates, and local cache seamlessly.
+   * Retrieve recent admin audit logs using a bounded ordered query.
+   * Never performs an unbounded full-collection scan of admin_audit_logs.
    */
   async getRecentAuditLogs(limitCount = 20): Promise<AdminAuditLog[]> {
-    let firestoreLogs: AdminAuditLog[] = [];
+    const safeLimit = normalizePageSize(limitCount);
+    const firestoreLogs: AdminAuditLog[] = [];
+    const mapAuditDoc = (d: any): AdminAuditLog => {
+      const raw = d.data();
+      let normalizedTimestamp = raw.timestamp;
+      if (raw.createdAt && typeof raw.createdAt === 'object' && 'seconds' in raw.createdAt) {
+        normalizedTimestamp = new Date(raw.createdAt.seconds * 1000).toISOString();
+      } else if (!normalizedTimestamp && raw.createdAt) {
+        normalizedTimestamp = new Date(raw.createdAt).toISOString();
+      }
+      return {
+        id: d.id,
+        adminUserId: raw.adminUserId,
+        adminEmail: raw.adminEmail,
+        action: raw.action,
+        module: raw.module,
+        targetType: raw.targetType,
+        targetId: raw.targetId,
+        timestamp: normalizedTimestamp || new Date().toISOString(),
+        createdAt: raw.createdAt,
+        authProvider: raw.authProvider,
+        metadata: raw.metadata || {}
+      };
+    };
+
     try {
-      const snap = await getDocs(collection(db, 'admin_audit_logs'));
-      snap.forEach((d) => {
-        const raw = d.data();
-        let normalizedTimestamp = raw.timestamp;
-        if (raw.createdAt && typeof raw.createdAt === 'object' && 'seconds' in raw.createdAt) {
-          normalizedTimestamp = new Date(raw.createdAt.seconds * 1000).toISOString();
-        } else if (!normalizedTimestamp && raw.createdAt) {
-          normalizedTimestamp = new Date(raw.createdAt).toISOString();
-        }
-        firestoreLogs.push({
-          id: d.id,
-          adminUserId: raw.adminUserId,
-          adminEmail: raw.adminEmail,
-          action: raw.action,
-          module: raw.module,
-          targetType: raw.targetType,
-          targetId: raw.targetId,
-          timestamp: normalizedTimestamp || new Date().toISOString(),
-          createdAt: raw.createdAt,
-          authProvider: raw.authProvider,
-          metadata: raw.metadata || {}
-        });
-      });
+      const q = query(collection(db, 'admin_audit_logs'), orderBy('timestamp', 'desc'), limit(safeLimit));
+      const snap = await getDocs(q);
+      snap.forEach((d) => firestoreLogs.push(mapAuditDoc(d)));
     } catch (err) {
-      console.warn('Firestore fetch failed for admin_audit_logs, falling back to cache:', err);
+      // Bounded fallback by documentId() so we never run an unbounded full-collection scan
+      try {
+        const fallbackQ = query(collection(db, 'admin_audit_logs'), orderBy(documentId()), limit(safeLimit));
+        const snap = await getDocs(fallbackQ);
+        snap.forEach((d) => firestoreLogs.push(mapAuditDoc(d)));
+      } catch (fallbackErr) {
+        console.warn('Firestore fetch failed for admin_audit_logs, falling back to cache:', fallbackErr);
+      }
     }
 
     const cached = getStoredLogs();
@@ -156,14 +352,15 @@ export const adminService = {
       const timeB = new Date(b.timestamp).getTime() || 0;
       return timeB - timeA;
     });
-    return all.slice(0, limitCount);
+    return all.slice(0, safeLimit);
   },
 
   /**
-   * Safely calculate real KPI metrics from existing Firestore collections.
-   * If a collection or data point is not connected or available, returns null.
+   * Safely calculate real KPI metrics using server-side aggregate counts (getCountFromServer)
+   * instead of downloading entire collections.
+   * Preserves all existing KPI definitions and returns null when a metric is unavailable.
    */
-  async getPlatformKPIs(): Promise<AdminStats> {
+  async getPlatformKPIs(options?: { forceRefresh?: boolean }): Promise<AdminStats> {
     const stats: AdminStats = {
       totalUsers: null,
       activeUsers: null,
@@ -175,105 +372,103 @@ export const adminService = {
       platformRevenue: null,
     };
 
-    // 1. Users & Hosts
-    try {
-      const usersSnap = await getDocs(collection(db, 'users'));
-      stats.totalUsers = usersSnap.size;
-      let hostCount = 0;
-      usersSnap.forEach((doc) => {
-        const data = doc.data();
-        if (data.role === 'host') {
-          hostCount++;
-        }
-      });
-      stats.totalHosts = hostCount;
-      stats.activeUsers = usersSnap.size; // Active user baseline
-    } catch (e) {
-      console.warn('Could not read users count:', e);
+    const [
+      usersCountRes,
+      hostsCountRes,
+      listingsCountRes,
+      actsCountRes,
+      bookingsCountRes,
+      actBookingsCountRes,
+      pendingVerifCountRes,
+      finRes,
+    ] = await Promise.allSettled([
+      getCountFromServer(collection(db, 'users')),
+      getCountFromServer(query(collection(db, 'users'), where('role', '==', 'host'))),
+      getCountFromServer(collection(db, 'listings')),
+      getCountFromServer(collection(db, 'activities_trips')),
+      getCountFromServer(collection(db, 'bookings')),
+      getCountFromServer(collection(db, 'activity_bookings')),
+      getCountFromServer(query(collection(db, 'verifications'), where('status', '==', 'pending'))),
+      this.getFinancialSummary({ forceRefresh: options?.forceRefresh }),
+    ]);
+
+    if (usersCountRes.status === 'fulfilled') {
+      const count = usersCountRes.value.data().count;
+      stats.totalUsers = count;
+      stats.activeUsers = count;
+    } else {
+      console.warn('Could not read users count:', usersCountRes.reason);
     }
 
-    // 2. Properties (Listings)
-    try {
-      const listingsSnap = await getDocs(collection(db, 'listings'));
-      stats.totalProperties = listingsSnap.size;
-    } catch (e) {
-      console.warn('Could not read listings count:', e);
+    if (hostsCountRes.status === 'fulfilled') {
+      stats.totalHosts = hostsCountRes.value.data().count;
+    } else {
+      console.warn('Could not read hosts count:', hostsCountRes.reason);
     }
 
-    // 3. Activities & Trips
-    try {
-      const actSnap = await getDocs(collection(db, 'activities_trips'));
-      stats.totalActivitiesTrips = actSnap.size;
-    } catch (e) {
-      console.warn('Could not read activities_trips count:', e);
+    if (listingsCountRes.status === 'fulfilled') {
+      stats.totalProperties = listingsCountRes.value.data().count;
+    } else {
+      console.warn('Could not read listings count:', listingsCountRes.reason);
     }
 
-    // 4. Bookings (Property bookings + Activity bookings)
-    try {
-      let bCount = 0;
-      const bSnap = await getDocs(collection(db, 'bookings'));
-      bCount += bSnap.size;
-      try {
-        const abSnap = await getDocs(collection(db, 'activity_bookings'));
-        bCount += abSnap.size;
-      } catch {
-        // ignore
+    if (actsCountRes.status === 'fulfilled') {
+      stats.totalActivitiesTrips = actsCountRes.value.data().count;
+    } else {
+      console.warn('Could not read activities_trips count:', actsCountRes.reason);
+    }
+
+    if (bookingsCountRes.status === 'fulfilled') {
+      let bCount = bookingsCountRes.value.data().count;
+      if (actBookingsCountRes.status === 'fulfilled') {
+        bCount += actBookingsCountRes.value.data().count;
       }
       stats.totalBookings = bCount;
-    } catch (e) {
-      console.warn('Could not read bookings count:', e);
+    } else {
+      console.warn('Could not read bookings count:', bookingsCountRes.reason);
     }
 
-    // 5. Pending Verifications
-    try {
-      const q = query(collection(db, 'verifications'), where('status', '==', 'pending'));
-      const vSnap = await getDocs(q);
-      stats.pendingVerifications = vSnap.size;
-    } catch (e) {
-      // Fallback: read all verifications and count pending
-      try {
-        const allV = await getDocs(collection(db, 'verifications'));
-        let pCount = 0;
-        allV.forEach((d) => {
-          if (d.data().status === 'pending') pCount++;
-        });
-        stats.pendingVerifications = pCount;
-      } catch {
-        console.warn('Could not read verifications count');
-      }
+    if (pendingVerifCountRes.status === 'fulfilled') {
+      stats.pendingVerifications = pendingVerifCountRes.value.data().count;
+    } else {
+      console.warn('Could not read pending verifications count:', pendingVerifCountRes.reason);
     }
 
-    // 6. Platform Revenue (15% Net Commission from Confirmed Payments less Completed Refunds)
-    try {
-      const fin = await this.getFinancialSummary();
-      if (fin.summary.reconciliation.isDataAvailable) {
-        stats.platformRevenue = fin.summary.platformRevenue.netPlatformRevenue;
-      }
-    } catch (e) {
-      console.warn('Could not read platform revenue:', e);
+    if (finRes.status === 'fulfilled' && finRes.value.summary.reconciliation.isDataAvailable) {
+      stats.platformRevenue = finRes.value.summary.platformRevenue.netPlatformRevenue;
+    } else if (finRes.status === 'rejected') {
+      console.warn('Could not read platform revenue:', finRes.reason);
     }
 
     return stats;
   },
 
   /**
-   * Fetch all registered platform users up to maxLimit.
-   * Safe for current scale; uses index-friendly collection queries.
+   * Fetch registered platform users with deterministic documentId() cursor pagination.
    */
-  async getAllUsers(maxLimit = 200): Promise<AdminUser[]> {
+  async getUsersPage(options?: AdminPaginationOptions): Promise<AdminPageResult<AdminUser>> {
+    const pageSize = normalizePageSize(options?.pageSize);
     try {
-      const q = query(collection(db, 'users'), limit(maxLimit));
-      const snap = await getDocs(q);
-      const users: AdminUser[] = [];
+      const constraints: any[] = [orderBy(documentId())];
+      if (options?.cursor) {
+        constraints.push(startAfter(options.cursor));
+      }
+      constraints.push(limit(pageSize + 1));
 
-      snap.forEach((docSnap) => {
+      const q = query(collection(db, 'users'), ...constraints);
+      const snap = await getDocs(q);
+      const docs = snap.docs || [];
+      const hasMore = docs.length > pageSize;
+      const pageDocs = hasMore ? docs.slice(0, pageSize) : docs;
+
+      const users: AdminUser[] = pageDocs.map((docSnap: any) => {
         const d = docSnap.data();
         const email = d.email || '';
         const isDesignatedAdmin = email.toLowerCase() === 'mozbookinfo@gmail.com';
 
-        users.push({
+        return {
           uid: docSnap.id,
-          email: email,
+          email,
           displayName: d.displayName || '',
           photoURL: d.photoURL || null,
           role: isDesignatedAdmin ? 'admin' : (d.role || 'guest'),
@@ -284,19 +479,32 @@ export const adminService = {
           createdAt: d.createdAt || null,
           lastLoginAt: d.lastLoginAt || null,
           updatedAt: d.updatedAt || null,
-        });
+        };
       });
 
-      return users;
+      const lastDoc = pageDocs.length > 0 ? pageDocs[pageDocs.length - 1] : null;
+      return {
+        items: users,
+        nextCursor: hasMore && lastDoc ? lastDoc.id : null,
+        hasMore,
+        pageSize,
+      };
     } catch (err) {
-      console.error('Failed to load users from Firestore:', err);
-      return [];
+      console.error('Failed to load users page from Firestore:', err);
+      return { items: [], nextCursor: null, hasMore: false, pageSize };
     }
   },
 
   /**
-   * Safely calculate real user activity across existing collections.
-   * Only reads existing collections, returning 0 if empty or unavailable.
+   * Fetch all registered platform users up to maxLimit using bounded documentId() ordering.
+   */
+  async getAllUsers(maxLimit = 200): Promise<AdminUser[]> {
+    const page = await this.getUsersPage({ pageSize: maxLimit });
+    return page.items;
+  },
+
+  /**
+   * Safely calculate real user activity counts using getCountFromServer().
    */
   async getUserActivitySummary(userId: string): Promise<UserActivitySummary> {
     const summary: UserActivitySummary = {
@@ -308,64 +516,46 @@ export const adminService = {
 
     if (!userId) return summary;
 
-    // 1. Properties owned by host
-    try {
-      const qProps = query(collection(db, 'listings'), where('hostId', '==', userId));
-      const sProps = await getDocs(qProps);
-      summary.propertiesCount = sProps.size;
-    } catch {
-      // safe fallback
-    }
+    const [propsRes, actsRes, staysRes, actBookingsRes, groupsRes] = await Promise.allSettled([
+      getCountFromServer(query(collection(db, 'listings'), where('hostId', '==', userId))),
+      getCountFromServer(query(collection(db, 'activities_trips'), where('hostId', '==', userId))),
+      getCountFromServer(query(collection(db, 'bookings'), where('userId', '==', userId))),
+      getCountFromServer(query(collection(db, 'activity_bookings'), where('userId', '==', userId))),
+      getCountFromServer(query(collection(db, 'travel_groups'), where('ownerId', '==', userId))),
+    ]);
 
-    // 2. Activities & trips owned by host
-    try {
-      const qActs = query(collection(db, 'activities_trips'), where('hostId', '==', userId));
-      const sActs = await getDocs(qActs);
-      summary.activitiesCount = sActs.size;
-    } catch {
-      // safe fallback
-    }
-
-    // 3. Bookings made by user
-    try {
-      let totalB = 0;
-      const qBookings = query(collection(db, 'bookings'), where('userId', '==', userId));
-      const sBookings = await getDocs(qBookings);
-      totalB += sBookings.size;
-
-      try {
-        const qActBookings = query(collection(db, 'activity_bookings'), where('userId', '==', userId));
-        const sActBookings = await getDocs(qActBookings);
-        totalB += sActBookings.size;
-      } catch {
-        // ignore
-      }
-
-      summary.bookingsCount = totalB;
-    } catch {
-      // safe fallback
-    }
-
-    // 4. Travel companion groups owned
-    try {
-      const qGroups = query(collection(db, 'travel_groups'), where('ownerId', '==', userId));
-      const sGroups = await getDocs(qGroups);
-      summary.travelGroupsCount = sGroups.size;
-    } catch {
-      // safe fallback
-    }
+    if (propsRes.status === 'fulfilled') summary.propertiesCount = propsRes.value.data().count;
+    if (actsRes.status === 'fulfilled') summary.activitiesCount = actsRes.value.data().count;
+    let totalB = 0;
+    if (staysRes.status === 'fulfilled') totalB += staysRes.value.data().count;
+    if (actBookingsRes.status === 'fulfilled') totalB += actBookingsRes.value.data().count;
+    summary.bookingsCount = totalB;
+    if (groupsRes.status === 'fulfilled') summary.travelGroupsCount = groupsRes.value.data().count;
 
     return summary;
   },
 
   /**
    * Fetch and synthesize real host records across platform collections.
-   * Merges user profiles, compliance verifications, listings, and bookings.
+   * Intentionally retains cross-collection synthesis so hosts present only in
+   * verifications, listings, or activities_trips (without role === 'host') are never hidden.
+   * Uses a short-lived 60s shared cache and single-flight deduplication to avoid repeated scans.
    */
-  async getAllHosts(): Promise<AdminHost[]> {
+  async getAllHosts(options?: { forceRefresh?: boolean }): Promise<AdminHost[]> {
+    const now = Date.now();
+    if (!options?.forceRefresh && hostsCache && now < hostsCache.expiresAt) {
+      return hostsCache.value;
+    }
+    if (!options?.forceRefresh && inFlightHosts) {
+      return inFlightHosts;
+    }
+
+    const loadTask = (async () => {
     try {
       const [usersSnap, verifsSnap, listingsSnap, actsSnap, bookingsSnap, actBookingsSnap] = await Promise.all([
-        getDocs(collection(db, 'users')),
+        // Narrow users scan to role === 'host'; partners lacking role === 'host' are still discovered
+        // via verifications, listings, and activities_trips below.
+        getDocs(query(collection(db, 'users'), where('role', '==', 'host'))),
         getDocs(collection(db, 'verifications')),
         getDocs(collection(db, 'listings')),
         getDocs(collection(db, 'activities_trips')),
@@ -542,55 +732,86 @@ export const adminService = {
         }
       });
 
-      return Array.from(hostsMap.values());
+      const result = Array.from(hostsMap.values());
+      hostsCache = { value: result, expiresAt: Date.now() + ADMIN_CACHE_TTL_MS };
+      return result;
     } catch (err) {
       console.error('Failed to load hosts from Firestore:', err);
       return [];
     }
+    })();
+
+    inFlightHosts = loadTask;
+    try {
+      return await loadTask;
+    } finally {
+      if (inFlightHosts === loadTask) {
+        inFlightHosts = null;
+      }
+    }
   },
 
   /**
-   * Fetch all real property listings from the listings collection and cross-reference
-   * with booking data and host information.
+   * Fetch a deterministic cursor-paginated page of property listings across ALL statuses
+   * (published, draft, pending, paused, inactive, suspended).
+   * Uses orderBy(documentId()) so legacy listings missing createdAt are never excluded.
+   * Booking counts and host profiles are fetched strictly for the records on the current page.
    */
-  async getAllProperties(): Promise<AdminProperty[]> {
+  async getPropertiesPage(options?: AdminPaginationOptions): Promise<AdminPageResult<AdminProperty>> {
+    const pageSize = normalizePageSize(options?.pageSize);
     try {
-      const [listingsSnap, bookingsSnap, usersSnap] = await Promise.all([
-        getDocs(collection(db, 'listings')),
-        getDocs(collection(db, 'bookings')),
-        getDocs(collection(db, 'users')),
-      ]);
+      const constraints: any[] = [];
+      if (options?.status && options.status !== 'all') {
+        constraints.push(where('status', '==', options.status.toLowerCase()));
+      }
+      constraints.push(orderBy(documentId()));
+      if (options?.cursor) {
+        constraints.push(startAfter(options.cursor));
+      }
+      constraints.push(limit(pageSize + 1));
 
-      // Map users for host email lookup if missing on listing
-      const userMap = new Map<string, { email?: string; displayName?: string; photoURL?: string }>();
-      usersSnap.forEach((uDoc) => {
-        const u = uDoc.data();
-        userMap.set(uDoc.id, {
-          email: u.email,
-          displayName: u.displayName,
-          photoURL: u.photoURL,
-        });
-      });
+      const listingsSnap = await getDocs(query(collection(db, 'listings'), ...constraints));
+      const allDocs = listingsSnap.docs || [];
+      const hasMore = allDocs.length > pageSize;
+      const pageDocs = hasMore ? allDocs.slice(0, pageSize) : allDocs;
 
-      // Aggregate bookings by listingId
+      if (pageDocs.length === 0) {
+        return { items: [], nextCursor: null, hasMore: false, pageSize };
+      }
+
+      const listingIds = pageDocs.map((d: any) => d.id);
+      const hostIds = pageDocs.map((d: any) => d.data()?.hostId).filter(Boolean);
+
+      // Hydrate host profiles only for the current page (cached)
+      const userMap = await fetchDocsMapByIds('users', hostIds);
+
+      // Aggregate bookings only for listings on the current page (chunked `in` queries of 30)
       const todayIso = getTodayInMaputoIso();
       const bookingsByListing = new Map<string, { total: number; upcoming: number }>();
-      bookingsSnap.forEach((bDoc) => {
-        const b = bDoc.data();
-        const lId = b.listingId;
-        if (lId) {
-          const curr = bookingsByListing.get(lId) || { total: 0, upcoming: 0 };
-          curr.total++;
-          const checkIn = b.startDate || b.checkIn;
-          if (checkIn && checkIn >= todayIso) {
-            curr.upcoming++;
+      await Promise.all(
+        chunkArray(listingIds, FIRESTORE_IN_QUERY_LIMIT).map(async (chunk) => {
+          try {
+            const bSnap = await getDocs(query(collection(db, 'bookings'), where('listingId', 'in', chunk)));
+            bSnap.forEach((bDoc: any) => {
+              const b = bDoc.data();
+              const lId = b.listingId;
+              if (lId) {
+                const curr = bookingsByListing.get(lId) || { total: 0, upcoming: 0 };
+                curr.total++;
+                const checkIn = b.startDate || b.checkIn;
+                if (checkIn && checkIn >= todayIso) {
+                  curr.upcoming++;
+                }
+                bookingsByListing.set(lId, curr);
+              }
+            });
+          } catch {
+            // Keep property visible even if booking aggregate fails
           }
-          bookingsByListing.set(lId, curr);
-        }
-      });
+        })
+      );
 
-      const properties: AdminProperty[] = [];
-      listingsSnap.forEach((docSnap) => {
+      const properties: AdminProperty[] = pageDocs.map((docSnap: any) => {
         const data = docSnap.data();
         const bStats = bookingsByListing.get(docSnap.id) || { total: 0, upcoming: 0 };
         const hostUser = userMap.get(data.hostId);
@@ -602,7 +823,7 @@ export const adminService = {
           statusVal = 'inactive';
         }
 
-        properties.push({
+        return {
           id: docSnap.id,
           title: data.title || 'Untitled Property',
           description: data.description || '',
@@ -621,7 +842,15 @@ export const adminService = {
           hostPhoto: data.hostPhoto || hostUser?.photoURL || undefined,
           isHostVerified: data.isHostVerified || false,
           images: Array.isArray(data.images) ? data.images : [],
-          labeledImages: Array.isArray(data.labeledImages) ? data.labeledImages : [],
+          labeledImages: normalizeListingGallery({
+            images: Array.isArray(data.images) ? data.images : [],
+            labeledImages: Array.isArray(data.labeledImages) ? data.labeledImages : [],
+            imageMetadata: Array.isArray(data.imageMetadata) ? data.imageMetadata : [],
+          }).map((item, idx) => ({
+            url: item.url,
+            imageIndex: Array.isArray(data.labeledImages) ? data.labeledImages[idx]?.imageIndex : idx,
+            label: item.label,
+          })),
           coordinates: data.coordinates || undefined,
           minNights: data.minNights,
           availableFrom: data.availableFrom || null,
@@ -640,14 +869,35 @@ export const adminService = {
           updatedAt: data.updatedAt,
           totalBookings: bStats.total,
           upcomingBookings: bStats.upcoming,
-        });
+        };
       });
 
-      return properties;
+      const lastDoc = pageDocs[pageDocs.length - 1];
+      return {
+        items: properties,
+        nextCursor: hasMore && lastDoc ? lastDoc.id : null,
+        hasMore,
+        pageSize,
+      };
     } catch (err) {
-      console.error('Failed to load properties from Firestore:', err);
-      return [];
+      console.error('Failed to load properties page from Firestore:', err);
+      return { items: [], nextCursor: null, hasMore: false, pageSize };
     }
+  },
+
+  /**
+   * Fetch all real property listings across all statuses via bounded cursor pagination.
+   */
+  async getAllProperties(): Promise<AdminProperty[]> {
+    const all: AdminProperty[] = [];
+    let cursor: string | null = null;
+    for (let i = 0; i < MAX_FULL_LIST_PAGES; i++) {
+      const page = await this.getPropertiesPage({ pageSize: 100, cursor });
+      all.push(...page.items);
+      if (!page.hasMore || !page.nextCursor) break;
+      cursor = page.nextCursor;
+    }
+    return all;
   },
 
   /**
@@ -692,6 +942,8 @@ export const adminService = {
       throw new Error(data?.error || `Failed to update property as administrator (HTTP ${res.status})`);
     }
 
+    clearAdminServiceCache();
+
     return {
       success: true,
       listing: data.listing,
@@ -699,59 +951,50 @@ export const adminService = {
   },
 
   /**
-   * Fetch all real host-created activities & trips and cross-reference with
-   * activity bookings and host compliance verification.
+   * Fetch a deterministic cursor-paginated page of activities & trips across ALL statuses
+   * (published, draft, pending, paused, suspended).
+   * Hydrates booking counts, users, and verifications strictly for items on the current page.
    */
-  async getAllActivities(): Promise<AdminActivityTrip[]> {
+  async getActivitiesPage(options?: AdminPaginationOptions): Promise<AdminPageResult<AdminActivityTrip>> {
+    const pageSize = normalizePageSize(options?.pageSize);
     try {
-      const [items, bookingsSnap, usersSnap, verifsSnap] = await Promise.all([
-        getActivitiesTrips({ includeUnpublished: true }),
-        getDocs(collection(db, 'activity_bookings')).catch(() => ({ docs: [], forEach: () => {} })),
-        getDocs(collection(db, 'users')).catch(() => ({ docs: [], forEach: () => {} })),
-        getDocs(collection(db, 'verifications')).catch(() => ({ docs: [], forEach: () => {} })),
-      ]);
+      const constraints: any[] = [];
+      if (options?.status && options.status !== 'all') {
+        constraints.push(where('status', '==', options.status.toLowerCase()));
+      }
+      constraints.push(orderBy(documentId()));
+      if (options?.cursor) {
+        constraints.push(startAfter(options.cursor));
+      }
+      constraints.push(limit(pageSize + 1));
 
-      // Map verified hosts
-      const verifiedHosts = new Set<string>();
-      verifsSnap.forEach((vDoc: any) => {
-        const v = vDoc.data();
-        if (v.status === 'verified') {
-          verifiedHosts.add(v.userId || vDoc.id);
-        }
-      });
-      usersSnap.forEach((uDoc: any) => {
-        const u = uDoc.data();
-        if (u.verificationStatus === 'verified') {
-          verifiedHosts.add(uDoc.id);
-        }
-      });
+      const snap = await getDocs(query(collection(db, 'activities_trips'), ...constraints));
+      const allDocs = snap.docs || [];
+      const hasMore = allDocs.length > pageSize;
+      const pageDocs = hasMore ? allDocs.slice(0, pageSize) : allDocs;
 
-      // Map bookings
+      if (pageDocs.length === 0) {
+        return { items: [], nextCursor: null, hasMore: false, pageSize };
+      }
+
+      const items = pageDocs.map((d: any) => ({ id: d.id, ...d.data() }));
+      const activityIds = items.map((i: any) => i.id);
+      const hostIds = items.map((i: any) => i.hostId).filter(Boolean);
+
+      const usersMap = await fetchDocsMapByIds('users', hostIds);
+      const verifiedHosts = await fetchVerifiedHostSet(hostIds, usersMap);
+
       const todayIso = getTodayInMaputoIso();
       const bookingsByActivity = new Map<string, { total: number; upcoming: number }>();
 
-      bookingsSnap.forEach((bDoc: any) => {
-        const b = bDoc.data();
-        const actId = b.activityId;
-        if (actId) {
-          const curr = bookingsByActivity.get(actId) || { total: 0, upcoming: 0 };
-          curr.total++;
-          if (b.date && b.date >= todayIso && b.status !== 'cancelled') {
-            curr.upcoming++;
-          }
-          bookingsByActivity.set(actId, curr);
-        }
-      });
-
-      // Local storage fallback for bookings
-      try {
-        const raw = localStorage.getItem('mozbook_activity_bookings');
-        if (raw) {
-          const localBookings = JSON.parse(raw);
-          if (Array.isArray(localBookings)) {
-            localBookings.forEach((b: any) => {
+      await Promise.all(
+        chunkArray(activityIds, FIRESTORE_IN_QUERY_LIMIT).map(async (chunk) => {
+          try {
+            const bSnap = await getDocs(query(collection(db, 'activity_bookings'), where('activityId', 'in', chunk)));
+            bSnap.forEach((bDoc: any) => {
+              const b = bDoc.data();
               const actId = b.activityId;
-              if (actId && !bookingsByActivity.has(actId)) {
+              if (actId) {
                 const curr = bookingsByActivity.get(actId) || { total: 0, upcoming: 0 };
                 curr.total++;
                 if (b.date && b.date >= todayIso && b.status !== 'cancelled') {
@@ -760,13 +1003,13 @@ export const adminService = {
                 bookingsByActivity.set(actId, curr);
               }
             });
+          } catch {
+            // Leave activities visible if booking counts cannot be retrieved
           }
-        }
-      } catch {
-        // ignore
-      }
+        })
+      );
 
-      return items.map((item) => {
+      const mapped: AdminActivityTrip[] = items.map((item: any) => {
         const bStats = bookingsByActivity.get(item.id) || { total: 0, upcoming: 0 };
         const isHostVer = verifiedHosts.has(item.hostId);
 
@@ -821,53 +1064,122 @@ export const adminService = {
           upcomingBookings: bStats.upcoming,
         };
       });
+
+      const lastDoc = pageDocs[pageDocs.length - 1];
+      return {
+        items: mapped,
+        nextCursor: hasMore && lastDoc ? lastDoc.id : null,
+        hasMore,
+        pageSize,
+      };
     } catch (err) {
-      console.error('Failed to load activities & trips for admin:', err);
-      return [];
+      console.error('Failed to load activities & trips page for admin:', err);
+      return { items: [], nextCursor: null, hasMore: false, pageSize };
     }
   },
 
   /**
-   * Load unified bookings across accommodations ('bookings') and experiences ('activity_bookings').
-   * Authoritatively joins listing/activity metadata, host verification status, and customer details.
+   * Fetch all real host-created activities & trips across all statuses via bounded cursor pagination.
    */
-  async getAllBookings(): Promise<AdminUnifiedBooking[]> {
+  async getAllActivities(): Promise<AdminActivityTrip[]> {
+    const all: AdminActivityTrip[] = [];
+    let cursor: string | null = null;
+    for (let i = 0; i < MAX_FULL_LIST_PAGES; i++) {
+      const page = await this.getActivitiesPage({ pageSize: 100, cursor });
+      all.push(...page.items);
+      if (!page.hasMore || !page.nextCursor) break;
+      cursor = page.nextCursor;
+    }
+    return all;
+  },
+
+  /**
+   * Fetch a deterministic cursor-paginated page of unified bookings across
+   * accommodations ('bookings') and experiences ('activity_bookings').
+   * Hydrates only referenced listings, activities, users, verifications, and settlements
+   * for the records on the current page (eliminating 5 full-collection join scans).
+   */
+  async getBookingsPage(options?: AdminBookingsPaginationOptions): Promise<AdminBookingsPageResult> {
+    const pageSize = normalizePageSize(options?.pageSize);
+    const categoryFilter = options?.category || 'all';
+    const includeStays = options?.includeStays !== undefined
+      ? options.includeStays
+      : (categoryFilter === 'all' || categoryFilter === 'stay');
+    const includeActivities = options?.includeActivities !== undefined
+      ? options.includeActivities
+      : (categoryFilter === 'all' || categoryFilter === 'activity' || categoryFilter === 'trip' || categoryFilter === 'transport');
+
     try {
-      const [staySnap, actSnap, listingsSnap, actsSnap, usersSnap, verifsSnap, settlementsSnap] = await Promise.all([
-        getDocs(collection(db, 'bookings')).catch(() => ({ docs: [], forEach: () => {} })),
-        getDocs(collection(db, 'activity_bookings')).catch(() => ({ docs: [], forEach: () => {} })),
-        getDocs(collection(db, 'listings')).catch(() => ({ docs: [], forEach: () => {} })),
-        getDocs(collection(db, 'activities_trips')).catch(() => ({ docs: [], forEach: () => {} })),
-        getDocs(collection(db, 'users')).catch(() => ({ docs: [], forEach: () => {} })),
-        getDocs(collection(db, 'verifications')).catch(() => ({ docs: [], forEach: () => {} })),
-        getDocs(collection(db, 'booking_financial_settlements')).catch(() => ({ docs: [], forEach: () => {} }))
+      const buildPageQuery = (colName: string, cursor?: string | null) => {
+        const constraints: any[] = [orderBy(documentId())];
+        if (cursor) constraints.push(startAfter(cursor));
+        constraints.push(limit(pageSize + 1));
+        return query(collection(db, colName), ...constraints);
+      };
+
+      const emptySnap = { docs: [] as any[] };
+      const [staySnap, actSnap] = await Promise.all([
+        includeStays
+          ? getDocs(buildPageQuery('bookings', options?.stayCursor)).catch(() => emptySnap)
+          : Promise.resolve(emptySnap),
+        includeActivities
+          ? getDocs(buildPageQuery('activity_bookings', options?.activityCursor)).catch(() => emptySnap)
+          : Promise.resolve(emptySnap),
       ]);
 
-      // Maps for fast lookups
-      const settlementsMap = new Map<string, any>();
-      settlementsSnap.forEach((d: any) => settlementsMap.set(d.id, d.data()));
+      const rawStays = staySnap.docs || [];
+      const rawActs = actSnap.docs || [];
 
-      const listingsMap = new Map<string, any>();
-      listingsSnap.forEach((d: any) => listingsMap.set(d.id, { id: d.id, ...d.data() }));
+      const hasMoreStays = includeStays && rawStays.length > pageSize;
+      const hasMoreActivities = includeActivities && rawActs.length > pageSize;
+      const stayDocs = hasMoreStays ? rawStays.slice(0, pageSize) : rawStays;
+      const actDocs = hasMoreActivities ? rawActs.slice(0, pageSize) : rawActs;
 
-      const activitiesMap = new Map<string, any>();
-      actsSnap.forEach((d: any) => activitiesMap.set(d.id, { id: d.id, ...d.data() }));
+      const stayListingIds: string[] = [];
+      const actItemIds: string[] = [];
+      const userIdsToFetch: string[] = [];
+      const settlementIds: string[] = [];
 
-      const usersMap = new Map<string, any>();
-      usersSnap.forEach((d: any) => usersMap.set(d.id, { uid: d.id, ...d.data() }));
-
-      const verifiedHostsSet = new Set<string>();
-      verifsSnap.forEach((d: any) => {
-        const vData = d.data();
-        if (vData.status === 'verified' && vData.userId) {
-          verifiedHostsSet.add(vData.userId);
-        }
+      stayDocs.forEach((docSnap: any) => {
+        const d = docSnap.data();
+        if (d.listingId) stayListingIds.push(d.listingId);
+        if (d.hostId) userIdsToFetch.push(d.hostId);
+        if (d.userId) userIdsToFetch.push(d.userId);
+        settlementIds.push(docSnap.id);
       });
+
+      actDocs.forEach((docSnap: any) => {
+        const d = docSnap.data();
+        if (d.activityId) actItemIds.push(d.activityId);
+        if (d.hostId) userIdsToFetch.push(d.hostId);
+        if (d.userId) userIdsToFetch.push(d.userId);
+        settlementIds.push(docSnap.id);
+      });
+
+      const [listingsMap, activitiesMap, settlementsMap] = await Promise.all([
+        fetchDocsMapByIds('listings', stayListingIds),
+        fetchDocsMapByIds('activities_trips', actItemIds),
+        fetchDocsMapByIds('booking_financial_settlements', settlementIds),
+      ]);
+
+      listingsMap.forEach((l) => {
+        if (l.hostId) userIdsToFetch.push(l.hostId);
+      });
+      activitiesMap.forEach((a) => {
+        if (a.hostId) userIdsToFetch.push(a.hostId);
+      });
+
+      const usersMap = await fetchDocsMapByIds('users', userIdsToFetch);
+      const hostIdsToCheck = Array.from(new Set([
+        ...stayDocs.map((d: any) => d.data()?.hostId || listingsMap.get(d.data()?.listingId)?.hostId).filter(Boolean),
+        ...actDocs.map((d: any) => d.data()?.hostId || activitiesMap.get(d.data()?.activityId)?.hostId).filter(Boolean),
+      ]));
+      const verifiedHostsSet = await fetchVerifiedHostSet(hostIdsToCheck, usersMap);
 
       const unified: AdminUnifiedBooking[] = [];
 
       // 1. Process Stays (Property Reservations)
-      staySnap.forEach((docSnap: any) => {
+      stayDocs.forEach((docSnap: any) => {
         const data = docSnap.data();
         const id = docSnap.id;
         const listing = listingsMap.get(data.listingId);
@@ -876,7 +1188,6 @@ export const adminService = {
 
         const effectiveHostId = data.hostId || listing?.hostId || '';
         const isHostVerified = verifiedHostsSet.has(effectiveHostId) || listing?.isHostVerified || false;
-
         const bookingRef = data.bookingRef || `MB-STAY-${id.slice(0, 8).toUpperCase()}`;
 
         unified.push({
@@ -937,13 +1248,13 @@ export const adminService = {
           disputeStatus: data.disputeStatus,
           disputeReason: data.disputeReason,
 
-          createdAt: data.createdAt || (data.createdAt?.toDate ? data.createdAt.toDate().toISOString() : new Date().toISOString()),
+          createdAt: formatIsoTimestamp(data.createdAt),
           updatedAt: data.updatedAt || ''
         });
       });
 
-      // 2. Process Experiences (Activity & Trip Bookings)
-      actSnap.forEach((docSnap: any) => {
+      // 2. Process Experiences (Activity, Trip & Transport Bookings)
+      actDocs.forEach((docSnap: any) => {
         const data = docSnap.data();
         const id = docSnap.id;
         const act = activitiesMap.get(data.activityId);
@@ -955,7 +1266,6 @@ export const adminService = {
 
         const rawCat = data.activityType || act?.type || 'activity';
         const category: AdminBookingCategory = rawCat === 'trip' ? 'trip' : (rawCat === 'transport' ? 'transport' : 'activity');
-
         const bookingRef = data.bookingRef || `MB-EXP-${id.slice(0, 8).toUpperCase()}`;
 
         unified.push({
@@ -1020,23 +1330,80 @@ export const adminService = {
           rescheduledBy: data.rescheduledBy,
           rescheduleNotes: data.rescheduleNotes,
 
-          createdAt: data.createdAt || (data.createdAt?.toDate ? data.createdAt.toDate().toISOString() : new Date().toISOString()),
+          createdAt: formatIsoTimestamp(data.createdAt),
           updatedAt: data.updatedAt || ''
         });
       });
 
-      // Sort descending by creation date
+      // Sort descending by creation date within the fetched page
       unified.sort((a, b) => {
         const timeA = new Date(a.createdAt).getTime() || 0;
         const timeB = new Date(b.createdAt).getTime() || 0;
         return timeB - timeA;
       });
 
-      return unified;
+      const nextStayCursor = hasMoreStays && stayDocs.length > 0 ? stayDocs[stayDocs.length - 1].id : (options?.stayCursor ?? null);
+      const nextActivityCursor = hasMoreActivities && actDocs.length > 0 ? actDocs[actDocs.length - 1].id : (options?.activityCursor ?? null);
+      const hasMore = hasMoreStays || hasMoreActivities;
+
+      return {
+        items: unified,
+        nextCursor: hasMore ? JSON.stringify({ stayCursor: nextStayCursor, activityCursor: nextActivityCursor }) : null,
+        hasMore,
+        pageSize,
+        stayCursor: hasMoreStays ? stayDocs[stayDocs.length - 1].id : null,
+        activityCursor: hasMoreActivities ? actDocs[actDocs.length - 1].id : null,
+        hasMoreStays,
+        hasMoreActivities,
+      };
     } catch (err) {
-      console.error('Failed to load unified bookings for admin:', err);
-      return [];
+      console.error('Failed to load unified bookings page for admin:', err);
+      return {
+        items: [],
+        nextCursor: null,
+        hasMore: false,
+        pageSize,
+        stayCursor: null,
+        activityCursor: null,
+        hasMoreStays: false,
+        hasMoreActivities: false,
+      };
     }
+  },
+
+  /**
+   * Load unified bookings across accommodations ('bookings') and experiences ('activity_bookings')
+   * via bounded cursor pagination. Preserves existing return signature for callers.
+   */
+  async getAllBookings(): Promise<AdminUnifiedBooking[]> {
+    const all: AdminUnifiedBooking[] = [];
+    let stayCursor: string | null = null;
+    let activityCursor: string | null = null;
+    let includeStays = true;
+    let includeActivities = true;
+
+    for (let i = 0; i < MAX_FULL_LIST_PAGES; i++) {
+      const page = await this.getBookingsPage({
+        pageSize: 100,
+        stayCursor,
+        activityCursor,
+        includeStays,
+        includeActivities,
+      });
+      all.push(...page.items);
+      includeStays = page.hasMoreStays;
+      includeActivities = page.hasMoreActivities;
+      stayCursor = page.stayCursor;
+      activityCursor = page.activityCursor;
+      if (!page.hasMore) break;
+    }
+
+    all.sort((a, b) => {
+      const timeA = new Date(a.createdAt).getTime() || 0;
+      const timeB = new Date(b.createdAt).getTime() || 0;
+      return timeB - timeA;
+    });
+    return all;
   },
 
   /**
@@ -1074,6 +1441,8 @@ export const adminService = {
     if (!res.ok) {
       throw new Error(data?.error || `Failed to cancel booking (HTTP ${res.status})`);
     }
+
+    clearAdminServiceCache();
 
     return {
       success: true,
@@ -1120,6 +1489,8 @@ export const adminService = {
       throw new Error(data?.error || `Failed to reschedule booking (HTTP ${res.status})`);
     }
 
+    clearAdminServiceCache();
+
     return {
       success: true,
       message: data?.message || 'Booking rescheduled authoritatively.'
@@ -1128,17 +1499,32 @@ export const adminService = {
 
   /**
    * Retrieves authoritative financial overview and transaction ledger for admin console.
-   * Pulls from server endpoint /api/admin/financials/overview with full deduplication,
-   * falling back to authenticated Firestore collections.
+   * Pulls from server endpoint /api/admin/financials/overview (cached 60s server-side and client-side
+   * with single-flight deduplication), falling back to authenticated Firestore collections only when
+   * the backend endpoint is unavailable.
    */
-  async getFinancialSummary(): Promise<{ summary: AdminFinancialSummary; transactions: AdminFinancialTransaction[] }> {
+  async getFinancialSummary(options?: { forceRefresh?: boolean }): Promise<{ summary: AdminFinancialSummary; transactions: AdminFinancialTransaction[] }> {
+    const forceRefresh = Boolean(options?.forceRefresh);
+    const now = Date.now();
+
+    if (!forceRefresh && financialSummaryCache && now < financialSummaryCache.expiresAt) {
+      return financialSummaryCache.value;
+    }
+    if (!forceRefresh && inFlightFinancialSummary) {
+      return inFlightFinancialSummary;
+    }
+
+    const loadTask = (async (): Promise<{ summary: AdminFinancialSummary; transactions: AdminFinancialTransaction[] }> => {
     let idToken = '';
     if (auth.currentUser) {
       idToken = await auth.currentUser.getIdToken().catch(() => '');
     }
 
     try {
-      const res = await fetch('/api/admin/financials/overview', {
+      const url = forceRefresh
+        ? '/api/admin/financials/overview?refresh=true'
+        : '/api/admin/financials/overview';
+      const res = await fetch(url, {
         headers: {
           'Content-Type': 'application/json',
           ...(idToken ? { 'Authorization': `Bearer ${idToken}` } : {}),
@@ -1150,17 +1536,21 @@ export const adminService = {
       if (res.ok) {
         const data = await res.json();
         if (data && data.success && data.summary) {
-          return {
+          const result = {
             summary: data.summary,
             transactions: data.transactions || []
           };
+          if (data.summary?.reconciliation?.isDataAvailable !== false) {
+            financialSummaryCache = { value: result, expiresAt: Date.now() + ADMIN_CACHE_TTL_MS };
+          }
+          return result;
         }
       }
     } catch (e) {
       console.warn('API /api/admin/financials/overview unavailable, running client fallback:', e);
     }
 
-    // Direct Firestore fallback for client hydration or offline dev
+    // Intentionally retained offline/dev fallback when /api/admin/financials/overview is unreachable
     try {
       const [
         bookingsSnap,
@@ -1443,7 +1833,7 @@ export const adminService = {
         return timeB - timeA;
       });
 
-      return {
+      const fallbackResult = {
         summary: {
           pipeline: {
             totalBookingValue,
@@ -1499,13 +1889,15 @@ export const adminService = {
             unpaidBookingsValue,
             unpaidBookingsCount,
             duplicateTransactionsDetected,
-            currency: 'MZN',
+            currency: 'MZN' as const,
             lastReconciledAt: new Date().toISOString(),
             isDataAvailable: true,
           }
         },
         transactions
       };
+      financialSummaryCache = { value: fallbackResult, expiresAt: Date.now() + ADMIN_CACHE_TTL_MS };
+      return fallbackResult;
     } catch (err) {
       console.error('Failed to load financial records from Firestore:', err);
       return {
@@ -1519,6 +1911,16 @@ export const adminService = {
         },
         transactions: []
       };
+    }
+    })();
+
+    inFlightFinancialSummary = loadTask;
+    try {
+      return await loadTask;
+    } finally {
+      if (inFlightFinancialSummary === loadTask) {
+        inFlightFinancialSummary = null;
+      }
     }
   }
 };

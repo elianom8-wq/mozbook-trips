@@ -56,8 +56,9 @@ describe('Admin Dashboard Stage 2: Unified Booking Management Verification', () 
   it('verifies adminService contains authoritative getAllBookings and operational action methods', () => {
     const serviceContent = fs.readFileSync(adminServicePath, 'utf-8');
     expect(serviceContent).toContain('async getAllBookings(): Promise<AdminUnifiedBooking[]>');
-    expect(serviceContent).toContain("getDocs(collection(db, 'bookings'))");
-    expect(serviceContent).toContain("getDocs(collection(db, 'activity_bookings'))");
+    expect(serviceContent).toContain('async getBookingsPage(');
+    expect(serviceContent).toContain("buildPageQuery('bookings'");
+    expect(serviceContent).toContain("buildPageQuery('activity_bookings'");
     expect(serviceContent).toContain('async cancelBooking(params:');
     expect(serviceContent).toContain('async rescheduleBooking(params:');
     expect(serviceContent).toContain('/api/partner/bookings/cancel');

@@ -6,12 +6,15 @@ import {
   signInWithRedirect,
   getRedirectResult,
   GoogleAuthProvider, 
-  signOut,
-  IdTokenResult
+  signOut
 } from 'firebase/auth';
-import { doc, getDoc, setDoc, updateDoc, serverTimestamp } from 'firebase/firestore';
-import { auth, db } from '../firebase';
+import { auth } from '../firebase';
 import { adminService } from '../services/adminService';
+import {
+  extractSafeErrorCode,
+  resolveAuthoritativeAdminStatus,
+  syncUserProfileResilient,
+} from '../services/userProfileSync';
 import { 
   evaluateSessionTransition,
   commitActiveSessionUid,
@@ -81,63 +84,37 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setAuthError(null);
   };
 
-  // Helper to verify ID token claims and email authorization
-  const evaluateAdminStatus = async (currentUser: User) => {
-    let customClaimRoleAdmin = false;
-    let claimsObj: Record<string, any> = {};
+  // Helper to verify ID token claims, master email, and backend authorization
+  const evaluateAdminStatus = async (
+    currentUser: User,
+    options: { forceTokenRefresh?: boolean } = {}
+  ) => {
+    const status = await resolveAuthoritativeAdminStatus(currentUser, {
+      forceTokenRefresh: options.forceTokenRefresh ?? true,
+    });
 
-    try {
-      // Force refresh of ID token to fetch latest custom claims if assigned
-      const tokenResult: IdTokenResult = await currentUser.getIdTokenResult(true);
-      claimsObj = tokenResult.claims;
-      if (tokenResult.claims && tokenResult.claims.role === 'admin') {
-        customClaimRoleAdmin = true;
-      }
-    } catch (e) {
-      console.warn('Could not inspect token claims:', e);
-    }
+    setIsAdmin(status.authorized);
+    setIsMaster(status.isMaster);
+    setAdminPermissions(status.permissions);
+    setHasCustomClaim(status.customClaimRoleAdmin);
+    setTokenClaims(status.claims);
 
-    const emailIsMaster = currentUser.email?.toLowerCase() === MASTER_ADMIN_EMAIL.toLowerCase();
-
-    // Query server-authoritative endpoint /api/admin/me
-    let serverIsAdmin = false;
-    let serverIsMaster = false;
-    let serverPerms: AdminPermission[] = [];
-
-    try {
-      const idToken = await currentUser.getIdToken();
-      const resp = await fetch('/api/admin/me', {
-        headers: { 'Authorization': `Bearer ${idToken}` }
-      });
-      if (resp.ok) {
-        const data = await resp.json();
-        if (data.success && data.admin) {
-          serverIsAdmin = true;
-          serverIsMaster = Boolean(data.admin.isMaster);
-          serverPerms = Array.isArray(data.admin.permissions) ? data.admin.permissions : [];
-        }
-      }
-    } catch (err) {
-      console.warn('Could not query /api/admin/me:', err);
-    }
-
-    const authorized = serverIsAdmin || emailIsMaster || customClaimRoleAdmin;
-    const finalIsMaster = serverIsMaster || emailIsMaster;
-    const finalPerms = serverPerms.length > 0 
-      ? serverPerms 
-      : (finalIsMaster ? (Object.values(ADMIN_PERMISSIONS) as AdminPermission[]) : []);
-
-    setIsAdmin(authorized);
-    setIsMaster(finalIsMaster);
-    setAdminPermissions(finalPerms);
-    setHasCustomClaim(customClaimRoleAdmin);
-    setTokenClaims(claimsObj);
-
-    return { authorized, customClaimRoleAdmin, isMaster: finalIsMaster, permissions: finalPerms };
+    return {
+      authorized: status.authorized,
+      customClaimRoleAdmin: status.customClaimRoleAdmin,
+      isMaster: status.isMaster,
+      permissions: status.permissions,
+    };
   };
 
   useEffect(() => {
+    let isMounted = true;
+    let activeAuthSeq = 0;
+
     const unsubscribe = onAuthStateChanged(auth, async (currentUser) => {
+      const seq = ++activeAuthSeq;
+      const isStale = () => !isMounted || seq !== activeAuthSeq;
+
       // CRITICAL: Immediately clear previous authorization state and set loading
       // so no intermediate render can ever inherit previous user's admin privileges
       setLoading(true);
@@ -171,50 +148,48 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
 
       if (currentUser) {
+        let authorized = false;
         try {
-          const { authorized } = await evaluateAdminStatus(currentUser);
-
-          // Fetch or sync user profile in Firestore
-          const userDoc = await getDoc(doc(db, 'users', currentUser.uid));
-          if (userDoc.exists()) {
-            const data = userDoc.data();
-            // Strict role guard: only verified admin accounts can hold role === 'admin'
-            if (!authorized && data.role === 'admin') {
-              // Strip forged admin role from unauthorized client
-              await updateDoc(doc(db, 'users', currentUser.uid), { role: 'guest' });
-              data.role = 'guest';
-            } else if (authorized && data.role !== 'admin') {
-              // Elevate verified admin account
-              await updateDoc(doc(db, 'users', currentUser.uid), { role: 'admin' });
-              data.role = 'admin';
-            }
-            setProfile(data);
-          } else {
-            const newProfile = {
-              uid: currentUser.uid,
-              email: currentUser.email,
-              displayName: currentUser.displayName || (authorized ? 'MozBook Administrator' : 'Guest'),
-              photoURL: currentUser.photoURL || null,
-              role: authorized ? 'admin' : 'guest',
-              createdAt: serverTimestamp(),
-            };
-            await setDoc(doc(db, 'users', currentUser.uid), newProfile);
-            setProfile(newProfile);
-          }
-
-          // Non-admin account: flush any leftover admin audit cache
-          if (!authorized) {
-            try {
-              localStorage.removeItem('mozbook_admin_audit_logs_cache');
-            } catch {
-              // ignore
-            }
-          }
-        } catch (error) {
-          console.error("Error fetching or syncing user profile:", error);
+          const adminStatus = await evaluateAdminStatus(currentUser, {
+            forceTokenRefresh: transition.type !== 'same_session',
+          });
+          if (isStale()) return;
+          authorized = adminStatus.authorized;
+        } catch (adminErr) {
+          if (isStale()) return;
+          console.warn(
+            `[Auth] Could not evaluate admin authorization (${extractSafeErrorCode(adminErr)}).`
+          );
+          authorized = false;
           setIsAdmin(false);
           setIsMaster(false);
           setAdminPermissions([]);
+        }
+
+        // Fetch or sync user profile in Firestore with graceful quota/offline fallback.
+        // Never resets already-verified admin claims when Firestore profile read fails.
+        const syncResult = await syncUserProfileResilient(
+          {
+            uid: currentUser.uid,
+            email: currentUser.email,
+            displayName: currentUser.displayName,
+            photoURL: currentUser.photoURL,
+          },
+          {
+            authorizedAdmin: authorized,
+            preferSessionCache: transition.type === 'same_session',
+          }
+        );
+        if (isStale()) return;
+        setProfile(syncResult.profile);
+
+        // Non-admin account: flush any leftover admin audit cache
+        if (!authorized) {
+          try {
+            localStorage.removeItem('mozbook_admin_audit_logs_cache');
+          } catch {
+            // ignore
+          }
         }
       } else {
         setProfile(null);
@@ -229,13 +204,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           // ignore
         }
       }
-      setLoading(false);
+      if (!isStale()) {
+        setLoading(false);
+      }
     });
 
     // Process redirect sign-in result if returning from a redirect authentication flow
     getRedirectResult(auth)
       .then(async (credential) => {
-        if (credential?.user) {
+        if (credential?.user && isMounted) {
           purgeAllUserSessionData();
           commitActiveSessionUid(credential.user.uid);
           setFreshAuthNavigationPending();
@@ -243,14 +220,49 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         }
       })
       .catch((redirectErr: any) => {
-        console.warn('Redirect sign-in inspection:', redirectErr);
-        if (redirectErr?.code) {
+        console.warn(
+          `[Auth] Redirect sign-in inspection (${extractSafeErrorCode(redirectErr)}).`
+        );
+        if (redirectErr?.code && isMounted) {
           setAuthError(redirectErr.message || 'Redirect authentication failed');
         }
       });
 
-    return () => unsubscribe();
+    return () => {
+      isMounted = false;
+      unsubscribe();
+    };
   }, []);
+
+  // Retry profile sync once when connectivity restores if the current session is on fallback
+  useEffect(() => {
+    if (!user || !profile?.isFallback || typeof window === 'undefined') return;
+    let active = true;
+    const handleOnlineRecovery = async () => {
+      const currentUser = auth.currentUser;
+      if (!active || !currentUser || currentUser.uid !== user.uid) return;
+      const retryResult = await syncUserProfileResilient(
+        {
+          uid: currentUser.uid,
+          email: currentUser.email,
+          displayName: currentUser.displayName,
+          photoURL: currentUser.photoURL,
+        },
+        {
+          authorizedAdmin: isAdmin,
+          preferSessionCache: false,
+        }
+      );
+      if (active && !retryResult.usedFallback) {
+        setProfile(retryResult.profile);
+      }
+    };
+    window.addEventListener('online', handleOnlineRecovery);
+    return () => {
+      active = false;
+      window.removeEventListener('online', handleOnlineRecovery);
+    };
+  }, [user?.uid, profile?.isFallback, isAdmin]);
 
   const loginWithRedirect = async () => {
     const provider = new GoogleAuthProvider();
@@ -362,8 +374,24 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const refreshAdminClaims = async (): Promise<boolean> => {
-    if (!auth.currentUser) return false;
-    const { authorized } = await evaluateAdminStatus(auth.currentUser);
+    const currentUser = auth.currentUser;
+    if (!currentUser) return false;
+    const { authorized } = await evaluateAdminStatus(currentUser, { forceTokenRefresh: true });
+    if (profile?.isFallback) {
+      const retryResult = await syncUserProfileResilient(
+        {
+          uid: currentUser.uid,
+          email: currentUser.email,
+          displayName: currentUser.displayName,
+          photoURL: currentUser.photoURL,
+        },
+        {
+          authorizedAdmin: authorized,
+          preferSessionCache: false,
+        }
+      );
+      setProfile(retryResult.profile);
+    }
     return authorized;
   };
 

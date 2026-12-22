@@ -17,20 +17,23 @@ export default function Navbar() {
   const [unreadCount, setUnreadCount] = useState<number>(0);
   const menuRef = useRef<HTMLDivElement>(null);
 
+  const userId = user?.uid;
+  const userDisplayName = user?.displayName || 'MozBook User';
+
   useEffect(() => {
-    if (!user) {
+    if (!userId) {
       setUnreadCount(0);
       return;
     }
     const unsubscribe = subscribeToUnreadCount(
-      user.uid,
-      user.displayName || 'MozBook User',
+      userId,
+      userDisplayName,
       (count) => {
         setUnreadCount(count);
       }
     );
     return () => unsubscribe();
-  }, [user]);
+  }, [userId, userDisplayName]);
 
   // Click-outside and keyboard escape dismiss
   useEffect(() => {

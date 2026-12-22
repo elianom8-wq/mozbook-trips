@@ -49,6 +49,9 @@ export default function AdminActivities() {
   const [activities, setActivities] = useState<AdminActivityTrip[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [hasMore, setHasMore] = useState(false);
 
   // Search & Filter state
   const [searchQuery, setSearchQuery] = useState('');
@@ -80,15 +83,39 @@ export default function AdminActivities() {
     if (hParam !== null) setActiveHostFilter(hParam);
   }, [searchParams]);
 
-  const loadActivities = async () => {
+  const loadActivities = async (forceRefresh = false) => {
     try {
-      const data = await adminService.getAllActivities();
-      setActivities(data);
+      if (forceRefresh) {
+        adminService.clearCache();
+      }
+      const page = await adminService.getActivitiesPage({ pageSize: 50, forceRefresh });
+      setActivities(page.items);
+      setNextCursor(page.nextCursor);
+      setHasMore(page.hasMore);
     } catch (err) {
       console.error('Error loading activities & trips:', err);
     } finally {
       setLoading(false);
       setRefreshing(false);
+    }
+  };
+
+  const handleLoadMoreActivities = async () => {
+    if (!hasMore || !nextCursor || loadingMore) return;
+    setLoadingMore(true);
+    try {
+      const page = await adminService.getActivitiesPage({ pageSize: 50, cursor: nextCursor });
+      setActivities((prev) => {
+        const seen = new Set(prev.map((a) => a.id));
+        const additions = page.items.filter((item) => !seen.has(item.id));
+        return [...prev, ...additions];
+      });
+      setNextCursor(page.nextCursor);
+      setHasMore(page.hasMore);
+    } catch (err) {
+      console.error('Error loading more activities & trips:', err);
+    } finally {
+      setLoadingMore(false);
     }
   };
 
@@ -98,7 +125,7 @@ export default function AdminActivities() {
 
   const handleRefresh = async () => {
     setRefreshing(true);
-    await loadActivities();
+    await loadActivities(true);
   };
 
   const handleSelectTypeFilter = (t: string) => {
@@ -857,13 +884,25 @@ export default function AdminActivities() {
           )}
 
           {/* Table Footer info */}
-          <div className="p-4 border-t border-slate-800/80 bg-slate-900/30 flex flex-col sm:flex-row items-center justify-between text-[11px] text-slate-500 font-mono gap-2">
+          <div className="p-4 border-t border-slate-800/80 bg-slate-900/30 flex flex-col sm:flex-row items-center justify-between text-[11px] text-slate-500 font-mono gap-3">
             <span>
-              Showing {filteredActivities.length} of {activities.length} experiences
+              Showing {filteredActivities.length} of {activities.length} loaded experiences{hasMore ? ' (more available)' : ''}
             </span>
-            <span className="text-slate-600">
-              Operational directory synthesized from host-created activities, excursions, and booking reservations.
-            </span>
+            <div className="flex items-center gap-3">
+              {hasMore && (
+                <button
+                  type="button"
+                  onClick={handleLoadMoreActivities}
+                  disabled={loadingMore}
+                  className="px-3.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-emerald-400 border border-slate-700 font-bold transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  {loadingMore ? 'Loading...' : 'Load More Experiences'}
+                </button>
+              )}
+              <span className="text-slate-600 hidden md:inline">
+                All statuses included via cursor pagination.
+              </span>
+            </div>
           </div>
         </div>
 

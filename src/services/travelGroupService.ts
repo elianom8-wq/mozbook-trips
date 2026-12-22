@@ -7,7 +7,9 @@ import {
   updateDoc, 
   deleteDoc,
   query, 
-  where 
+  where,
+  documentId,
+  limit
 } from 'firebase/firestore';
 import { db } from '../firebase';
 import { 
@@ -64,6 +66,39 @@ function saveStoredCache<T>(key: string, data: T[]): void {
   } catch (e) {
     console.warn(`Could not save cache to ${key}:`, e);
   }
+}
+
+const TRAVEL_GROUP_CACHE_TTL_MS = 60_000;
+const FIRESTORE_IN_QUERY_LIMIT = 30;
+const PENDING_INVITATIONS_LIMIT = 50;
+
+const groupCache = new Map<string, { value: TravelGroup | null; expiresAt: number }>();
+const inFlightGroup = new Map<string, Promise<TravelGroup | null>>();
+const groupMembersCache = new Map<string, { value: GroupMember[]; expiresAt: number }>();
+const inFlightGroupMembers = new Map<string, Promise<GroupMember[]>>();
+const inFlightUserGroups = new Map<string, Promise<TravelGroup[]>>();
+
+function chunkArray<T>(items: T[], size: number): T[][] {
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+}
+
+function invalidateTravelGroupMemoryCache(groupId?: string): void {
+  if (groupId) {
+    groupCache.delete(groupId);
+    inFlightGroup.delete(groupId);
+    groupMembersCache.delete(groupId);
+    inFlightGroupMembers.delete(groupId);
+    return;
+  }
+  groupCache.clear();
+  inFlightGroup.clear();
+  groupMembersCache.clear();
+  inFlightGroupMembers.clear();
+  inFlightUserGroups.clear();
 }
 
 export const travelGroupService = {
@@ -136,35 +171,66 @@ export const travelGroupService = {
       console.warn('Firestore sync failed for createTravelGroup, using local cache:', err);
     }
 
+    invalidateTravelGroupMemoryCache(groupId);
     return group;
   },
 
-  // 2. Get a single group
-  async getTravelGroup(groupId: string): Promise<TravelGroup | null> {
-    // Try Firestore
-    try {
-      const snap = await getDoc(doc(db, 'travel_groups', groupId));
-      if (snap.exists()) {
-        const data = snap.data() as TravelGroup;
-        return {
-          ...data,
-          status: calculateGroupStatus(data.startDate, data.endDate)
-        };
+  // 2. Get a single group (60s TTL cache + single-flight deduplication)
+  async getTravelGroup(groupId: string, options?: { forceRefresh?: boolean }): Promise<TravelGroup | null> {
+    if (!groupId) return null;
+    const now = Date.now();
+    if (!options?.forceRefresh) {
+      const cached = groupCache.get(groupId);
+      if (cached && now < cached.expiresAt) {
+        return cached.value
+          ? { ...cached.value, status: calculateGroupStatus(cached.value.startDate, cached.value.endDate) }
+          : null;
       }
-    } catch (err) {
-      console.warn('Firestore fetch failed for getTravelGroup:', err);
+      const existingFlight = inFlightGroup.get(groupId);
+      if (existingFlight) {
+        return existingFlight;
+      }
     }
 
-    // Fallback to cache
-    const groups = getStoredCache<TravelGroup>(STORAGE_GROUPS_KEY, []);
-    const found = groups.find(g => g.id === groupId);
-    if (found) {
-      return {
-        ...found,
-        status: calculateGroupStatus(found.startDate, found.endDate)
-      };
+    const loadTask = (async (): Promise<TravelGroup | null> => {
+      // Try Firestore
+      try {
+        const snap = await getDoc(doc(db, 'travel_groups', groupId));
+        if (snap.exists()) {
+          const data = snap.data() as TravelGroup;
+          const hydrated: TravelGroup = {
+            ...data,
+            id: data.id || snap.id,
+            status: calculateGroupStatus(data.startDate, data.endDate),
+          };
+          groupCache.set(groupId, { value: hydrated, expiresAt: Date.now() + TRAVEL_GROUP_CACHE_TTL_MS });
+          return hydrated;
+        }
+        groupCache.set(groupId, { value: null, expiresAt: Date.now() + TRAVEL_GROUP_CACHE_TTL_MS });
+      } catch (err) {
+        console.warn('Firestore fetch failed for getTravelGroup:', err);
+      }
+
+      // Fallback to cache
+      const groups = getStoredCache<TravelGroup>(STORAGE_GROUPS_KEY, []);
+      const found = groups.find(g => g.id === groupId);
+      if (found) {
+        return {
+          ...found,
+          status: calculateGroupStatus(found.startDate, found.endDate)
+        };
+      }
+      return null;
+    })();
+
+    inFlightGroup.set(groupId, loadTask);
+    try {
+      return await loadTask;
+    } finally {
+      if (inFlightGroup.get(groupId) === loadTask) {
+        inFlightGroup.delete(groupId);
+      }
     }
-    return null;
   },
 
   // 3. Update Travel Group (Owner only)
@@ -235,82 +301,222 @@ export const travelGroupService = {
       console.warn('Firestore update failed for updateTravelGroup:', err);
     }
 
+    invalidateTravelGroupMemoryCache(groupId);
     return updated;
   },
 
-  // 4. Get all groups for a user
+  // 4. Get all groups for a user (batched retrieval to avoid N+1 group/member loops)
   async getUserGroups(userId: string, userEmail?: string | null): Promise<TravelGroup[]> {
-    const userEmailLower = userEmail?.toLowerCase() || '';
-
-    // First retrieve memberships from cache/Firestore
-    let userGroupIds = new Set<string>();
-
-    try {
-      const q = query(
-        collection(db, 'group_members'), 
-        where('userId', '==', userId),
-        where('status', 'in', ['active', 'invited'])
-      );
-      const snap = await getDocs(q);
-      snap.forEach(d => userGroupIds.add(d.data().groupId));
-    } catch (err) {
-      console.warn('Firestore query failed for group_members:', err);
+    if (!userId) return [];
+    const flightKey = `${userId}:${(userEmail || '').toLowerCase()}`;
+    const existingFlight = inFlightUserGroups.get(flightKey);
+    if (existingFlight) {
+      return existingFlight;
     }
 
-    // Also scan local cache for memberships
-    const cachedMembers = getStoredCache<GroupMember>(STORAGE_MEMBERS_KEY, []);
-    cachedMembers.forEach(m => {
-      if ((m.userId === userId || (userEmailLower && m.email.toLowerCase() === userEmailLower)) && 
-          (m.status === 'active' || m.status === 'invited')) {
-        userGroupIds.add(m.groupId);
+    const loadTask = (async (): Promise<TravelGroup[]> => {
+      const userEmailLower = userEmail?.toLowerCase() || '';
+
+      // First retrieve memberships from cache/Firestore (single query)
+      const userGroupIds = new Set<string>();
+
+      try {
+        const q = query(
+          collection(db, 'group_members'),
+          where('userId', '==', userId),
+          where('status', 'in', ['active', 'invited'])
+        );
+        const snap = await getDocs(q);
+        snap.forEach(d => {
+          const gid = d.data().groupId;
+          if (gid) userGroupIds.add(gid);
+        });
+      } catch (err) {
+        console.warn('Firestore query failed for group_members:', err);
       }
-    });
 
-    // Also add groups owned directly
-    const cachedGroups = getStoredCache<TravelGroup>(STORAGE_GROUPS_KEY, []);
-    cachedGroups.forEach(g => {
-      if (g.ownerId === userId || (userEmailLower && g.ownerEmail?.toLowerCase() === userEmailLower)) {
-        userGroupIds.add(g.id);
+      // Also scan local cache for memberships
+      const cachedMembers = getStoredCache<GroupMember>(STORAGE_MEMBERS_KEY, []);
+      cachedMembers.forEach(m => {
+        if ((m.userId === userId || (userEmailLower && m.email.toLowerCase() === userEmailLower)) &&
+            (m.status === 'active' || m.status === 'invited')) {
+          userGroupIds.add(m.groupId);
+        }
+      });
+
+      // Also add groups owned directly
+      const cachedGroups = getStoredCache<TravelGroup>(STORAGE_GROUPS_KEY, []);
+      cachedGroups.forEach(g => {
+        if (g.ownerId === userId || (userEmailLower && g.ownerEmail?.toLowerCase() === userEmailLower)) {
+          userGroupIds.add(g.id);
+        }
+      });
+
+      // Filter out any legacy demo IDs if previously persisted
+      userGroupIds.delete(REMOVED_DEMO_GROUP_ID);
+
+      const groupIds = Array.from(userGroupIds);
+      if (groupIds.length === 0) return [];
+
+      const now = Date.now();
+      const groupMap = new Map<string, TravelGroup>();
+      const missingGroupIds: string[] = [];
+
+      groupIds.forEach((gid) => {
+        const cached = groupCache.get(gid);
+        if (cached && now < cached.expiresAt) {
+          if (cached.value) {
+            groupMap.set(gid, {
+              ...cached.value,
+              status: calculateGroupStatus(cached.value.startDate, cached.value.endDate),
+            });
+          }
+        } else {
+          missingGroupIds.push(gid);
+        }
+      });
+
+      // Batch-fetch missing travel_groups via chunked documentId() in queries
+      for (const chunk of chunkArray(missingGroupIds, FIRESTORE_IN_QUERY_LIMIT)) {
+        try {
+          const q = query(collection(db, 'travel_groups'), where(documentId(), 'in', chunk));
+          const snap = await getDocs(q);
+          snap.forEach((docSnap) => {
+            const data = docSnap.data() as TravelGroup;
+            const hydrated: TravelGroup = {
+              ...data,
+              id: data.id || docSnap.id,
+              status: calculateGroupStatus(data.startDate, data.endDate),
+            };
+            groupMap.set(hydrated.id, hydrated);
+            groupCache.set(hydrated.id, { value: hydrated, expiresAt: Date.now() + TRAVEL_GROUP_CACHE_TTL_MS });
+          });
+        } catch (err) {
+          console.warn('Batched Firestore fetch failed for travel_groups:', err);
+        }
       }
-    });
 
-    // Filter out any legacy demo IDs if previously persisted
-    userGroupIds.delete(REMOVED_DEMO_GROUP_ID);
+      // Fallback to localStorage cache for any groups not returned by Firestore
+      missingGroupIds.forEach((gid) => {
+        if (groupMap.has(gid)) return;
+        const found = cachedGroups.find(g => g.id === gid);
+        if (found) {
+          groupMap.set(gid, {
+            ...found,
+            status: calculateGroupStatus(found.startDate, found.endDate),
+          });
+        }
+      });
 
-    const resultGroups: TravelGroup[] = [];
-    for (const gid of Array.from(userGroupIds)) {
-      const g = await this.getTravelGroup(gid);
-      if (g) {
-        // Calculate active members count
-        const members = await this.getGroupMembers(gid);
+      // Batch-fetch members for all discovered groups via chunked groupId in queries
+      const membersByGroup = new Map<string, GroupMember[]>();
+      const missingMemberGroupIds: string[] = [];
+
+      Array.from(groupMap.keys()).forEach((gid) => {
+        const cached = groupMembersCache.get(gid);
+        if (cached && Date.now() < cached.expiresAt) {
+          membersByGroup.set(gid, cached.value);
+        } else {
+          missingMemberGroupIds.push(gid);
+        }
+      });
+
+      for (const chunk of chunkArray(missingMemberGroupIds, FIRESTORE_IN_QUERY_LIMIT)) {
+        try {
+          const q = query(collection(db, 'group_members'), where('groupId', 'in', chunk));
+          const snap = await getDocs(q);
+          const chunkBuckets = new Map<string, GroupMember[]>();
+          chunk.forEach((gid) => chunkBuckets.set(gid, []));
+          snap.forEach((d) => {
+            const member = d.data() as GroupMember;
+            if (member?.groupId) {
+              const bucket = chunkBuckets.get(member.groupId) || [];
+              bucket.push(member);
+              chunkBuckets.set(member.groupId, bucket);
+            }
+          });
+          chunkBuckets.forEach((list, gid) => {
+            if (list.length > 0) {
+              membersByGroup.set(gid, list);
+              groupMembersCache.set(gid, { value: list, expiresAt: Date.now() + TRAVEL_GROUP_CACHE_TTL_MS });
+            } else {
+              const localList = cachedMembers.filter(m => m.groupId === gid);
+              membersByGroup.set(gid, localList);
+            }
+          });
+        } catch (err) {
+          console.warn('Batched Firestore fetch failed for group_members:', err);
+          chunk.forEach((gid) => {
+            membersByGroup.set(gid, cachedMembers.filter(m => m.groupId === gid));
+          });
+        }
+      }
+
+      const resultGroups: TravelGroup[] = [];
+      groupMap.forEach((g, gid) => {
+        const members = membersByGroup.get(gid) || [];
         const activeCount = members.filter(m => m.status === 'active').length;
         resultGroups.push({
           ...g,
-          membersCount: activeCount > 0 ? activeCount : (g.membersCount || 1)
+          membersCount: activeCount > 0 ? activeCount : (g.membersCount || 1),
         });
+      });
+
+      // Sort by startDate ascending
+      return resultGroups.sort((a, b) => a.startDate.localeCompare(b.startDate));
+    })();
+
+    inFlightUserGroups.set(flightKey, loadTask);
+    try {
+      return await loadTask;
+    } finally {
+      if (inFlightUserGroups.get(flightKey) === loadTask) {
+        inFlightUserGroups.delete(flightKey);
       }
     }
-
-    // Sort by startDate ascending
-    return resultGroups.sort((a, b) => a.startDate.localeCompare(b.startDate));
   },
 
-  // 5. Get members of a group
-  async getGroupMembers(groupId: string): Promise<GroupMember[]> {
-    try {
-      const q = query(collection(db, 'group_members'), where('groupId', '==', groupId));
-      const snap = await getDocs(q);
-      if (!snap.empty) {
-        const firestoreMembers: GroupMember[] = [];
-        snap.forEach(d => firestoreMembers.push(d.data() as GroupMember));
-        return firestoreMembers;
+  // 5. Get members of a group (60s TTL cache + single-flight deduplication)
+  async getGroupMembers(groupId: string, options?: { forceRefresh?: boolean }): Promise<GroupMember[]> {
+    if (!groupId) return [];
+    const now = Date.now();
+    if (!options?.forceRefresh) {
+      const cached = groupMembersCache.get(groupId);
+      if (cached && now < cached.expiresAt) {
+        return cached.value;
       }
-    } catch (err) {
-      console.warn('Firestore fetch failed for getGroupMembers:', err);
+      const existingFlight = inFlightGroupMembers.get(groupId);
+      if (existingFlight) {
+        return existingFlight;
+      }
     }
 
-    const cachedMembers = getStoredCache<GroupMember>(STORAGE_MEMBERS_KEY, []);
-    return cachedMembers.filter(m => m.groupId === groupId);
+    const loadTask = (async (): Promise<GroupMember[]> => {
+      try {
+        const q = query(collection(db, 'group_members'), where('groupId', '==', groupId));
+        const snap = await getDocs(q);
+        if (!snap.empty) {
+          const firestoreMembers: GroupMember[] = [];
+          snap.forEach(d => firestoreMembers.push(d.data() as GroupMember));
+          groupMembersCache.set(groupId, { value: firestoreMembers, expiresAt: Date.now() + TRAVEL_GROUP_CACHE_TTL_MS });
+          return firestoreMembers;
+        }
+      } catch (err) {
+        console.warn('Firestore fetch failed for getGroupMembers:', err);
+      }
+
+      const cachedMembers = getStoredCache<GroupMember>(STORAGE_MEMBERS_KEY, []);
+      return cachedMembers.filter(m => m.groupId === groupId);
+    })();
+
+    inFlightGroupMembers.set(groupId, loadTask);
+    try {
+      return await loadTask;
+    } finally {
+      if (inFlightGroupMembers.get(groupId) === loadTask) {
+        inFlightGroupMembers.delete(groupId);
+      }
+    }
   },
 
   // 6. Invite Member to group
@@ -394,20 +600,32 @@ export const travelGroupService = {
       console.warn('Firestore sync failed for inviteMember:', err);
     }
 
+    invalidateTravelGroupMemoryCache(groupId);
     return invitation;
   },
 
-  // 7. Get Pending Invitations for a user
+  // 7. Get Pending Invitations strictly scoped to the authenticated recipient
   async getUserPendingInvitations(userId: string, userEmail?: string | null): Promise<GroupInvitation[]> {
-    const userEmailLower = userEmail?.toLowerCase() || '';
+    const trimmedUid = (userId || '').trim();
+    const trimmedEmail = (userEmail || '').trim();
+    const userEmailLower = trimmedEmail.toLowerCase();
+    const recipientIdentifiers = Array.from(
+      new Set([trimmedEmail, userEmailLower, trimmedUid, trimmedUid.toLowerCase()].filter(Boolean))
+    ).slice(0, FIRESTORE_IN_QUERY_LIMIT);
 
-    let invitations: GroupInvitation[] = [];
+    if (recipientIdentifiers.length === 0) {
+      return [];
+    }
 
-    // Query Firestore
+    const invitations: GroupInvitation[] = [];
+
+    // Query Firestore strictly for pending invitations addressed to this recipient
     try {
       const q = query(
         collection(db, 'group_invitations'),
-        where('status', '==', 'pending')
+        where('status', '==', 'pending'),
+        where('inviteeIdentifier', 'in', recipientIdentifiers),
+        limit(PENDING_INVITATIONS_LIMIT)
       );
       const snap = await getDocs(q);
       snap.forEach(d => invitations.push(d.data() as GroupInvitation));
@@ -415,7 +633,7 @@ export const travelGroupService = {
       console.warn('Firestore fetch failed for pending invitations:', err);
     }
 
-    // Merge cache
+    // Merge local cache
     const cached = getStoredCache<GroupInvitation>(STORAGE_INVITATIONS_KEY, []);
     cached.forEach(ci => {
       if (!invitations.some(i => i.id === ci.id)) {
@@ -423,11 +641,11 @@ export const travelGroupService = {
       }
     });
 
-    // Filter to invitations matching user email or identifier
+    // Defense-in-depth recipient verification
     return invitations.filter(inv => {
       if (inv.status !== 'pending') return false;
-      const target = inv.inviteeIdentifier.toLowerCase();
-      return target === userEmailLower || target === userId.toLowerCase();
+      const target = (inv.inviteeIdentifier || '').toLowerCase();
+      return (userEmailLower && target === userEmailLower) || target === trimmedUid.toLowerCase();
     });
   },
 
@@ -625,6 +843,7 @@ export const travelGroupService = {
       console.warn('Firestore update failed for acceptInvitation:', err);
     }
 
+    invalidateTravelGroupMemoryCache(inv.groupId);
     return { groupId: inv.groupId, groupName: inv.groupName };
   },
 
@@ -691,6 +910,7 @@ export const travelGroupService = {
     } catch (err) {
       console.warn('Firestore update failed for declineInvitation:', err);
     }
+    invalidateTravelGroupMemoryCache(inv.groupId);
   },
 
   // 9b. Decline Invitation by Token
@@ -740,6 +960,7 @@ export const travelGroupService = {
     } catch (err) {
       console.warn('Firestore update failed for leaveGroup:', err);
     }
+    invalidateTravelGroupMemoryCache(groupId);
   },
 
   // 11. Remove Member (Owner only)
@@ -778,6 +999,7 @@ export const travelGroupService = {
     } catch (err) {
       console.warn('Firestore update failed for removeMember:', err);
     }
+    invalidateTravelGroupMemoryCache(groupId);
   },
 
   // 12. Transfer Ownership (Owner only)
@@ -848,6 +1070,7 @@ export const travelGroupService = {
     } catch (err) {
       console.warn('Firestore update failed for transferOwnership:', err);
     }
+    invalidateTravelGroupMemoryCache(groupId);
   },
 
   // Helper: Compute Fair-Share Cost Allocation Breakdown
@@ -1415,6 +1638,7 @@ export const travelGroupService = {
  * Wipes travel companion groups, members, invites, and group bookings from local storage.
  */
 export function clearTravelGroupCache(): void {
+  invalidateTravelGroupMemoryCache();
   try {
     if (typeof localStorage !== 'undefined') {
       localStorage.removeItem(STORAGE_GROUPS_KEY);

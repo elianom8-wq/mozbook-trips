@@ -60,6 +60,10 @@ import {
   MOZBOOK_COMMISSION_PERCENT, 
   PARTNER_SHARE_PERCENT 
 } from '../config/platformCommission';
+import {
+  assertNoInlineBase64Images,
+  isInlineBase64Image,
+} from '../services/imageOptimizationService';
 
 // Sample curated photos for Mozambique transport offerings
 const PRESET_TRANSPORT_PHOTOS = [
@@ -265,12 +269,17 @@ export default function CreateTransport() {
   };
 
   const handleAddPhotoToVehicle = (vehId: string, url: string) => {
-    if (!url.trim()) return;
+    const trimmed = url.trim();
+    if (!trimmed) return;
+    if (isInlineBase64Image(trimmed)) {
+      alert('Inline base64 image data URLs are not allowed. Please enter a hosted HTTPS image URL.');
+      return;
+    }
     setVehicles(vehicles.map(v => {
       if (v.id === vehId) {
         return {
           ...v,
-          images: v.images.includes(url.trim()) ? v.images : [...v.images, url.trim()]
+          images: v.images.includes(trimmed) ? v.images : [...v.images, trimmed]
         };
       }
       return v;
@@ -362,10 +371,16 @@ export default function CreateTransport() {
   };
 
   const handleAddCustomImage = () => {
-    if (customImageUrl.trim() && !images.includes(customImageUrl.trim())) {
-      const updated = [...images, customImageUrl.trim()];
+    const trimmed = customImageUrl.trim();
+    if (!trimmed) return;
+    if (isInlineBase64Image(trimmed)) {
+      alert('Inline base64 image data URLs are not allowed. Please enter a hosted HTTPS image URL.');
+      return;
+    }
+    if (!images.includes(trimmed)) {
+      const updated = [...images, trimmed];
       setImages(updated);
-      if (!coverImage) setCoverImage(customImageUrl.trim());
+      if (!coverImage) setCoverImage(trimmed);
       setCustomImageUrl('');
     }
   };
@@ -402,6 +417,10 @@ export default function CreateTransport() {
         ...images,
         ...vehicles.flatMap(v => v.images)
       ]));
+      assertNoInlineBase64Images(
+        { images: aggregatedImages, coverImage: coverImage || aggregatedImages[0] },
+        'Transport media'
+      );
 
       const payload: Omit<TransportOffering, 'id' | 'createdAt' | 'updatedAt'> = {
         hostId: user.uid,

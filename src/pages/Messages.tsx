@@ -69,17 +69,20 @@ export default function Messages() {
     conversationsRef.current = conversations;
   }, [conversations]);
 
+  const userId = user?.uid;
+  const userDisplayName = user?.displayName || 'MozBook Guest';
+
   // 1. Subscribe to conversations
   useEffect(() => {
-    if (!user) {
+    if (!userId) {
       setConversations([]);
       setIsInitializing(false);
       return;
     }
 
     const unsubscribe = subscribeToUserConversations(
-      user.uid,
-      user.displayName || 'MozBook Guest',
+      userId,
+      userDisplayName,
       (convs) => {
         setConversations(convs);
         setIsInitializing(false);
@@ -87,7 +90,7 @@ export default function Messages() {
     );
 
     return () => unsubscribe();
-  }, [user]);
+  }, [userId, userDisplayName]);
 
   // 2. Handle deep-linking query parameters (e.g. from "Message Host" on bookings or "Contact Host")
   useEffect(() => {
@@ -229,12 +232,12 @@ export default function Messages() {
     );
 
     // Mark as read when opening conversation
-    if (user) {
-      markConversationAsRead(selectedConversationId, user.uid);
+    if (userId) {
+      markConversationAsRead(selectedConversationId, userId);
     }
 
     return () => unsubscribe();
-  }, [selectedConversationId, user]);
+  }, [selectedConversationId, userId]);
 
   // Selected conversation object
   const activeConversation = conversations.find((c) => c.id === selectedConversationId);

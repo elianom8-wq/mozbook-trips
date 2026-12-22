@@ -1,4 +1,5 @@
 import { PartnerServiceFeeBasis } from '../utils/listingFees';
+import type { ImageStorageMetadata } from '../services/imageOptimizationService';
 
 export type ActivityTripType = 'activity' | 'trip' | 'transport' | 'dmc_package';
 
@@ -83,6 +84,8 @@ export interface ActivityTrip {
   specialOffer?: SpecialOfferConfig;
   images: string[];
   coverImage: string;
+  imageMetadata?: ImageStorageMetadata[];
+  idempotencyKey?: string;
   videos?: string[];
   vehicleType?: string;
   included: string[];

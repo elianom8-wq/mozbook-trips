@@ -18,7 +18,8 @@ import {
   Users
 } from 'lucide-react';
 import ListingCard from '../components/ListingCard';
-import { getListings, Listing, subscribeToListings } from '../services/listingService';
+import { Listing, subscribeToListings } from '../services/listingService';
+import { resolveListingImageUrl } from '../services/imageOptimizationService';
 import { useSearch } from '../context/SearchContext';
 import { permissionService } from '../services/permissionService';
 import PermissionPromptModal from '../components/PermissionPromptModal';
@@ -66,6 +67,8 @@ export default function Home() {
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
   const [listings, setListings] = useState<Listing[]>([]);
   const [loading, setLoading] = useState(true);
+  const [listingsError, setListingsError] = useState<string | null>(null);
+  const [subscriptionNonce, setSubscriptionNonce] = useState(0);
   const { filters, isSearchActive, clearFilters, openSearchTab, totalGuests } = useSearch();
 
   // Location / "What's Around You?" State
@@ -76,14 +79,28 @@ export default function Home() {
   const [isNearMeActive, setIsNearMeActive] = useState(false);
 
   useEffect(() => {
-    // Realtime subscription to genuine published Firestore listings only
-    const unsubscribe = subscribeToListings((dbListings) => {
-      setListings(dbListings);
-      setLoading(false);
-    });
+    setLoading(true);
+    setListingsError(null);
+    // Realtime lightweight subscription to genuine published Firestore listings only
+    const unsubscribe = subscribeToListings(
+      (dbListings) => {
+        setListings(dbListings);
+        setListingsError(null);
+        setLoading(false);
+      },
+      {
+        lightweight: true,
+        cacheTtlMs: 60_000,
+        forceRefresh: subscriptionNonce > 0,
+        onError: () => {
+          setListingsError('We could not load available stays right now. Please try again shortly.');
+          setLoading(false);
+        },
+      }
+    );
 
     return () => unsubscribe();
-  }, []);
+  }, [subscriptionNonce]);
 
   const handleAroundYouClick = () => {
     setLocationError(null);
@@ -314,6 +331,22 @@ export default function Home() {
             </div>
           ))}
         </div>
+      ) : listingsError ? (
+        <div className="py-16 text-center space-y-4">
+          <div className="w-16 h-16 bg-amber-50 rounded-full flex items-center justify-center mx-auto text-amber-600 border border-amber-200">
+            <AlertCircle size={32} />
+          </div>
+          <h3 className="text-lg font-bold text-gray-900">Unable to load stays right now</h3>
+          <p className="text-sm text-gray-500 max-w-md mx-auto">{listingsError}</p>
+          <button
+            type="button"
+            onClick={() => setSubscriptionNonce((n) => n + 1)}
+            className="inline-flex items-center gap-2 px-5 py-2.5 bg-[#009A60] hover:bg-[#008250] text-white text-sm font-semibold rounded-xl shadow-sm transition-colors cursor-pointer"
+          >
+            <RefreshCw size={15} />
+            <span>Retry</span>
+          </button>
+        </div>
       ) : displayedListings.length === 0 ? (
         <div className="py-16 text-center space-y-4">
           <div className="w-16 h-16 bg-[#e6f7f0] rounded-full flex items-center justify-center mx-auto text-[#009A60]">
@@ -362,20 +395,26 @@ export default function Home() {
         </div>
       ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-x-6 gap-y-10">
-          {displayedListings.map((listing) => (
-            <ListingCard 
-              key={listing.id} 
-              id={listing.id!}
-              title={listing.title}
-              location={listing.location}
-              price={listing.price}
-              rating={listing.rating}
-              image={listing.images?.[0] || (listing as any).image}
-              dates={getDisplayAvailabilityText(listing)}
-              residenceType={listing.residenceType}
-              specialOffer={listing.specialOffer}
-            />
-          ))}
+          {displayedListings.map((listing) => {
+            const cardImage = resolveListingImageUrl(listing, 'card') || (listing as any).image || '';
+            const cardVariants = listing.primaryImageVariants || listing.imageMetadata?.[0]?.variants;
+            return (
+              <ListingCard 
+                key={listing.id} 
+                id={listing.id!}
+                title={listing.title}
+                location={listing.location}
+                price={listing.price}
+                rating={listing.rating}
+                image={cardImage}
+                imageVariants={cardVariants}
+                imageMetadata={listing.imageMetadata}
+                dates={getDisplayAvailabilityText(listing)}
+                residenceType={listing.residenceType}
+                specialOffer={listing.specialOffer}
+              />
+            );
+          })}
         </div>
       )}
 

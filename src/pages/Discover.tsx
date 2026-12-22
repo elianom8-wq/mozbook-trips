@@ -25,6 +25,11 @@ import {
 } from 'lucide-react';
 import { motion } from 'motion/react';
 import { Listing, subscribeToListings, getEffectivePrice } from '../services/listingService';
+import {
+  buildImageSrcSet,
+  ImageVariantsMap,
+  resolveListingImageUrl,
+} from '../services/imageOptimizationService';
 import { ActivityTrip } from '../types/activityTrip';
 import { getActivitiesTrips, getEffectiveActivityOfferPrice } from '../services/activityTripService';
 import { useSearch } from '../context/SearchContext';
@@ -186,6 +191,8 @@ export default function Discover() {
   const [activities, setActivities] = useState<ActivityTrip[]>([]);
   const [eateries, setEateries] = useState<EateryItem[]>([]);
   const [loadingListings, setLoadingListings] = useState(true);
+  const [listingsError, setListingsError] = useState<string | null>(null);
+  const [listingSubNonce, setListingSubNonce] = useState(0);
   const [loadingActivities, setLoadingActivities] = useState(true);
   const [loadingEateries, setLoadingEateries] = useState(false);
   const [eateryError, setEateryError] = useState<string | null>(null);
@@ -205,14 +212,28 @@ export default function Discover() {
     setSearchSearchParams(next, { replace: true });
   };
 
-  // 1. Subscribe to Listings
+  // 1. Subscribe to Listings (lightweight card projection)
   useEffect(() => {
-    const unsub = subscribeToListings((data) => {
-      setListings(data || []);
-      setLoadingListings(false);
-    });
+    setLoadingListings(true);
+    setListingsError(null);
+    const unsub = subscribeToListings(
+      (data) => {
+        setListings(data || []);
+        setListingsError(null);
+        setLoadingListings(false);
+      },
+      {
+        lightweight: true,
+        cacheTtlMs: 60_000,
+        forceRefresh: listingSubNonce > 0,
+        onError: () => {
+          setListingsError('Published stays are temporarily unavailable. Please retry shortly.');
+          setLoadingListings(false);
+        },
+      }
+    );
     return () => unsub();
-  }, []);
+  }, [listingSubNonce]);
 
   // 2. Fetch Activities & Experiences
   useEffect(() => {
@@ -344,6 +365,7 @@ export default function Discover() {
       staysCount: number;
       experiencesCount: number;
       image: string;
+      imageVariants?: ImageVariantsMap;
     }
 
     const buckets = new Map<string, DestinationBucket>();
@@ -354,7 +376,7 @@ export default function Discover() {
         const city = (l.city || l.province || l.location || '').trim();
         if (!city) return;
         const key = city.toLowerCase();
-        const existing = buckets.get(key) || {
+        const existing: DestinationBucket = buckets.get(key) || {
           id: key,
           city,
           province: l.province || 'Mozambique',
@@ -363,8 +385,10 @@ export default function Discover() {
           image: ''
         };
         existing.staysCount += 1;
-        if (!existing.image && l.images?.[0]) {
-          existing.image = l.images[0];
+        const stayCardImage = resolveListingImageUrl(l, 'card');
+        if (!existing.image && stayCardImage) {
+          existing.image = stayCardImage;
+          existing.imageVariants = l.primaryImageVariants || l.imageMetadata?.[0]?.variants;
         }
         buckets.set(key, existing);
       });
@@ -376,7 +400,7 @@ export default function Discover() {
         const city = (a.city || '').trim();
         if (!city) return;
         const key = city.toLowerCase();
-        const existing = buckets.get(key) || {
+        const existing: DestinationBucket = buckets.get(key) || {
           id: key,
           city,
           province: selectedProvince !== 'all' ? selectedProvince : 'Mozambique',
@@ -385,8 +409,13 @@ export default function Discover() {
           image: ''
         };
         existing.experiencesCount += 1;
-        if (!existing.image && (a.coverImage || a.images?.[0])) {
-          existing.image = a.coverImage || a.images?.[0] || '';
+        const expCardImage = resolveListingImageUrl(
+          { url: a.coverImage, imageMetadata: a.imageMetadata, images: a.images },
+          'card'
+        );
+        if (!existing.image && expCardImage) {
+          existing.image = expCardImage;
+          existing.imageVariants = a.imageMetadata?.[0]?.variants;
         }
         buckets.set(key, existing);
       });
@@ -414,6 +443,7 @@ export default function Discover() {
       itemType: 'stay' | 'experience';
       title: string;
       image: string;
+      imageVariants?: ImageVariantsMap;
       locationText: string;
       rating?: number;
       offerName?: string;
@@ -455,7 +485,8 @@ export default function Discover() {
           id: `stay-${l.id}`,
           itemType: 'stay',
           title: l.title,
-          image: l.images?.[0] || '',
+          image: resolveListingImageUrl(l, 'card'),
+          imageVariants: l.primaryImageVariants || l.imageMetadata?.[0]?.variants,
           locationText: l.city || l.province || 'Mozambique',
           rating: l.rating,
           offerName: pricing.offerName || (pricing.seasonalTag ? `${pricing.seasonalTag} Special` : undefined),
@@ -501,7 +532,11 @@ export default function Discover() {
           id: `exp-${a.id}`,
           itemType: 'experience',
           title: a.title,
-          image: a.coverImage || (a.images && a.images[0]) || '',
+          image: resolveListingImageUrl(
+            { url: a.coverImage, imageMetadata: a.imageMetadata, images: a.images },
+            'card'
+          ),
+          imageVariants: a.imageMetadata?.[0]?.variants,
           locationText: a.city || 'Mozambique',
           rating: a.rating,
           offerName: pricing.offerName || (pricing.seasonalTag ? `${pricing.seasonalTag} Special` : undefined),
@@ -761,6 +796,19 @@ export default function Discover() {
                 <div key={i} className="h-72 bg-gray-200 rounded-2xl"></div>
               ))}
             </div>
+          ) : listingsError ? (
+            <div className="p-8 bg-white border border-amber-200 rounded-2xl text-center">
+              <AlertCircle size={32} className="mx-auto text-amber-600 mb-2" />
+              <h4 className="font-bold text-gray-900 text-sm">Unable to load published stays</h4>
+              <p className="text-xs text-gray-500 mt-1 max-w-md mx-auto">{listingsError}</p>
+              <button
+                type="button"
+                onClick={() => setListingSubNonce((n) => n + 1)}
+                className="mt-4 px-4 py-2 bg-[#009A60] hover:bg-[#008250] text-white rounded-xl text-xs font-bold cursor-pointer"
+              >
+                Retry
+              </button>
+            </div>
           ) : trendingListings.length > 0 ? (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
               {trendingListings.map((listing) => (
@@ -771,7 +819,9 @@ export default function Discover() {
                   location={listing.location}
                   price={listing.price}
                   rating={listing.rating}
-                  image={listing.images?.[0] || ''}
+                  image={resolveListingImageUrl(listing, 'card')}
+                  imageVariants={listing.primaryImageVariants || listing.imageMetadata?.[0]?.variants}
+                  imageMetadata={listing.imageMetadata}
                   dates={getDisplayAvailabilityText(listing)}
                   residenceType={listing.residenceType}
                   specialOffer={listing.specialOffer}
@@ -847,7 +897,11 @@ export default function Discover() {
                       {hasImage ? (
                         <img
                           src={dest.image}
+                          srcSet={buildImageSrcSet(dest.imageVariants)}
+                          sizes={dest.imageVariants ? '(max-width: 768px) 100vw, (max-width: 1024px) 50vw, 33vw' : undefined}
                           alt={dest.city}
+                          loading="lazy"
+                          decoding="async"
                           className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
                           onError={() => setBrokenMediaIds(prev => ({ ...prev, [`dest-${dest.id}`]: true }))}
                         />
@@ -936,7 +990,11 @@ export default function Discover() {
           ) : featuredExperiences.length > 0 ? (
             <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
               {featuredExperiences.map((act) => {
-                const expImg = act.coverImage || act.images?.[0] || '';
+                const expImg = resolveListingImageUrl(
+                  { url: act.coverImage, imageMetadata: act.imageMetadata, images: act.images },
+                  'card'
+                );
+                const expSrcSet = buildImageSrcSet(act.imageMetadata?.[0]?.variants);
                 const hasExpImage = Boolean(expImg && !brokenMediaIds[`exp-${act.id}`]);
                 return (
                 <div
@@ -947,7 +1005,11 @@ export default function Discover() {
                     {hasExpImage ? (
                       <img
                         src={expImg}
+                        srcSet={expSrcSet}
+                        sizes={expSrcSet ? '(max-width: 768px) 100vw, 33vw' : undefined}
                         alt={act.title}
+                        loading="lazy"
+                        decoding="async"
                         className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
                         onError={() => setBrokenMediaIds(prev => ({ ...prev, [`exp-${act.id}`]: true }))}
                       />
@@ -1057,7 +1119,11 @@ export default function Discover() {
                       {hasDealImage ? (
                         <img
                           src={deal.image}
+                          srcSet={buildImageSrcSet(deal.imageVariants)}
+                          sizes={deal.imageVariants ? '(max-width: 640px) 100vw, (max-width: 1024px) 50vw, 25vw' : undefined}
                           alt={deal.title}
+                          loading="lazy"
+                          decoding="async"
                           className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
                           onError={() => setBrokenMediaIds(prev => ({ ...prev, [deal.id]: true }))}
                         />

@@ -32,9 +32,11 @@ describe('MozBook — Partner Dashboard Consolidation Invariants', () => {
       expect(partnerDashboardContent).toContain('tabFromUrl');
       expect(partnerDashboardContent).toContain('getHostListings(user.uid)');
       expect(partnerDashboardContent).toContain('getActivitiesTrips({ hostId: user.uid })');
-      expect(partnerDashboardContent).toContain('getHostTransportServices(user.uid)');
       expect(partnerDashboardContent).toContain('getHostBookings(user.uid)');
-      expect(partnerDashboardContent).toContain('getHostEarnings(user.uid)');
+      expect(partnerDashboardContent).toContain("'/api/partner/financials/overview'");
+      expect(partnerDashboardContent).not.toContain('getHostEarnings(user.uid)');
+      expect(partnerDashboardContent).not.toContain('getHostTransportServices(user.uid)');
+      expect(partnerDashboardContent).not.toContain('getHostTravelPackages(user.uid)');
     });
 
     it('enforces partner-level data isolation: queries are strictly filtered by user.uid', () => {
@@ -42,6 +44,9 @@ describe('MozBook — Partner Dashboard Consolidation Invariants', () => {
       expect(partnerDashboardContent).toContain('user.uid');
       expect(partnerDashboardContent).toContain('getHostStayBookings(listingIds)');
       expect(partnerDashboardContent).toContain('getOperatorDebits(user.uid)');
+      expect(partnerDashboardContent).not.toContain("collection(db, 'payout_requests')");
+      expect(partnerDashboardContent).not.toContain("collection(db, 'refunds')");
+      expect(partnerDashboardContent).not.toContain("collection(db, 'payments')");
     });
   });
 

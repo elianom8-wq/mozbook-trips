@@ -48,6 +48,12 @@ export default function AdminBookings() {
   const [bookings, setBookings] = useState<AdminUnifiedBooking[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [stayCursor, setStayCursor] = useState<string | null>(null);
+  const [activityCursor, setActivityCursor] = useState<string | null>(null);
+  const [hasMoreStays, setHasMoreStays] = useState(false);
+  const [hasMoreActivities, setHasMoreActivities] = useState(false);
+  const [hasMore, setHasMore] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   // Search & Filter state
@@ -92,11 +98,19 @@ export default function AdminBookings() {
     if (hParam !== null) setActiveHostFilter(hParam);
   }, [searchParams]);
 
-  const loadBookings = async () => {
+  const loadBookings = async (forceRefresh = false) => {
     setErrorMessage(null);
     try {
-      const data = await adminService.getAllBookings();
-      setBookings(data);
+      if (forceRefresh) {
+        adminService.clearCache();
+      }
+      const page = await adminService.getBookingsPage({ pageSize: 50, forceRefresh });
+      setBookings(page.items);
+      setStayCursor(page.stayCursor);
+      setActivityCursor(page.activityCursor);
+      setHasMoreStays(page.hasMoreStays);
+      setHasMoreActivities(page.hasMoreActivities);
+      setHasMore(page.hasMore);
     } catch (err: any) {
       console.error('Error loading bookings for admin:', err);
       setErrorMessage(err.message || 'Failed to retrieve bookings from registry.');
@@ -106,13 +120,44 @@ export default function AdminBookings() {
     }
   };
 
+  const handleLoadMoreBookings = async () => {
+    if (!hasMore || loadingMore) return;
+    setLoadingMore(true);
+    try {
+      const page = await adminService.getBookingsPage({
+        pageSize: 50,
+        stayCursor,
+        activityCursor,
+        includeStays: hasMoreStays,
+        includeActivities: hasMoreActivities,
+      });
+      setBookings((prev) => {
+        const seen = new Set(prev.map((b) => `${b.sourceCollection}:${b.id}`));
+        const additions = page.items.filter((item) => !seen.has(`${item.sourceCollection}:${item.id}`));
+        const merged = [...prev, ...additions];
+        merged.sort((a, b) => (new Date(b.createdAt).getTime() || 0) - (new Date(a.createdAt).getTime() || 0));
+        return merged;
+      });
+      setStayCursor(page.stayCursor);
+      setActivityCursor(page.activityCursor);
+      setHasMoreStays(page.hasMoreStays);
+      setHasMoreActivities(page.hasMoreActivities);
+      setHasMore(page.hasMore);
+    } catch (err: any) {
+      console.error('Error loading more bookings:', err);
+      setErrorMessage(err.message || 'Failed to load additional bookings.');
+    } finally {
+      setLoadingMore(false);
+    }
+  };
+
   useEffect(() => {
     loadBookings();
   }, []);
 
   const handleRefresh = async () => {
     setRefreshing(true);
-    await loadBookings();
+    await loadBookings(true);
   };
 
   const handleSelectCategory = (cat: string) => {
@@ -882,13 +927,25 @@ export default function AdminBookings() {
           )}
 
           {/* Table Footer info */}
-          <div className="p-4 border-t border-slate-800/80 bg-slate-900/30 flex flex-col sm:flex-row items-center justify-between text-[11px] text-slate-500 font-mono gap-2">
+          <div className="p-4 border-t border-slate-800/80 bg-slate-900/30 flex flex-col sm:flex-row items-center justify-between text-[11px] text-slate-500 font-mono gap-3">
             <span>
-              Showing {filteredBookings.length} of {bookings.length} reservations
+              Showing {filteredBookings.length} of {bookings.length} loaded reservations{hasMore ? ' (more available)' : ''}
             </span>
-            <span className="text-slate-600">
-              Authoritative booking records from Firestore `bookings` and `activity_bookings` collections.
-            </span>
+            <div className="flex items-center gap-3">
+              {hasMore && (
+                <button
+                  type="button"
+                  onClick={handleLoadMoreBookings}
+                  disabled={loadingMore}
+                  className="px-3.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-emerald-400 border border-slate-700 font-bold transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  {loadingMore ? 'Loading...' : 'Load More Bookings'}
+                </button>
+              )}
+              <span className="text-slate-600 hidden md:inline">
+                Cursor-paginated `bookings` &amp; `activity_bookings`.
+              </span>
+            </div>
           </div>
         </div>
 

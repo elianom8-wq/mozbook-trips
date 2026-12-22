@@ -19,7 +19,10 @@ import {
   isElevatedPermission
 } from '../types/adminPermissions';
 import { getPrivilegedFirestore } from './paymentService';
-import firebaseConfig from '../../firebase-applet-config.json';
+import {
+  getFirestoreRestDocumentUrl,
+  resolveFirebaseEnvironment,
+} from '../config/firebaseEnvironment';
 
 function parseFirestoreDoc(fields: Record<string, any>): Record<string, any> {
   const result: Record<string, any> = {};
@@ -78,16 +81,17 @@ export async function resolveAdminContext(
     // Lazy sync/ensure master profile document exists in Firestore for consistency.
     // If a verified Bearer ID token is present, sync directly via Firestore REST API (allowed by security rules).
     if (user.idToken) {
-      (async () => {
-        try {
-          const docUrl = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents/admin_profiles/${user.uid}`;
-          const checkRes = await fetch(docUrl, {
-            headers: { 'Authorization': `Bearer ${user.idToken}` }
-          });
-          if (checkRes.status === 404) {
-            await fetch(docUrl, {
-              method: 'PATCH',
-              headers: {
+      const docUrl = getFirestoreRestDocumentUrl('admin_profiles', user.uid);
+      if (docUrl) {
+        (async () => {
+          try {
+            const checkRes = await fetch(docUrl, {
+              headers: { 'Authorization': `Bearer ${user.idToken}` }
+            });
+            if (checkRes.status === 404) {
+              await fetch(docUrl, {
+                method: 'PATCH',
+                headers: {
                 'Authorization': `Bearer ${user.idToken}`,
                 'Content-Type': 'application/json'
               },
@@ -114,8 +118,20 @@ export async function resolveAdminContext(
           // Non-fatal: master authorization is authoritatively established in-memory
         }
       })().catch(() => {});
+      }
     } else {
-      // Fallback: sync via Admin SDK (e.g., during tests or headless execution)
+      // Fallback: sync via Admin SDK (only when allowed by environment isolation, or during unit tests with mocks)
+      const resolution = resolveFirebaseEnvironment();
+      if (resolution.mode === 'isolated-blocked' && resolution.environment !== 'test') {
+        return {
+          uid: user.uid,
+          email: MASTER_ADMIN_EMAIL,
+          displayName: user.displayName || 'MozBook Master Administrator',
+          isMaster: true,
+          isActive: true,
+          permissions: allPermissions
+        };
+      }
       try {
         const adminDb = getPrivilegedFirestore();
         const masterDocRef = adminDb.collection('admin_profiles').doc(user.uid);
@@ -159,63 +175,71 @@ export async function resolveAdminContext(
   try {
     // 1. If ID token is present, try direct Firestore REST lookup first
     if (user.idToken) {
-      try {
-        const url = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents/admin_profiles/${user.uid}`;
-        const res = await fetch(url, {
-          headers: { 'Authorization': `Bearer ${user.idToken}` }
-        });
-        if (res.ok) {
-          const json = await res.json();
-          const data = parseFirestoreDoc(json.fields || {}) as AdminProfileRecord;
-          if (data && data.isActive === true) {
-            const sanitizedPermissions = (Array.isArray(data.permissions) ? data.permissions : [])
-              .filter((p): p is AdminPermission => Object.values(ADMIN_PERMISSIONS).includes(p as AdminPermission))
-              .filter(p => !isMasterOnlyPermission(p));
-
-            return {
-              uid: user.uid,
-              email: data.email || user.email || '',
-              displayName: data.displayName || user.displayName || 'Sub-Administrator',
-              isMaster: false,
-              isActive: true,
-              permissions: sanitizedPermissions
-            };
-          }
-          return null;
-        } else if (res.status === 404) {
-          // Compatibility fallback: check legacy user record in `users/{uid}`
-          const userUrl = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents/users/${user.uid}`;
-          const userRes = await fetch(userUrl, {
+      const url = getFirestoreRestDocumentUrl('admin_profiles', user.uid);
+      if (url) {
+        try {
+          const res = await fetch(url, {
             headers: { 'Authorization': `Bearer ${user.idToken}` }
           });
-          if (userRes.ok) {
-            const userJson = await userRes.json();
-            const userData = parseFirestoreDoc(userJson.fields || {});
-            if (userData?.role === 'admin') {
-              const legacyEmail = user.email || userData?.email || '';
-              if (legacyEmail.toLowerCase() === 'admin@mozbook.mz') {
-                return {
-                  uid: user.uid,
-                  email: legacyEmail,
-                  displayName: user.displayName || 'MozBook Operations Admin',
-                  isMaster: false,
-                  isActive: true,
-                  permissions: [
-                    ADMIN_PERMISSIONS.USERS_VIEW,
-                    ADMIN_PERMISSIONS.HOSTS_VIEW,
-                    ADMIN_PERMISSIONS.VERIFICATIONS_VERIFY,
-                    ADMIN_PERMISSIONS.REPORTS_VIEW,
-                    ADMIN_PERMISSIONS.SUPPORT_VIEW,
-                  ]
-                };
+          if (res.ok) {
+            const json = await res.json();
+            const data = parseFirestoreDoc(json.fields || {}) as AdminProfileRecord;
+            if (data && data.isActive === true) {
+              const sanitizedPermissions = (Array.isArray(data.permissions) ? data.permissions : [])
+                .filter((p): p is AdminPermission => Object.values(ADMIN_PERMISSIONS).includes(p as AdminPermission))
+                .filter(p => !isMasterOnlyPermission(p));
+
+              return {
+                uid: user.uid,
+                email: data.email || user.email || '',
+                displayName: data.displayName || user.displayName || 'Sub-Administrator',
+                isMaster: false,
+                isActive: true,
+                permissions: sanitizedPermissions
+              };
+            }
+            return null;
+          } else if (res.status === 404) {
+            // Compatibility fallback: check legacy user record in `users/{uid}`
+            const userUrl = getFirestoreRestDocumentUrl('users', user.uid);
+            if (!userUrl) return null;
+            const userRes = await fetch(userUrl, {
+              headers: { 'Authorization': `Bearer ${user.idToken}` }
+            });
+            if (userRes.ok) {
+              const userJson = await userRes.json();
+              const userData = parseFirestoreDoc(userJson.fields || {});
+              if (userData?.role === 'admin') {
+                const legacyEmail = user.email || userData?.email || '';
+                if (legacyEmail.toLowerCase() === 'admin@mozbook.mz') {
+                  return {
+                    uid: user.uid,
+                    email: legacyEmail,
+                    displayName: user.displayName || 'MozBook Operations Admin',
+                    isMaster: false,
+                    isActive: true,
+                    permissions: [
+                      ADMIN_PERMISSIONS.USERS_VIEW,
+                      ADMIN_PERMISSIONS.HOSTS_VIEW,
+                      ADMIN_PERMISSIONS.VERIFICATIONS_VERIFY,
+                      ADMIN_PERMISSIONS.REPORTS_VIEW,
+                      ADMIN_PERMISSIONS.SUPPORT_VIEW,
+                    ]
+                  };
+                }
               }
             }
+            return null;
           }
-          return null;
+        } catch {
+          // Fall back to Admin SDK
         }
-      } catch {
-        // Fall back to Admin SDK
       }
+    }
+
+    const resolution = resolveFirebaseEnvironment();
+    if (resolution.mode === 'isolated-blocked' && resolution.environment !== 'test') {
+      return null;
     }
 
     const adminDb = getPrivilegedFirestore();
@@ -269,14 +293,24 @@ export async function resolveAdminContext(
     };
   } catch (err: any) {
     const errMsg = err?.message || String(err);
+    const errLower = errMsg.toLowerCase();
     const isPermissionOrAuthError =
       errMsg.includes('PERMISSION_DENIED') ||
       errMsg.includes('7') ||
       err?.code === 7 ||
       err?.code === 'permission-denied' ||
       errMsg.includes('Could not load the default credentials');
+    const isQuotaError =
+      err?.code === 8 ||
+      err?.code === 'resource-exhausted' ||
+      errLower.includes('quota') ||
+      errLower.includes('resource_exhausted') ||
+      errLower.includes('resource exhausted') ||
+      errLower.includes('429');
 
-    if (!isPermissionOrAuthError) {
+    if (isQuotaError) {
+      console.warn(`[AdminAuth] Firestore quota limit reached while resolving admin context for uid ${user.uid}.`);
+    } else if (!isPermissionOrAuthError) {
       console.error(`[AdminAuth] Error resolving admin context for uid ${user.uid}:`, errMsg);
     }
     return null;

@@ -37,7 +37,8 @@ import {
   ExpiryStatus
 } from '../services/listingService';
 import { adminService } from '../services/adminService';
-import { auth } from '../firebase';
+import { auth, storage } from '../firebase';
+import { ref as storageRef, getDownloadURL } from 'firebase/storage';
 
 export default function AdminVerifications() {
   const { user, isAdmin, loading: authLoading } = useAuth();
@@ -48,10 +49,56 @@ export default function AdminVerifications() {
   
   // Selected inspection modal / detail
   const [selectedVerif, setSelectedVerif] = useState<HostVerification | null>(null);
+  const [resolvedFrontUrl, setResolvedFrontUrl] = useState<string | null>(null);
+  const [resolvedBackUrl, setResolvedBackUrl] = useState<string | null>(null);
   const [adminNotes, setAdminNotes] = useState('');
   const [actionLoading, setActionLoading] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [reminderLoadingId, setReminderLoadingId] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    if (!selectedVerif) {
+      setResolvedFrontUrl(null);
+      setResolvedBackUrl(null);
+      return;
+    }
+    const resolvePrivateDocUrl = async (
+      storagePath?: string,
+      fallbackUrl?: string
+    ): Promise<string | null> => {
+      if (
+        fallbackUrl &&
+        /^(https?:\/\/|data:|blob:)/i.test(fallbackUrl.trim())
+      ) {
+        return fallbackUrl;
+      }
+      const targetPath = storagePath || fallbackUrl;
+      if (targetPath) {
+        try {
+          return await getDownloadURL(storageRef(storage, targetPath));
+        } catch {
+          return null;
+        }
+      }
+      return null;
+    };
+    void resolvePrivateDocUrl(
+      selectedVerif.docFrontStoragePath,
+      selectedVerif.docFrontPhotoUrl || selectedVerif.docPhotoUrl
+    ).then((url) => {
+      if (active) setResolvedFrontUrl(url);
+    });
+    void resolvePrivateDocUrl(
+      selectedVerif.docBackStoragePath,
+      selectedVerif.docBackPhotoUrl
+    ).then((url) => {
+      if (active) setResolvedBackUrl(url);
+    });
+    return () => {
+      active = false;
+    };
+  }, [selectedVerif]);
 
   const loadData = async () => {
     if (!isAdmin) {
@@ -581,9 +628,9 @@ export default function AdminVerifications() {
                     </span>
                     <span className="text-[11px] font-mono text-gray-500">{selectedVerif.docNumber}</span>
                   </div>
-                  {selectedVerif.docFrontPhotoUrl || selectedVerif.docPhotoUrl ? (
+                  {resolvedFrontUrl || selectedVerif.docFrontPhotoUrl || selectedVerif.docPhotoUrl ? (
                     <img
-                      src={selectedVerif.docFrontPhotoUrl || selectedVerif.docPhotoUrl}
+                      src={resolvedFrontUrl || selectedVerif.docFrontPhotoUrl || selectedVerif.docPhotoUrl}
                       alt="Front Document"
                       className="w-full h-48 object-cover rounded-lg border border-gray-300 bg-black"
                       referrerPolicy="no-referrer"
@@ -605,9 +652,9 @@ export default function AdminVerifications() {
                       </span>
                       <span className="text-[11px] text-gray-500">Residency & Barcode</span>
                     </div>
-                    {selectedVerif.docBackPhotoUrl ? (
+                    {resolvedBackUrl || selectedVerif.docBackPhotoUrl ? (
                       <img
-                        src={selectedVerif.docBackPhotoUrl}
+                        src={resolvedBackUrl || selectedVerif.docBackPhotoUrl}
                         alt="Back Document"
                         className="w-full h-48 object-cover rounded-lg border border-gray-300 bg-black"
                         referrerPolicy="no-referrer"

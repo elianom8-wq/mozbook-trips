@@ -22,6 +22,15 @@ import { useAuth } from '../context/AuthContext';
 import { fetchAuthoritativeBookingStatus, AuthoritativeBookingStatusResponse } from '../services/clientPaymentService';
 import CheckoutSummaryModal, { CheckoutModalBooking } from '../components/CheckoutSummaryModal';
 
+export const BOOKING_POLL_DELAYS_MS = [3000, 4000, 6000, 10000, 15000, 20000, 30000, 30000] as const;
+
+export function getBookingPollDelayMs(attempt: number): number | null {
+  if (!Number.isFinite(attempt) || attempt < 0 || attempt >= BOOKING_POLL_DELAYS_MS.length) {
+    return null;
+  }
+  return BOOKING_POLL_DELAYS_MS[attempt];
+}
+
 export default function BookingStatusPage() {
   const { id: bookingId } = useParams<{ id: string }>();
   const [searchParams] = useSearchParams();
@@ -36,13 +45,19 @@ export default function BookingStatusPage() {
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [showCheckoutModal, setShowCheckoutModal] = useState(false);
 
-  const pollIntervalRef = useRef<NodeJS.Timeout | null>(null);
+  const pollIntervalRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const inFlightRef = useRef(false);
 
-  // Authoritative Status Fetcher
+  // Authoritative Status Fetcher (never marks bookings paid client-side)
   const loadStatus = useCallback(async (isManualRefresh = false) => {
     if (!bookingId || !user) return;
+    if (inFlightRef.current && !isManualRefresh) return;
 
-    if (isManualRefresh) setIsRefreshing(true);
+    inFlightRef.current = true;
+    if (isManualRefresh) {
+      setIsRefreshing(true);
+      setPollCount(0);
+    }
 
     try {
       const response = await fetchAuthoritativeBookingStatus(bookingId);
@@ -57,6 +72,7 @@ export default function BookingStatusPage() {
       setErrorStatus(status);
       setErrorMessage(err.message || 'Unable to retrieve reservation status.');
     } finally {
+      inFlightRef.current = false;
       setLoading(false);
       if (isManualRefresh) setIsRefreshing(false);
     }
@@ -71,26 +87,59 @@ export default function BookingStatusPage() {
     }
   }, [authLoading, user, bookingId, loadStatus]);
 
-  // Auto-polling for pending payments (Awaiting PaySuite webhook settlement)
+  // Backoff auto-polling for pending payments (pauses while tab is hidden)
   useEffect(() => {
-    // Only poll if booking is pending or unpaid
-    const shouldPoll = 
-      bookingStatusData && 
-      bookingStatusData.paymentStatus === 'unpaid' && 
+    const isNonRetryableError = errorStatus === 403 || errorStatus === 404;
+    const isPendingSettlement =
+      bookingStatusData &&
+      bookingStatusData.paymentStatus === 'unpaid' &&
       bookingStatusData.status === 'pending' &&
-      pollCount < 20; // Poll for up to 60 seconds (20 x 3s)
+      !isNonRetryableError;
 
-    if (shouldPoll) {
+    const nextDelayMs = isPendingSettlement ? getBookingPollDelayMs(pollCount) : null;
+    if (nextDelayMs === null) {
+      return;
+    }
+
+    const schedulePoll = () => {
+      if (pollIntervalRef.current) {
+        clearTimeout(pollIntervalRef.current);
+        pollIntervalRef.current = null;
+      }
+      if (typeof document !== 'undefined' && document.hidden) {
+        return;
+      }
       pollIntervalRef.current = setTimeout(() => {
-        setPollCount(prev => prev + 1);
+        setPollCount((prev) => prev + 1);
         loadStatus();
-      }, 3000);
+      }, nextDelayMs);
+    };
+
+    schedulePoll();
+
+    const handleVisibilityChange = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        schedulePoll();
+      } else if (pollIntervalRef.current) {
+        clearTimeout(pollIntervalRef.current);
+        pollIntervalRef.current = null;
+      }
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
     }
 
     return () => {
-      if (pollIntervalRef.current) clearTimeout(pollIntervalRef.current);
+      if (pollIntervalRef.current) {
+        clearTimeout(pollIntervalRef.current);
+        pollIntervalRef.current = null;
+      }
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
     };
-  }, [bookingStatusData, pollCount, loadStatus]);
+  }, [bookingStatusData, pollCount, errorStatus, loadStatus]);
 
   // 1. Unauthenticated Gate: Prompt Traveler to Log In
   if (!authLoading && !user) {

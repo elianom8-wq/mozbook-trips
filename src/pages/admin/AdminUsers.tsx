@@ -34,6 +34,9 @@ export default function AdminUsers() {
   const [users, setUsers] = useState<AdminUser[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [hasMore, setHasMore] = useState(false);
 
   // Search & Filter state
   const [searchQuery, setSearchQuery] = useState('');
@@ -53,15 +56,39 @@ export default function AdminUsers() {
     }
   }, [searchParams]);
 
-  const loadUsers = async () => {
+  const loadUsers = async (forceRefresh = false) => {
     try {
-      const data = await adminService.getAllUsers(250);
-      setUsers(data);
+      if (forceRefresh) {
+        adminService.clearCache();
+      }
+      const page = await adminService.getUsersPage({ pageSize: 50, forceRefresh });
+      setUsers(page.items);
+      setNextCursor(page.nextCursor);
+      setHasMore(page.hasMore);
     } catch (err) {
       console.error('Error loading users:', err);
     } finally {
       setLoading(false);
       setRefreshing(false);
+    }
+  };
+
+  const handleLoadMoreUsers = async () => {
+    if (!hasMore || !nextCursor || loadingMore) return;
+    setLoadingMore(true);
+    try {
+      const page = await adminService.getUsersPage({ pageSize: 50, cursor: nextCursor });
+      setUsers((prev) => {
+        const seen = new Set(prev.map((u) => u.uid));
+        const additions = page.items.filter((item) => !seen.has(item.uid));
+        return [...prev, ...additions];
+      });
+      setNextCursor(page.nextCursor);
+      setHasMore(page.hasMore);
+    } catch (err) {
+      console.error('Error loading more users:', err);
+    } finally {
+      setLoadingMore(false);
     }
   };
 
@@ -71,7 +98,7 @@ export default function AdminUsers() {
 
   const handleRefresh = async () => {
     setRefreshing(true);
-    await loadUsers();
+    await loadUsers(true);
   };
 
   const handleSelectRoleFilter = (filter: string) => {
@@ -513,13 +540,25 @@ export default function AdminUsers() {
           )}
 
           {/* Table Footer info */}
-          <div className="p-4 border-t border-slate-800/80 bg-slate-900/30 flex flex-col sm:flex-row items-center justify-between text-[11px] text-slate-500 font-mono gap-2">
+          <div className="p-4 border-t border-slate-800/80 bg-slate-900/30 flex flex-col sm:flex-row items-center justify-between text-[11px] text-slate-500 font-mono gap-3">
             <span>
-              Showing {filteredUsers.length} of {users.length} users
+              Showing {filteredUsers.length} of {users.length} loaded users{hasMore ? ' (more available)' : ''}
             </span>
-            <span className="text-slate-600">
-              Architecture note: Client query capped at 250 records. Production scale will use server-side cursor pagination.
-            </span>
+            <div className="flex items-center gap-3">
+              {hasMore && (
+                <button
+                  type="button"
+                  onClick={handleLoadMoreUsers}
+                  disabled={loadingMore}
+                  className="px-3.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-emerald-400 border border-slate-700 font-bold transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  {loadingMore ? 'Loading...' : 'Load More Users'}
+                </button>
+              )}
+              <span className="text-slate-600 hidden md:inline">
+                Cursor-paginated by document ID (50 per page).
+              </span>
+            </div>
           </div>
         </div>
 

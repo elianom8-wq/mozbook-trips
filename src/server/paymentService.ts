@@ -22,7 +22,11 @@ import {
   serverTimestamp 
 } from 'firebase/firestore';
 import { db } from '../firebase';
-import firebaseConfig from '../../firebase-applet-config.json';
+import {
+  assertServerFirestoreTargetAllowed,
+  getFirestoreRestDocumentUrl,
+  resolveFirebaseEnvironment,
+} from '../config/firebaseEnvironment';
 import { PaymentLedgerEntry, PaySuitePaymentMethod, RefundRecord } from '../types/payment';
 import { 
   requestPaySuitePayment, 
@@ -45,11 +49,13 @@ let adminAppInstance: AdminApp | null = null;
 let adminDbInstance: AdminFirestore | null = null;
 
 export function getPrivilegedFirestore(): AdminFirestore {
+  const resolution = resolveFirebaseEnvironment();
+  assertServerFirestoreTargetAllowed(resolution);
   if (!adminDbInstance) {
     adminAppInstance = getAdminApps().length === 0
-      ? initAdminApp({ projectId: firebaseConfig.projectId })
+      ? initAdminApp({ projectId: resolution.firebaseConfig.projectId })
       : getAdminApps()[0];
-    adminDbInstance = getAdminFirestore(adminAppInstance, firebaseConfig.firestoreDatabaseId);
+    adminDbInstance = getAdminFirestore(adminAppInstance, resolution.firebaseConfig.firestoreDatabaseId);
   }
   return adminDbInstance;
 }
@@ -88,8 +94,11 @@ async function fetchFirestoreDocument(
 ): Promise<{ exists: boolean; data: () => any }> {
   // If user provided a Bearer ID token, query Firestore REST API directly for instant sub-100ms response
   if (idToken) {
+    const url = getFirestoreRestDocumentUrl(coll, id);
+    if (!url) {
+      return { exists: false, data: () => null };
+    }
     try {
-      const url = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents/${coll}/${id}`;
       const res = await fetch(url, {
         headers: { 'Authorization': `Bearer ${idToken}` }
       });

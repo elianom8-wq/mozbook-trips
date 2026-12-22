@@ -14,6 +14,7 @@ import {
   createMasterAdminMiddleware,
   AuthenticatedAdminIdentity
 } from '../../src/server/adminAuth';
+import * as firebaseEnv from '../../src/config/firebaseEnvironment';
 import {
   evaluateSessionTransition,
   commitActiveSessionUid,
@@ -300,6 +301,9 @@ describe('MozBook Post-Fix Security Audit & Regression Verification Suite', () =
         };
       }) as any;
 
+      const restUrlSpy = vi
+        .spyOn(firebaseEnv, 'getFirestoreRestDocumentUrl')
+        .mockImplementation((coll, id) => `http://127.0.0.1:8080/v1/projects/demo-mozbookings-test/databases/(default)/documents/${coll}/${id}`);
       try {
         const context = await resolveAdminContext(caller);
         expect(context).not.toBeNull();
@@ -307,6 +311,7 @@ describe('MozBook Post-Fix Security Audit & Regression Verification Suite', () =
         expect(requestedUrl).toContain(`/documents/admin_profiles/${subAdminUid}`);
         expect(requestedHeaders?.['Authorization']).toBe(`Bearer ${testToken}`);
       } finally {
+        restUrlSpy.mockRestore();
         globalThis.fetch = originalFetch;
       }
     });
@@ -345,6 +350,9 @@ describe('MozBook Post-Fix Security Audit & Regression Verification Suite', () =
         };
       }) as any;
 
+      const restUrlSpy = vi
+        .spyOn(firebaseEnv, 'getFirestoreRestDocumentUrl')
+        .mockImplementation((coll, id) => `http://127.0.0.1:8080/v1/projects/demo-mozbookings-test/databases/(default)/documents/${coll}/${id}`);
       try {
         const context = await resolveAdminContext(caller);
         expect(context).not.toBeNull();
@@ -354,6 +362,7 @@ describe('MozBook Post-Fix Security Audit & Regression Verification Suite', () =
         expect(context?.permissions).not.toContain(ADMIN_PERMISSIONS.ARCHIVE_VIEW);
         expect(context?.permissions).toContain(ADMIN_PERMISSIONS.USERS_VIEW);
       } finally {
+        restUrlSpy.mockRestore();
         globalThis.fetch = originalFetch;
       }
     });

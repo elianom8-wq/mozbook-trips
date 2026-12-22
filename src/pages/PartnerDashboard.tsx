@@ -41,8 +41,6 @@ import {
   CalendarCheck,
   Bell
 } from 'lucide-react';
-import { doc, updateDoc, collection, query, where, getDocs } from 'firebase/firestore';
-import { db } from '../firebase';
 import { useAuth } from '../context/AuthContext';
 import PartnerAuthGate from '../components/PartnerAuthGate';
 import { Listing, getHostListings, getUserVerification, HostVerification, SpecialOffer, calculateDocumentExpiry } from '../services/listingService';
@@ -60,7 +58,6 @@ import { TransportOffering, TransportVehicle } from '../types/transport';
 import { OperatorInventoryDebit } from '../types/payment';
 import QrCodeScannerModal from '../components/QrCodeScannerModal';
 import { 
-  getHostTransportServices, 
   updateTransportService, 
   deleteTransportService 
 } from '../services/transportService';
@@ -68,14 +65,13 @@ import { calculateCommission, MOZBOOK_COMMISSION_PERCENT, PARTNER_SHARE_PERCENT 
 import { 
   getActivitiesTrips, 
   getHostBookings, 
-  getHostEarnings,
   updateBookingStatus,
   handleOperatorInventoryFailure,
   getOperatorDebits,
   updateActivityTrip
 } from '../services/activityTripService';
 import { DmcProfile } from '../types/dmc';
-import { getDmcProfile, getHostTravelPackages } from '../services/dmcService';
+import { getDmcProfile } from '../services/dmcService';
 import { getTodayInMaputoIso, isStrictlyIsoDate } from '../utils/minimumStay';
 
 type DashboardTab = 'overview' | 'accommodations' | 'activities' | 'trips' | 'transport' | 'bookings' | 'clients' | 'earnings' | 'account';
@@ -115,6 +111,14 @@ interface HostNotificationItem {
   createdAt: string;
 }
 
+const toFiniteNumberOrNull = (value: unknown): number | null =>
+  typeof value === 'number' && Number.isFinite(value) ? value : null;
+
+const formatMznOrUnavailable = (value: number | null, isLoading: boolean): string => {
+  if (value !== null) return `MZN ${value.toLocaleString()}`;
+  return isLoading ? 'Loading...' : 'Unavailable';
+};
+
 export default function PartnerDashboard() {
   const { user } = useAuth();
   const navigate = useNavigate();
@@ -145,9 +149,12 @@ export default function PartnerDashboard() {
     pendingMzn: number;
     totalDebitsMzn: number;
     operatorDebitsCount: number;
-    availableForPayoutMzn: number;
+    availableForPayoutMzn: number | null;
     partnerShareGross: number;
     platformFeeMzn: number;
+    completedPayoutsMzn: number | null;
+    completedRefundsMzn: number | null;
+    outstandingLiabilityMzn: number | null;
   }>({
     totalBookingsCount: 0,
     completedCount: 0,
@@ -156,13 +163,14 @@ export default function PartnerDashboard() {
     pendingMzn: 0,
     totalDebitsMzn: 0,
     operatorDebitsCount: 0,
-    availableForPayoutMzn: 0,
+    availableForPayoutMzn: null,
     partnerShareGross: 0,
     platformFeeMzn: 0,
-    completedPayoutsMzn: 0,
-    completedRefundsMzn: 0,
-    outstandingLiabilityMzn: 0
+    completedPayoutsMzn: null,
+    completedRefundsMzn: null,
+    outstandingLiabilityMzn: null
   });
+  const [financialOverviewUnavailable, setFinancialOverviewUnavailable] = useState(false);
   const [verification, setVerification] = useState<HostVerification | null>(null);
   const [dmcProfile, setDmcProfile] = useState<DmcProfile | null>(null);
   const [dmcPackagesCount, setDmcPackagesCount] = useState<number>(0);
@@ -272,7 +280,7 @@ export default function PartnerDashboard() {
   }, [verification, hostDocExpiry]);
 
   const loadPartnerData = async () => {
-    if (!user) {
+    if (!user?.uid) {
       setLoading(false);
       return;
     }
@@ -288,83 +296,27 @@ export default function PartnerDashboard() {
       const userStayBookings = await getHostStayBookings(listingIds);
       setStayBookings(userStayBookings);
 
-      // 3. Fetch Partner's Activities & Trips
-      const userExperiences = await getActivitiesTrips({ hostId: user.uid });
-      setExperiences(userExperiences);
+      // 3. Single host-scoped query for ALL activities_trips (activities, trips, transport, dmc_package)
+      const allHostOfferings = await getActivitiesTrips({ hostId: user.uid });
+      setExperiences(allHostOfferings);
 
-      // 4. Fetch Partner's Transport Services
-      const userTransports = await getHostTransportServices(user.uid);
+      const userTransports = allHostOfferings.filter(
+        (item) => (item as any).type === 'transport'
+      ) as unknown as TransportOffering[];
       setTransports(userTransports);
 
-      // 5. Fetch Activities & Trips Bookings
+      // 4. Fetch Activities & Trips Bookings (once)
       const userExpBookings = await getHostBookings(user.uid);
       setExperienceBookings(userExpBookings);
 
-      // 6. Fetch Operator Debits & Adjustments (Prompt 28)
+      // 5. Fetch Operator Debits & Adjustments (once)
       const debits = await getOperatorDebits(user.uid);
       setOperatorDebitsList(debits);
       const totalDebits = debits
         .filter(d => d.status === 'applied')
         .reduce((sum, d) => sum + (d.debitAmountMzn || 0), 0);
 
-      // 7. Fetch Authoritative Earnings
-      const userEarnings = await getHostEarnings(user.uid);
-      
-      // Calculate accommodation earnings addition (excluding refunded stays)
-      const validStayBookings = userStayBookings.filter(b => 
-        (b.status === 'confirmed' || b.status === 'completed') && 
-        b.paymentStatus !== 'refunded'
-      );
-      const stayEarnedMzn = validStayBookings.reduce((sum, b) => sum + (b.totalAmount || 0), 0);
-      const pendingStayBookings = userStayBookings.filter(b => b.status === 'pending');
-      const pendingStayMzn = pendingStayBookings.reduce((sum, b) => sum + (b.totalAmount || 0), 0);
-
-      // Fetch completed payouts from payout_requests
-      let completedPayoutsMzn = 0;
-      try {
-        const pQuery = query(collection(db, 'payout_requests'), where('hostId', '==', user.uid));
-        const pSnap = await getDocs(pQuery);
-        pSnap.forEach(d => {
-          const p = d.data();
-          if (p.status === 'completed') {
-            completedPayoutsMzn += Number(p.amount || 0);
-          }
-        });
-      } catch (pErr) {
-        console.warn('Could not load payout requests:', pErr);
-      }
-
-      // Fetch completed refunds for host offerings
-      let completedRefundsMzn = 0;
-      try {
-        const rQuery = query(collection(db, 'refunds'), where('hostId', '==', user.uid));
-        const rSnap = await getDocs(rQuery);
-        rSnap.forEach(d => {
-          const r = d.data();
-          if (r.status === 'completed') {
-            completedRefundsMzn += Number(r.amount || 0);
-          }
-        });
-      } catch (rErr) {
-        console.warn('Could not load refunds:', rErr);
-      }
-
-      // Fetch open disputed payments to isolate without blocking undisputed balances
-      let disputedPartnerShareMzn = 0;
-      try {
-        const payQuery = query(collection(db, 'payments'), where('hostId', '==', user.uid), where('status', '==', 'paid'));
-        const paySnap = await getDocs(payQuery);
-        paySnap.forEach(d => {
-          const p = d.data();
-          if (p.isDisputed && p.disputeStatus !== 'resolved') {
-            const amt = Number(p.amount || 0);
-            disputedPartnerShareMzn += calculateCommission(amt).partnerShare;
-          }
-        });
-      } catch (dErr) {
-        console.warn('Could not load disputes:', dErr);
-      }
-
+      // 6. Single authoritative financial overview via backend API
       let loadedFromBackend = false;
       try {
         const token = await user.getIdToken();
@@ -376,6 +328,10 @@ export default function PartnerDashboard() {
           const payload = await apiRes.json();
           if (payload?.success && payload?.summary) {
             const s = payload.summary;
+            const completedPayouts = toFiniteNumberOrNull(s.completedPayoutsMzn);
+            const completedRefunds = toFiniteNumberOrNull(s.completedRefundsMzn);
+            const availableForPayout = toFiniteNumberOrNull(s.availableForPayoutMzn);
+            const outstandingLiability = toFiniteNumberOrNull(s.outstandingLiabilityMzn);
             setEarnings({
               totalBookingsCount: s.totalBookingsCount,
               completedCount: s.completedCount,
@@ -384,63 +340,90 @@ export default function PartnerDashboard() {
               pendingMzn: s.pendingMzn,
               totalDebitsMzn: s.totalDebitsMzn,
               operatorDebitsCount: s.operatorDebitsCount,
-              availableForPayoutMzn: s.availableForPayoutMzn,
+              availableForPayoutMzn: availableForPayout,
               partnerShareGross: s.partnerShareGross,
               platformFeeMzn: s.platformFeeMzn,
-              completedPayoutsMzn: s.completedPayoutsMzn,
-              completedRefundsMzn: s.completedRefundsMzn,
-              outstandingLiabilityMzn: s.outstandingLiabilityMzn,
+              completedPayoutsMzn: completedPayouts,
+              completedRefundsMzn: completedRefunds,
+              outstandingLiabilityMzn: outstandingLiability,
             });
             setPartnerBookingsBreakdown(Array.isArray(payload.bookingsBreakdown) ? payload.bookingsBreakdown : []);
+            setFinancialOverviewUnavailable(
+              completedPayouts === null ||
+              completedRefunds === null ||
+              availableForPayout === null ||
+              outstandingLiability === null
+            );
             loadedFromBackend = true;
           }
         }
       } catch (apiErr) {
-        console.warn('[PartnerDashboard] Backend partner financials unavailable, falling back to host-scoped query:', apiErr);
+        console.warn('[PartnerDashboard] Backend partner financials unavailable, computing partial totals from loaded host records:', apiErr);
       }
 
+      // In-memory-only fallback (no duplicate Firestore reads on payouts/refunds/payments/bookings/debits).
+      // Server-dependent payout/refund/liability fields remain null so unavailable data is never shown as MZN 0.
       if (!loadedFromBackend) {
-        const totalGross = userEarnings.totalEarnedMzn + stayEarnedMzn;
+        const validStayBookings = userStayBookings.filter(b => 
+          (b.status === 'confirmed' || b.status === 'completed') && 
+          b.paymentStatus !== 'refunded'
+        );
+        const stayEarnedMzn = validStayBookings.reduce((sum, b) => sum + (b.totalAmount || 0), 0);
+        const pendingStayBookings = userStayBookings.filter(b => b.status === 'pending');
+        const pendingStayMzn = pendingStayBookings.reduce((sum, b) => sum + (b.totalAmount || 0), 0);
+
+        const validExpBookings = userExpBookings.filter(b =>
+          (b.status === 'confirmed' || b.status === 'completed') &&
+          b.paymentStatus !== 'refunded'
+        );
+        const pendingExpBookings = userExpBookings.filter(b => b.status === 'pending');
+        const expEarnedMzn = validExpBookings.reduce((sum, b) => sum + (b.totalMzn || 0), 0);
+        const pendingExpMzn = pendingExpBookings.reduce((sum, b) => sum + (b.totalMzn || 0), 0);
+
+        const totalGross = expEarnedMzn + stayEarnedMzn;
         const commissionBreakdown = calculateCommission(totalGross);
         const partnerShare = commissionBreakdown.partnerShare;
-        const totalDeductions = totalDebits + completedPayoutsMzn + disputedPartnerShareMzn;
-        const netPayout = Math.max(0, partnerShare - totalDeductions);
-        const outstandingLiability = totalDeductions > partnerShare ? totalDeductions - partnerShare : 0;
 
         setEarnings({
-          totalBookingsCount: userEarnings.totalBookingsCount + userStayBookings.length,
-          completedCount: userEarnings.completedCount + validStayBookings.length,
-          pendingCount: userEarnings.pendingCount + pendingStayBookings.length,
+          totalBookingsCount: userExpBookings.length + userStayBookings.length,
+          completedCount: validExpBookings.length + validStayBookings.length,
+          pendingCount: pendingExpBookings.length + pendingStayBookings.length,
           totalEarnedMzn: totalGross,
-          pendingMzn: userEarnings.pendingMzn + pendingStayMzn,
+          pendingMzn: pendingExpMzn + pendingStayMzn,
           totalDebitsMzn: totalDebits,
           operatorDebitsCount: debits.length,
-          availableForPayoutMzn: netPayout,
+          availableForPayoutMzn: null,
           partnerShareGross: partnerShare,
           platformFeeMzn: commissionBreakdown.commissionAmount,
-          completedPayoutsMzn,
-          completedRefundsMzn,
-          outstandingLiabilityMzn: outstandingLiability
+          completedPayoutsMzn: null,
+          completedRefundsMzn: null,
+          outstandingLiabilityMzn: null
         });
+        setPartnerBookingsBreakdown([]);
+        setFinancialOverviewUnavailable(true);
       }
 
-      // 8. Fetch Verification Status
+      // 7. Fetch Verification Status
       const userVerif = await getUserVerification(user.uid);
       setVerification(userVerif);
 
-      // 9. Fetch Travel / DMC Profile & Active Packages
+      // 8. Fetch Travel / DMC Profile & derive active packages count from already-loaded offerings
       try {
         const dmc = await getDmcProfile(user.uid);
         setDmcProfile(dmc);
         if (dmc) {
-          const pkgs = await getHostTravelPackages(user.uid);
-          setDmcPackagesCount(pkgs.length);
+          const pkgCount = allHostOfferings.filter(
+            (item) => (item as any).type === 'dmc_package'
+          ).length;
+          setDmcPackagesCount(pkgCount);
+        } else {
+          setDmcPackagesCount(0);
         }
       } catch (dmcErr) {
         console.warn('Could not load DMC profile in partner dashboard:', dmcErr);
       }
 
-      // 10. Fetch Authoritative Host Booking Notifications
+      // 9. Fetch Authoritative Host Booking Notifications
       try {
         const token = await user.getIdToken();
         const notifRes = await fetch('/api/partner/notifications', {
@@ -489,9 +472,10 @@ export default function PartnerDashboard() {
     }
   };
 
+  const currentUserId = user?.uid ?? null;
   useEffect(() => {
     loadPartnerData();
-  }, [user]);
+  }, [currentUserId]);
 
   // Derived Activities vs Trips
   const activitiesList = experiences.filter(e => e.type === 'activity');
@@ -1198,12 +1182,26 @@ export default function PartnerDashboard() {
             <span className="text-[11px] text-emerald-800 font-medium">Confirmed & completed</span>
           </div>
 
-          <div className="bg-white rounded-2xl border-2 border-emerald-500 p-4 space-y-1 shadow-2xs bg-gradient-to-br from-white to-emerald-50/40">
-            <span className="text-[11px] font-bold uppercase tracking-wider text-[#009A60] block">Available Payout</span>
-            <div className="text-2xl font-black text-[#009A60]">
-              MZN {earnings.availableForPayoutMzn.toLocaleString()}
+          <div className={`bg-white rounded-2xl border-2 p-4 space-y-1 shadow-2xs ${
+            earnings.availableForPayoutMzn === null && !loading
+              ? 'border-amber-300 bg-gradient-to-br from-white to-amber-50/50'
+              : 'border-emerald-500 bg-gradient-to-br from-white to-emerald-50/40'
+          }`}>
+            <span className={`text-[11px] font-bold uppercase tracking-wider block ${
+              earnings.availableForPayoutMzn === null && !loading ? 'text-amber-800' : 'text-[#009A60]'
+            }`}>Available Payout</span>
+            <div className={`text-2xl font-black ${
+              earnings.availableForPayoutMzn === null && !loading ? 'text-amber-700' : 'text-[#009A60]'
+            }`}>
+              {formatMznOrUnavailable(earnings.availableForPayoutMzn, loading)}
             </div>
-            <span className="text-[10px] text-emerald-700 font-medium">Partner share ({PARTNER_SHARE_PERCENT}%) · {MOZBOOK_COMMISSION_PERCENT}% MozBook commission</span>
+            <span className={`text-[10px] font-medium ${
+              earnings.availableForPayoutMzn === null && !loading ? 'text-amber-800' : 'text-emerald-700'
+            }`}>
+              {earnings.availableForPayoutMzn === null && !loading
+                ? `Payout & refund data unavailable · ${PARTNER_SHARE_PERCENT}% partner share`
+                : `Partner share (${PARTNER_SHARE_PERCENT}%) · ${MOZBOOK_COMMISSION_PERCENT}% MozBook commission`}
+            </span>
           </div>
 
         </div>
@@ -2757,13 +2755,55 @@ export default function PartnerDashboard() {
               </span>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-              <div className="bg-white rounded-3xl border-2 border-emerald-500 p-5 space-y-1 shadow-2xs bg-gradient-to-br from-white to-emerald-50/40">
-                <span className="text-[11px] font-bold uppercase tracking-wider text-[#009A60]">Available for Payout</span>
-                <div className="text-2xl font-black text-[#009A60]">
-                  MZN {earnings.availableForPayoutMzn.toLocaleString()}
+            {/* Unavailable Financial Overview Notice */}
+            {financialOverviewUnavailable && !loading && (
+              <div
+                role="alert"
+                className="bg-amber-50 border border-amber-300 text-amber-950 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+              >
+                <div className="flex items-start gap-3">
+                  <AlertTriangle size={18} className="text-amber-600 shrink-0 mt-0.5" />
+                  <div className="space-y-0.5">
+                    <span className="font-bold text-amber-950 block">
+                      Payout &amp; Refund Totals Currently Unavailable
+                    </span>
+                    <p className="text-[11px] text-amber-900 leading-relaxed">
+                      Completed payouts, completed refunds, and final available payout could not be retrieved from the financial overview service. These figures are marked as <strong>Unavailable</strong> rather than zero. Gross revenue, your {PARTNER_SHARE_PERCENT}% partner share, {MOZBOOK_COMMISSION_PERCENT}% MozBookings commission, and inventory debits remain calculated from your loaded bookings and debit records.
+                    </p>
+                  </div>
                 </div>
-                <span className="text-[11px] text-emerald-800">Net payout after commission & debits</span>
+                <button
+                  type="button"
+                  onClick={loadPartnerData}
+                  className="shrink-0 px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold transition-colors cursor-pointer flex items-center gap-1.5 self-start sm:self-auto"
+                >
+                  <RefreshCw size={13} />
+                  <span>Retry</span>
+                </button>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              <div className={`bg-white rounded-3xl border-2 p-5 space-y-1 shadow-2xs ${
+                earnings.availableForPayoutMzn === null && !loading
+                  ? 'border-amber-300 bg-gradient-to-br from-white to-amber-50/50'
+                  : 'border-emerald-500 bg-gradient-to-br from-white to-emerald-50/40'
+              }`}>
+                <span className={`text-[11px] font-bold uppercase tracking-wider ${
+                  earnings.availableForPayoutMzn === null && !loading ? 'text-amber-800' : 'text-[#009A60]'
+                }`}>Available for Payout</span>
+                <div className={`text-2xl font-black ${
+                  earnings.availableForPayoutMzn === null && !loading ? 'text-amber-700' : 'text-[#009A60]'
+                }`}>
+                  {formatMznOrUnavailable(earnings.availableForPayoutMzn, loading)}
+                </div>
+                <span className={`text-[11px] ${
+                  earnings.availableForPayoutMzn === null && !loading ? 'text-amber-800' : 'text-emerald-800'
+                }`}>
+                  {earnings.availableForPayoutMzn === null && !loading
+                    ? 'Awaiting payout & refund ledger'
+                    : 'Net payout after commission & debits'}
+                </span>
               </div>
 
               <div className="bg-white rounded-3xl border border-gray-200 p-5 space-y-1 shadow-2xs">
@@ -2911,16 +2951,31 @@ export default function PartnerDashboard() {
                     Inventory Debits: <strong>MZN {earnings.totalDebitsMzn.toLocaleString()}</strong>
                   </span>
                   <span>−</span>
-                  <span className="bg-white px-2.5 py-1 rounded-lg border border-gray-200 text-blue-700">
-                    Completed Payouts: <strong>MZN {earnings.completedPayoutsMzn.toLocaleString()}</strong>
+                  <span className={`bg-white px-2.5 py-1 rounded-lg border ${
+                    earnings.completedPayoutsMzn === null && !loading
+                      ? 'border-amber-300 text-amber-800'
+                      : 'border-gray-200 text-blue-700'
+                  }`}>
+                    Completed Payouts: <strong>{formatMznOrUnavailable(earnings.completedPayoutsMzn, loading)}</strong>
+                  </span>
+                  <span className={`bg-white px-2.5 py-1 rounded-lg border ${
+                    earnings.completedRefundsMzn === null && !loading
+                      ? 'border-amber-300 text-amber-800'
+                      : 'border-gray-200 text-gray-700'
+                  }`}>
+                    Completed Refunds: <strong>{formatMznOrUnavailable(earnings.completedRefundsMzn, loading)}</strong>
                   </span>
                   <span>=</span>
-                  <span className="bg-emerald-600 text-white px-3 py-1 rounded-lg font-bold shadow-2xs">
-                    Net Available Payout: <strong>MZN {earnings.availableForPayoutMzn.toLocaleString()}</strong>
+                  <span className={`px-3 py-1 rounded-lg font-bold shadow-2xs ${
+                    earnings.availableForPayoutMzn === null && !loading
+                      ? 'bg-amber-100 text-amber-900 border border-amber-300'
+                      : 'bg-emerald-600 text-white'
+                  }`}>
+                    Net Available Payout: <strong>{formatMznOrUnavailable(earnings.availableForPayoutMzn, loading)}</strong>
                   </span>
                 </div>
 
-                {earnings.outstandingLiabilityMzn > 0 && (
+                {earnings.outstandingLiabilityMzn !== null && earnings.outstandingLiabilityMzn > 0 && (
                   <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-amber-900 text-xs flex items-center gap-2 mt-2">
                     <AlertTriangle size={15} className="text-amber-600 shrink-0" />
                     <span>
@@ -2928,6 +2983,12 @@ export default function PartnerDashboard() {
                       Previous disbursements and accountability debits currently exceed new earnings. This will offset future bookings.
                     </span>
                   </div>
+                )}
+
+                {financialOverviewUnavailable && !loading && (
+                  <p className="text-[11px] text-amber-800 font-medium mt-1.5">
+                    Note: Outstanding recovery balance and completed payout/refund totals are unavailable until the financial overview service responds.
+                  </p>
                 )}
 
                 <p className="text-[11px] text-gray-500 italic mt-1.5">

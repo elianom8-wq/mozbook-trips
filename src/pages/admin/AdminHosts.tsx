@@ -60,9 +60,9 @@ export default function AdminHosts() {
     }
   }, [searchParams]);
 
-  const loadHosts = async () => {
+  const loadHosts = async (forceRefresh = false) => {
     try {
-      const data = await adminService.getAllHosts();
+      const data = await adminService.getAllHosts({ forceRefresh });
       setHosts(data);
     } catch (err) {
       console.error('Error loading hosts:', err);
@@ -78,7 +78,7 @@ export default function AdminHosts() {
 
   const handleRefresh = async () => {
     setRefreshing(true);
-    await loadHosts();
+    await loadHosts(true);
   };
 
   const handleSelectStatusFilter = (filter: string) => {

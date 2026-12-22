@@ -35,6 +35,14 @@ import {
   Layers
 } from 'lucide-react';
 import CameraCaptureModal from './CameraCaptureModal';
+import {
+  assertNoInlineBase64Images,
+  deleteStoragePaths,
+  ImageStorageMetadata,
+  isInlineBase64Image,
+  uploadOptimizedImage,
+  validateUploadImageFile,
+} from '../services/imageOptimizationService';
 import { LodgeAccommodation, SpecialOffer } from '../services/listingService';
 import { 
   LODGE_ACCOMMODATION_PRESETS, 
@@ -60,6 +68,8 @@ export interface AccommodationUnitManagerProps {
   lodgeSpecialOffer?: SpecialOffer | null;
   onSyncBasePrice?: (suggestedPrice: number) => void;
   propertyTypeTitle?: string;
+  userId?: string;
+  listingScopeId?: string;
 }
 
 export default function AccommodationUnitManager({
@@ -68,11 +78,18 @@ export default function AccommodationUnitManager({
   currency = 'MZN',
   lodgeSpecialOffer,
   onSyncBasePrice,
-  propertyTypeTitle = 'Accommodation'
+  propertyTypeTitle = 'Accommodation',
+  userId,
+  listingScopeId = 'stay_units',
 }: AccommodationUnitManagerProps) {
   // Modal / Editor State
   const [isEditorOpen, setIsEditorOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [uploadingPhotos, setUploadingPhotos] = useState(false);
+  const [photoUploadProgress, setPhotoUploadProgress] = useState(0);
+  const [photoUploadError, setPhotoUploadError] = useState<string | null>(null);
+  const [photoStoragePathsByUrl, setPhotoStoragePathsByUrl] = useState<Record<string, string[]>>({});
+  const [unitPhotoMetadata, setUnitPhotoMetadata] = useState<Record<string, ImageStorageMetadata>>({});
 
   // Form Fields for the current accommodation unit being created/edited
   const [canonicalUnitType, setCanonicalUnitType] = useState<UnitTypeId>('ROOM');
@@ -331,35 +348,90 @@ export default function AccommodationUnitManager({
     }
   };
 
+  const uploadAndAppendUnitPhoto = async (input: File | Blob) => {
+    if (!userId) {
+      setPhotoUploadError('Please sign in before uploading unit photos.');
+      return;
+    }
+    const check = validateUploadImageFile(input, {
+      fileName: (input as File).name || 'unit_photo.jpg',
+    });
+    if (!check.valid) {
+      setPhotoUploadError(check.error || 'Unsupported image file.');
+      return;
+    }
+    setPhotoUploadError(null);
+    setUploadingPhotos(true);
+    setPhotoUploadProgress(5);
+    try {
+      const metadata = await uploadOptimizedImage(
+        input,
+        {
+          category: 'listings',
+          userId,
+          scopeId: listingScopeId,
+          variants: ['thumbnail', 'card', 'gallery', 'full'],
+          fileName: (input as File).name || 'unit_photo.jpg',
+        },
+        (pct) => setPhotoUploadProgress(pct)
+      );
+      const url = metadata.variants.gallery || metadata.url;
+      const paths = Object.values(metadata.storagePaths).filter(Boolean) as string[];
+      setPhotoStoragePathsByUrl((prev) => ({ ...prev, [url]: paths }));
+      setUnitPhotoMetadata((prev) => ({ ...prev, [url]: metadata }));
+      setPhotos((prev) => [...prev, url]);
+    } catch (err: any) {
+      setPhotoUploadError(err?.message || 'Unit photo upload failed. Please retry.');
+    } finally {
+      setUploadingPhotos(false);
+      setPhotoUploadProgress(0);
+    }
+  };
+
   // Photo handlers
   const handleAddPhotoUrl = () => {
-    if (!photoUrlInput.trim()) return;
-    setPhotos([...photos, photoUrlInput.trim()]);
+    const trimmed = photoUrlInput.trim();
+    if (!trimmed) return;
+    if (isInlineBase64Image(trimmed)) {
+      setPhotoUploadError('Inline base64 image data URLs are not allowed. Please upload files directly or paste an HTTPS URL.');
+      return;
+    }
+    setPhotoUploadError(null);
+    setPhotos([...photos, trimmed]);
     setPhotoUrlInput('');
   };
 
   const handleRemovePhoto = (index: number) => {
+    const targetUrl = photos[index];
+    if (targetUrl && userId && photoStoragePathsByUrl[targetUrl]?.length) {
+      void deleteStoragePaths(photoStoragePathsByUrl[targetUrl], userId);
+    }
     setPhotos(photos.filter((_, i) => i !== index));
   };
 
-  const handleCameraCapture = (dataUrl: string) => {
-    setPhotos(prev => [...prev, dataUrl]);
+  const handleCameraCapture = (dataUrl: string, fileBlob?: Blob) => {
+    setCameraModalOpen(false);
+    if (fileBlob) {
+      void uploadAndAppendUnitPhoto(fileBlob);
+      return;
+    }
+    if (!isInlineBase64Image(dataUrl)) {
+      setPhotos((prev) => [...prev, dataUrl]);
+      return;
+    }
+    fetch(dataUrl)
+      .then((res) => res.blob())
+      .then((blob) => uploadAndAppendUnitPhoto(blob))
+      .catch(() => setPhotoUploadError('Failed to process captured photo for upload.'));
   };
 
-  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
-    if (!files || files.length === 0) return;
-    for (let i = 0; i < files.length; i++) {
-      const file = files[i];
-      const reader = new FileReader();
-      reader.onload = (event) => {
-        if (event.target?.result) {
-          setPhotos(prev => [...prev, event.target!.result as string]);
-        }
-      };
-      reader.readAsDataURL(file);
-    }
     e.target.value = '';
+    if (!files || files.length === 0) return;
+    for (const file of Array.from<File>(files)) {
+      await uploadAndAppendUnitPhoto(file);
+    }
   };
 
   // Save Accommodation Unit
@@ -384,6 +456,13 @@ export default function AccommodationUnitManager({
 
     if (photos.length === 0) {
       setErrorMsg('Please add at least one photo for this accommodation unit.');
+      return;
+    }
+
+    try {
+      assertNoInlineBase64Images(photos, `Accommodation unit "${finalName}" photos`);
+    } catch (base64Err: any) {
+      setErrorMsg(base64Err?.message || 'Unit photos must be uploaded to Storage before saving.');
       return;
     }
 
@@ -1385,6 +1464,28 @@ export default function AccommodationUnitManager({
                     Add URL
                   </button>
                 </div>
+
+                {/* Upload Progress & Error State */}
+                {uploadingPhotos && (
+                  <div className="space-y-1">
+                    <div className="w-full h-1.5 bg-gray-200 rounded-full overflow-hidden">
+                      <div
+                        className="h-full bg-[#009A60] transition-all duration-200"
+                        style={{ width: `${photoUploadProgress}%` }}
+                      />
+                    </div>
+                    <p className="text-[11px] text-gray-500">
+                      Optimizing and uploading unit photo ({photoUploadProgress}%)...
+                    </p>
+                  </div>
+                )}
+
+                {photoUploadError && (
+                  <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-700 flex items-start gap-2">
+                    <AlertCircle size={14} className="shrink-0 mt-0.5" />
+                    <span>{photoUploadError}</span>
+                  </div>
+                )}
 
                 {/* Photos Thumbnail Grid */}
                 <div className="grid grid-cols-3 sm:grid-cols-4 gap-2 pt-1">

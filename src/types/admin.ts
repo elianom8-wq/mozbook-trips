@@ -101,7 +101,7 @@ export interface AdminProperty {
   hostPhoto?: string;
   isHostVerified?: boolean;
   images: string[];
-  labeledImages?: { url: string; label?: string }[];
+  labeledImages?: { url?: string; imageIndex?: number; label?: string }[];
   coordinates?: { lat: number; lng: number };
   minNights?: number | null;
   availableFrom?: string | null;

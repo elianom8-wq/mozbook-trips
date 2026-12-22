@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { 
   ShieldCheck, 
@@ -43,6 +43,10 @@ import {
 import DocumentSlotUpload from '../components/DocumentSlotUpload';
 import DocumentExpiryTracker from '../components/DocumentExpiryTracker';
 import MozBookLogo from '../components/MozBookLogo';
+import {
+  assertNoInlineBase64Images,
+  ImageStorageMetadata,
+} from '../services/imageOptimizationService';
 
 const DOC_TYPES: { id: DocType; label: string; description: string; example: string }[] = [
   {
@@ -84,9 +88,18 @@ export default function HostVerificationPage() {
   const [docType, setDocType] = useState<DocType>('national_id');
   const [docNumber, setDocNumber] = useState('');
   
-  // Document photos
+  // Document photos (stored in private Firebase Storage)
+  const verificationScopeIdRef = useRef<string>(
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? `kyc_${crypto.randomUUID()}`
+      : `kyc_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+  );
   const [docFrontPhotoUrl, setDocFrontPhotoUrl] = useState('');
   const [docBackPhotoUrl, setDocBackPhotoUrl] = useState('');
+  const [ocrFrontImage, setOcrFrontImage] = useState('');
+  const [ocrBackImage, setOcrBackImage] = useState('');
+  const [docFrontMetadata, setDocFrontMetadata] = useState<ImageStorageMetadata | null>(null);
+  const [docBackMetadata, setDocBackMetadata] = useState<ImageStorageMetadata | null>(null);
 
   // Expiration & validation state
   const [expiryDate, setExpiryDate] = useState('');
@@ -277,8 +290,8 @@ export default function HostVerificationPage() {
     try {
       const res = await extractDocumentData({
         docType,
-        frontImage: docFrontPhotoUrl,
-        backImage: docBackPhotoUrl,
+        frontImage: ocrFrontImage || docFrontPhotoUrl,
+        backImage: ocrBackImage || docBackPhotoUrl,
       });
 
       if (res.success && res.extracted) {
@@ -388,6 +401,17 @@ export default function HostVerificationPage() {
     setError(null);
 
     try {
+      assertNoInlineBase64Images(
+        {
+          docFrontPhotoUrl: docFrontPhotoUrl.trim(),
+          docBackPhotoUrl: docBackPhotoUrl.trim(),
+        },
+        'Host verification documents'
+      );
+
+      const frontStoragePath = docFrontMetadata?.storagePaths?.full || docFrontMetadata?.storagePaths?.thumbnail;
+      const backStoragePath = docBackMetadata?.storagePaths?.full || docBackMetadata?.storagePaths?.thumbnail;
+
       const docId = await submitHostVerification({
         userId: user.uid,
         userEmail: user.email || 'host@mozbook.mz',
@@ -395,9 +419,12 @@ export default function HostVerificationPage() {
         phoneNumber: phoneNumber.trim(),
         docType,
         docNumber: docNumber.trim(),
-        docPhotoUrl: docFrontPhotoUrl.trim(),
         docFrontPhotoUrl: docFrontPhotoUrl.trim(),
         docBackPhotoUrl: docBackPhotoUrl.trim(),
+        docFrontStoragePath: frontStoragePath,
+        docBackStoragePath: backStoragePath,
+        docFrontMetadata: docFrontMetadata || undefined,
+        docBackMetadata: docBackMetadata || undefined,
         expiryDate: expiryDate.trim(),
         issueDate: issueDate.trim(),
         dateOfBirth: dateOfBirth.trim(),
@@ -894,6 +921,10 @@ export default function HostVerificationPage() {
                   setExtractionSuccess(false);
                 }}
                 captureTitle={isPassport ? 'Capture Passport Main Page' : 'Capture Document Front'}
+                userId={user?.uid}
+                verificationScopeId={verificationScopeIdRef.current}
+                onOcrSourceReady={setOcrFrontImage}
+                onUploadMetadataChange={setDocFrontMetadata}
               />
 
               {!isPassport && (
@@ -907,6 +938,10 @@ export default function HostVerificationPage() {
                     setExtractionSuccess(false);
                   }}
                   captureTitle="Capture Document Back"
+                  userId={user?.uid}
+                  verificationScopeId={verificationScopeIdRef.current}
+                  onOcrSourceReady={setOcrBackImage}
+                  onUploadMetadataChange={setDocBackMetadata}
                 />
               )}
             </div>

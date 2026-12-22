@@ -47,6 +47,9 @@ export default function AdminProperties() {
   const [properties, setProperties] = useState<AdminProperty[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [hasMore, setHasMore] = useState(false);
 
   // Search & Filter state
   const [searchQuery, setSearchQuery] = useState('');
@@ -95,15 +98,39 @@ export default function AdminProperties() {
     if (hParam !== null) setActiveHostFilter(hParam);
   }, [searchParams]);
 
-  const loadProperties = async () => {
+  const loadProperties = async (forceRefresh = false) => {
     try {
-      const data = await adminService.getAllProperties();
-      setProperties(data);
+      if (forceRefresh) {
+        adminService.clearCache();
+      }
+      const page = await adminService.getPropertiesPage({ pageSize: 50, forceRefresh });
+      setProperties(page.items);
+      setNextCursor(page.nextCursor);
+      setHasMore(page.hasMore);
     } catch (err) {
       console.error('Error loading properties:', err);
     } finally {
       setLoading(false);
       setRefreshing(false);
+    }
+  };
+
+  const handleLoadMoreProperties = async () => {
+    if (!hasMore || !nextCursor || loadingMore) return;
+    setLoadingMore(true);
+    try {
+      const page = await adminService.getPropertiesPage({ pageSize: 50, cursor: nextCursor });
+      setProperties((prev) => {
+        const seen = new Set(prev.map((p) => p.id));
+        const additions = page.items.filter((item) => !seen.has(item.id));
+        return [...prev, ...additions];
+      });
+      setNextCursor(page.nextCursor);
+      setHasMore(page.hasMore);
+    } catch (err) {
+      console.error('Error loading more properties:', err);
+    } finally {
+      setLoadingMore(false);
     }
   };
 
@@ -113,7 +140,7 @@ export default function AdminProperties() {
 
   const handleRefresh = async () => {
     setRefreshing(true);
-    await loadProperties();
+    await loadProperties(true);
   };
 
   const handleSelectStatusFilter = (st: string) => {
@@ -782,13 +809,25 @@ export default function AdminProperties() {
           )}
 
           {/* Table Footer info */}
-          <div className="p-4 border-t border-slate-800/80 bg-slate-900/30 flex flex-col sm:flex-row items-center justify-between text-[11px] text-slate-500 font-mono gap-2">
+          <div className="p-4 border-t border-slate-800/80 bg-slate-900/30 flex flex-col sm:flex-row items-center justify-between text-[11px] text-slate-500 font-mono gap-3">
             <span>
-              Showing {filteredProperties.length} of {properties.length} property records
+              Showing {filteredProperties.length} of {properties.length} loaded property records{hasMore ? ' (more available)' : ''}
             </span>
-            <span className="text-slate-600">
-              Operational property directory synthesized from listings and real booking reservations.
-            </span>
+            <div className="flex items-center gap-3">
+              {hasMore && (
+                <button
+                  type="button"
+                  onClick={handleLoadMoreProperties}
+                  disabled={loadingMore}
+                  className="px-3.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-emerald-400 border border-slate-700 font-bold transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  {loadingMore ? 'Loading...' : 'Load More Properties'}
+                </button>
+              )}
+              <span className="text-slate-600 hidden md:inline">
+                All statuses included via cursor pagination.
+              </span>
+            </div>
           </div>
         </div>
 

@@ -6,7 +6,8 @@ export default defineConfig({
     globals: true,
     environment: 'node',
     include: ['tests/**/*.test.ts'],
-    exclude: ['node_modules', 'dist'],
+    exclude: ['node_modules', 'dist', 'tests/**/*.emulator.test.ts'],
+    setupFiles: ['./tests/setup/firebase-mock.ts'],
     coverage: {
       provider: 'v8',
       reporter: ['text', 'json', 'html'],

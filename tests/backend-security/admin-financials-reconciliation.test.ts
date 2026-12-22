@@ -259,7 +259,7 @@ describe('Admin Dashboard Stage 3: Financials & Reconciliation Dashboard Verific
 
     it('verifies adminService exposes getFinancialSummary with fallback', () => {
       const serviceContent = fs.readFileSync(adminServicePath, 'utf-8');
-      expect(serviceContent).toContain('getFinancialSummary()');
+      expect(serviceContent).toMatch(/getFinancialSummary\s*\(/);
       expect(serviceContent).toContain('/api/admin/financials/overview');
       expect(serviceContent).toContain('AdminFinancialSummary');
       expect(serviceContent).toContain('AdminFinancialTransaction');

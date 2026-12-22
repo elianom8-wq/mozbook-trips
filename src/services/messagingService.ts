@@ -10,11 +10,11 @@ import {
   onSnapshot,
   orderBy,
   limit,
+  limitToLast,
   serverTimestamp
 } from 'firebase/firestore';
 import { onAuthStateChanged } from 'firebase/auth';
-import { auth, db } from '../firebase';
-import firebaseConfig from '../../firebase-applet-config.json';
+import { auth, db, firebaseEnvironment } from '../firebase';
 import {
   Conversation,
   Message,
@@ -34,8 +34,8 @@ function logMessagingDiagnostic(
   error?: any
 ): void {
   const currentAuthUser = auth.currentUser;
-  const projectId = (db.app.options as any)?.projectId || (firebaseConfig as any)?.projectId || 'unknown';
-  const databaseId = (firebaseConfig as any)?.firestoreDatabaseId || 'default';
+  const projectId = (db.app.options as any)?.projectId || firebaseEnvironment?.firebaseConfig?.projectId || 'unknown';
+  const databaseId = firebaseEnvironment?.firebaseConfig?.firestoreDatabaseId || 'default';
   const isAuthInitialized = !!currentAuthUser;
   const isTargetMatching = currentAuthUser && targetUserId ? currentAuthUser.uid === targetUserId : false;
 
@@ -297,207 +297,345 @@ export function consolidateConversationsForDisplay(
   });
 }
 
+export const DEFAULT_CONVERSATIONS_LIMIT = 50;
+export const MAX_CONVERSATIONS_LIMIT = 100;
+export const DEFAULT_MESSAGES_LIMIT = 100;
+export const MAX_MESSAGES_LIMIT = 300;
+const MAX_UNREAD_MARK_LIMIT = 50;
+
+type AuthStateListener = (user: typeof auth.currentUser) => void;
+const sharedAuthListeners = new Set<AuthStateListener>();
+let sharedAuthUnsubscribe: (() => void) | null = null;
+
+function subscribeToSharedAuthState(listener: AuthStateListener): () => void {
+  sharedAuthListeners.add(listener);
+  if (!sharedAuthUnsubscribe) {
+    sharedAuthUnsubscribe = onAuthStateChanged(auth, (currentUser) => {
+      sharedAuthListeners.forEach((cb) => {
+        try {
+          cb(currentUser);
+        } catch (err) {
+          console.warn('[messagingService] Auth listener callback error:', err);
+        }
+      });
+    });
+  } else {
+    listener(auth.currentUser);
+  }
+
+  return () => {
+    sharedAuthListeners.delete(listener);
+    if (sharedAuthListeners.size === 0 && sharedAuthUnsubscribe) {
+      sharedAuthUnsubscribe();
+      sharedAuthUnsubscribe = null;
+    }
+  };
+}
+
+type SharedConversationStream = {
+  subscribers: Set<(conversations: Conversation[]) => void>;
+  latest: Conversation[];
+  cleanup: () => void;
+};
+
+const sharedConversationStreams = new Map<string, SharedConversationStream>();
+
+type SharedMessageStream = {
+  subscribers: Set<(messages: Message[]) => void>;
+  latest: Message[];
+  cleanup: () => void;
+};
+
+const sharedMessageStreams = new Map<string, SharedMessageStream>();
+
 /**
- * Subscribe in real time to all conversations involving the specified user
+ * Subscribe in real time to conversations involving the specified user (bounded & shared)
  */
 export function subscribeToUserConversations(
   userId: string,
   _userName: string,
-  onUpdate: (conversations: Conversation[]) => void
+  onUpdate: (conversations: Conversation[]) => void,
+  options?: { maxResults?: number }
 ): () => void {
   if (!userId) {
     onUpdate([]);
     return () => {};
   }
 
-  let unsubscribeFirestore: (() => void) | null = null;
-  let isSubscribed = true;
+  const maxResults = Math.min(
+    Math.max(options?.maxResults ?? DEFAULT_CONVERSATIONS_LIMIT, 1),
+    MAX_CONVERSATIONS_LIMIT
+  );
+  const streamKey = `${userId}:${maxResults}`;
 
-  // Immediate local cache emission for fast render
-  let cached = getLocalConversations(userId);
-  onUpdate(consolidateConversationsForDisplay(cached, userId));
+  let stream = sharedConversationStreams.get(streamKey);
+  if (!stream) {
+    let unsubscribeFirestore: (() => void) | null = null;
+    let isSubscribed = true;
 
-  const initFirestoreSubscription = (authUid: string) => {
-    if (!isSubscribed) return;
-    if (unsubscribeFirestore) {
-      unsubscribeFirestore();
-      unsubscribeFirestore = null;
-    }
+    // Immediate local cache emission for fast render
+    let cached = getLocalConversations(userId);
+    const initialList = consolidateConversationsForDisplay(cached, userId);
 
-    try {
-      const convRef = collection(db, 'conversations');
-      const q = query(
-        convRef,
-        where('participantIds', 'array-contains', authUid)
-      );
+    const newStream: SharedConversationStream = {
+      subscribers: new Set(),
+      latest: initialList,
+      cleanup: () => {},
+    };
 
-      unsubscribeFirestore = onSnapshot(
-        q,
-        (snapshot) => {
-          const remoteList: Conversation[] = [];
-          snapshot.forEach((docSnap) => {
-            const data = docSnap.data() as Conversation;
-            if (isLegitimateConversation(data)) {
-              remoteList.push({
-                ...data,
-                id: docSnap.id
-              });
-            }
-          });
-
-          // Merge remote with local cache for this user
-          const combinedMap = new Map<string, Conversation>();
-          cached.forEach((c) => combinedMap.set(c.id, c));
-          remoteList.forEach((c) => combinedMap.set(c.id, c));
-
-          const rawList = Array.from(combinedMap.values());
-          const consolidated = consolidateConversationsForDisplay(rawList, authUid);
-
-          saveLocalConversations(authUid, consolidated);
-          onUpdate(consolidated);
-        },
-        (error) => {
-          logMessagingDiagnostic('subscribeToUserConversations.onSnapshot', authUid, error);
-          if (error?.code !== 'permission-denied') {
-            console.warn('[messagingService] Firestore conversation subscription fallback to local cache:', error);
-          }
-          const consolidatedCached = consolidateConversationsForDisplay(cached, authUid);
-          onUpdate(consolidatedCached);
+    const emitAll = (conversations: Conversation[]) => {
+      newStream.latest = conversations;
+      newStream.subscribers.forEach((cb) => {
+        try {
+          cb(conversations);
+        } catch (cbErr) {
+          console.warn('[messagingService] Subscriber callback error:', cbErr);
         }
-      );
-    } catch (err) {
-      logMessagingDiagnostic('subscribeToUserConversations.setup', authUid, err);
-      console.warn('[messagingService] Failed to establish Firestore listener:', err);
-      const consolidatedCached = consolidateConversationsForDisplay(cached, authUid);
-      onUpdate(consolidatedCached);
-    }
-  };
+      });
+    };
 
-  // If already authenticated and matches requested userId, initialize immediately
-  if (auth.currentUser && auth.currentUser.uid === userId) {
-    initFirestoreSubscription(auth.currentUser.uid);
-  }
-
-  // Monitor auth state changes to coordinate initialization timing, sign-in, sign-out and account switching
-  const unsubscribeAuth = onAuthStateChanged(auth, (currentUser) => {
-    if (!isSubscribed) return;
-
-    if (!currentUser || currentUser.uid !== userId) {
-      // User signed out or switched account
+    const initFirestoreSubscription = (authUid: string) => {
+      if (!isSubscribed) return;
       if (unsubscribeFirestore) {
         unsubscribeFirestore();
         unsubscribeFirestore = null;
       }
-      if (!currentUser) {
-        onUpdate([]);
+
+      try {
+        const convRef = collection(db, 'conversations');
+        const q = query(
+          convRef,
+          where('participantIds', 'array-contains', authUid),
+          limit(maxResults)
+        );
+
+        unsubscribeFirestore = onSnapshot(
+          q,
+          (snapshot) => {
+            const remoteList: Conversation[] = [];
+            snapshot.forEach((docSnap) => {
+              const data = docSnap.data() as Conversation;
+              if (isLegitimateConversation(data)) {
+                remoteList.push({
+                  ...data,
+                  id: docSnap.id
+                });
+              }
+            });
+
+            // Merge remote with local cache for this user
+            const combinedMap = new Map<string, Conversation>();
+            cached.forEach((c) => combinedMap.set(c.id, c));
+            remoteList.forEach((c) => combinedMap.set(c.id, c));
+
+            const rawList = Array.from(combinedMap.values());
+            const consolidated = consolidateConversationsForDisplay(rawList, authUid);
+
+            saveLocalConversations(authUid, consolidated);
+            emitAll(consolidated);
+          },
+          (error) => {
+            logMessagingDiagnostic('subscribeToUserConversations.onSnapshot', authUid, error);
+            if (error?.code !== 'permission-denied') {
+              console.warn('[messagingService] Firestore conversation subscription fallback to local cache:', error);
+            }
+            const consolidatedCached = consolidateConversationsForDisplay(cached, authUid);
+            emitAll(consolidatedCached);
+          }
+        );
+      } catch (err) {
+        logMessagingDiagnostic('subscribeToUserConversations.setup', authUid, err);
+        console.warn('[messagingService] Failed to establish Firestore listener:', err);
+        const consolidatedCached = consolidateConversationsForDisplay(cached, authUid);
+        emitAll(consolidatedCached);
       }
-      return;
+    };
+
+    // If already authenticated and matches requested userId, initialize immediately
+    if (auth.currentUser && auth.currentUser.uid === userId) {
+      initFirestoreSubscription(auth.currentUser.uid);
     }
 
-    // Authenticated user verified and matches userId
-    if (!unsubscribeFirestore) {
-      cached = getLocalConversations(currentUser.uid);
-      initFirestoreSubscription(currentUser.uid);
-    }
-  });
+    // Monitor auth state changes through the single shared listener hub
+    const unsubscribeAuth = subscribeToSharedAuthState((currentUser) => {
+      if (!isSubscribed) return;
+
+      if (!currentUser || currentUser.uid !== userId) {
+        // User signed out or switched account
+        if (unsubscribeFirestore) {
+          unsubscribeFirestore();
+          unsubscribeFirestore = null;
+        }
+        if (!currentUser) {
+          emitAll([]);
+        }
+        return;
+      }
+
+      // Authenticated user verified and matches userId
+      if (!unsubscribeFirestore) {
+        cached = getLocalConversations(currentUser.uid);
+        initFirestoreSubscription(currentUser.uid);
+      }
+    });
+
+    newStream.cleanup = () => {
+      isSubscribed = false;
+      unsubscribeAuth();
+      if (unsubscribeFirestore) {
+        unsubscribeFirestore();
+        unsubscribeFirestore = null;
+      }
+    };
+
+    sharedConversationStreams.set(streamKey, newStream);
+    stream = newStream;
+  }
+
+  stream.subscribers.add(onUpdate);
+  onUpdate(stream.latest);
 
   return () => {
-    isSubscribed = false;
-    unsubscribeAuth();
-    if (unsubscribeFirestore) {
-      unsubscribeFirestore();
+    const activeStream = sharedConversationStreams.get(streamKey);
+    if (!activeStream) return;
+    activeStream.subscribers.delete(onUpdate);
+    if (activeStream.subscribers.size === 0) {
+      sharedConversationStreams.delete(streamKey);
+      activeStream.cleanup();
     }
   };
 }
 
 /**
- * Subscribe in real time to messages within a specific conversation
+ * Subscribe in real time to the latest messages within a specific conversation (bounded & shared)
  */
 export function subscribeToConversationMessages(
   conversationId: string,
-  onUpdate: (messages: Message[]) => void
+  onUpdate: (messages: Message[]) => void,
+  options?: { maxMessages?: number }
 ): () => void {
   if (!conversationId) {
     onUpdate([]);
     return () => {};
   }
 
-  // Immediate local cache emission
-  const localMsgs = getLocalMessages(conversationId);
-  onUpdate(localMsgs);
+  const maxMessages = Math.min(
+    Math.max(options?.maxMessages ?? DEFAULT_MESSAGES_LIMIT, 1),
+    MAX_MESSAGES_LIMIT
+  );
+  const streamKey = `${conversationId}:${maxMessages}`;
 
-  let unsubscribeFirestore: (() => void) | null = null;
-  let isSubscribed = true;
+  let stream = sharedMessageStreams.get(streamKey);
+  if (!stream) {
+    const localMsgs = getLocalMessages(conversationId);
+    let unsubscribeFirestore: (() => void) | null = null;
+    let isSubscribed = true;
 
-  const initMessagesSubscription = () => {
-    if (!isSubscribed || unsubscribeFirestore) return;
-    try {
-      const msgsRef = collection(db, 'conversations', conversationId, 'messages');
-      const q = query(msgsRef, orderBy('timestampMs', 'asc'));
+    const newStream: SharedMessageStream = {
+      subscribers: new Set(),
+      latest: localMsgs,
+      cleanup: () => {},
+    };
 
-      unsubscribeFirestore = onSnapshot(
-        q,
-        (snapshot) => {
-          if (!snapshot.empty) {
-            const remoteMsgs: Message[] = [];
-            snapshot.forEach((docSnap) => {
-              const data = docSnap.data() as Message;
-              remoteMsgs.push({
-                ...data,
-                id: docSnap.id
-              });
-            });
-
-            // Merge by ID
-            const msgMap = new Map<string, Message>();
-            localMsgs.forEach((m) => msgMap.set(m.id, m));
-            remoteMsgs.forEach((m) => msgMap.set(m.id, m));
-
-            const sorted = Array.from(msgMap.values()).sort((a, b) => a.timestampMs - b.timestampMs);
-            saveLocalMessages(conversationId, sorted);
-            onUpdate(sorted);
-          } else if (localMsgs.length > 0) {
-            onUpdate(localMsgs);
-          }
-        },
-        (error) => {
-          logMessagingDiagnostic('subscribeToConversationMessages.onSnapshot', auth.currentUser?.uid, error);
-          if (error?.code !== 'permission-denied') {
-            console.warn('[messagingService] Messages snapshot listener fallback:', error);
-          }
-          onUpdate(localMsgs);
+    const emitAll = (msgs: Message[]) => {
+      newStream.latest = msgs;
+      newStream.subscribers.forEach((cb) => {
+        try {
+          cb(msgs);
+        } catch (cbErr) {
+          console.warn('[messagingService] Message subscriber callback error:', cbErr);
         }
-      );
-    } catch (err) {
-      logMessagingDiagnostic('subscribeToConversationMessages.setup', auth.currentUser?.uid, err);
-      console.warn('[messagingService] Could not listen to messages:', err);
-      onUpdate(localMsgs);
+      });
+    };
+
+    const initMessagesSubscription = () => {
+      if (!isSubscribed || unsubscribeFirestore) return;
+      try {
+        const msgsRef = collection(db, 'conversations', conversationId, 'messages');
+        // Keep chronological ascending order while fetching only the latest window
+        const q = query(msgsRef, orderBy('timestampMs', 'asc'), limitToLast(maxMessages));
+
+        unsubscribeFirestore = onSnapshot(
+          q,
+          (snapshot) => {
+            if (!snapshot.empty) {
+              const remoteMsgs: Message[] = [];
+              snapshot.forEach((docSnap) => {
+                const data = docSnap.data() as Message;
+                remoteMsgs.push({
+                  ...data,
+                  id: docSnap.id
+                });
+              });
+
+              // Merge by ID
+              const msgMap = new Map<string, Message>();
+              localMsgs.forEach((m) => msgMap.set(m.id, m));
+              remoteMsgs.forEach((m) => msgMap.set(m.id, m));
+
+              const sorted = Array.from(msgMap.values()).sort((a, b) => a.timestampMs - b.timestampMs);
+              saveLocalMessages(conversationId, sorted);
+              emitAll(sorted);
+            } else if (localMsgs.length > 0) {
+              emitAll(localMsgs);
+            }
+          },
+          (error) => {
+            logMessagingDiagnostic('subscribeToConversationMessages.onSnapshot', auth.currentUser?.uid, error);
+            if (error?.code !== 'permission-denied') {
+              console.warn('[messagingService] Messages snapshot listener fallback:', error);
+            }
+            emitAll(localMsgs);
+          }
+        );
+      } catch (err) {
+        logMessagingDiagnostic('subscribeToConversationMessages.setup', auth.currentUser?.uid, err);
+        console.warn('[messagingService] Could not listen to messages:', err);
+        emitAll(localMsgs);
+      }
+    };
+
+    if (auth.currentUser) {
+      initMessagesSubscription();
     }
-  };
 
-  if (auth.currentUser) {
-    initMessagesSubscription();
-  }
+    const unsubscribeAuth = subscribeToSharedAuthState((currentUser) => {
+      if (!isSubscribed) return;
+      if (!currentUser) {
+        if (unsubscribeFirestore) {
+          unsubscribeFirestore();
+          unsubscribeFirestore = null;
+        }
+        return;
+      }
+      if (!unsubscribeFirestore) {
+        initMessagesSubscription();
+      }
+    });
 
-  const unsubscribeAuth = onAuthStateChanged(auth, (currentUser) => {
-    if (!isSubscribed) return;
-    if (!currentUser) {
+    newStream.cleanup = () => {
+      isSubscribed = false;
+      unsubscribeAuth();
       if (unsubscribeFirestore) {
         unsubscribeFirestore();
         unsubscribeFirestore = null;
       }
-      return;
-    }
-    if (!unsubscribeFirestore) {
-      initMessagesSubscription();
-    }
-  });
+    };
+
+    sharedMessageStreams.set(streamKey, newStream);
+    stream = newStream;
+  }
+
+  stream.subscribers.add(onUpdate);
+  onUpdate(stream.latest);
 
   return () => {
-    isSubscribed = false;
-    unsubscribeAuth();
-    if (unsubscribeFirestore) {
-      unsubscribeFirestore();
+    const activeStream = sharedMessageStreams.get(streamKey);
+    if (!activeStream) return;
+    activeStream.subscribers.delete(onUpdate);
+    if (activeStream.subscribers.size === 0) {
+      sharedMessageStreams.delete(streamKey);
+      activeStream.cleanup();
     }
   };
 }
@@ -676,9 +814,9 @@ export async function markConversationAsRead(
       await updateDoc(convDocRef, { unreadCount });
     }
 
-    // Mark unread messages in subcollection
+    // Mark unread messages in subcollection (bounded batch)
     const msgsRef = collection(db, 'conversations', conversationId, 'messages');
-    const q = query(msgsRef, where('read', '==', false));
+    const q = query(msgsRef, where('read', '==', false), limit(MAX_UNREAD_MARK_LIMIT));
     const unreadSnaps = await getDocs(q);
     const updates = unreadSnaps.docs
       .filter((d) => d.data().senderId !== userId)
