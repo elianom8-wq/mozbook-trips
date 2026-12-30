@@ -65,8 +65,7 @@ async function restore(adminDb: any, dir: string) {
   }
 }
 
-async function main() {
-  const args = parseCliArgs(process.argv.slice(2));
+export function connect() {
   const projectId = process.env.FIREBASE_PROJECT_ID || 'hip-graph-485101-k7';
   const databaseId =
     process.env.FIRESTORE_DATABASE_ID || 'ai-studio-24a2af21-5bd3-4b75-a8bd-e734255b894e';
@@ -83,6 +82,12 @@ async function main() {
 
   const adminDb = getFirestore(adminApp, databaseId);
   const bucket = getStorage(adminApp).bucket(storageBucket);
+  return { adminDb, bucket, storageBucket };
+}
+
+async function main() {
+  const args = parseCliArgs(process.argv.slice(2));
+  const { adminDb, bucket, storageBucket } = connect();
 
   if (args.restoreDir) {
     await restore(adminDb, args.restoreDir);

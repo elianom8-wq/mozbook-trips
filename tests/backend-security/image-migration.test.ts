@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import sharp from 'sharp';
-import { DefaultNodeImageProcessor, FirebaseAdminStorageUploader, parseBase64DataUri, runBase64ImageMigration } from '../../src/server/imageMigrationService';
+import { DefaultNodeImageProcessor, FirebaseAdminStorageUploader, parseBase64DataUri, removeDuplicateListing, runBase64ImageMigration } from '../../src/server/imageMigrationService';
 
 const photo = async (seed: number, opts: { width?: number; height?: number; orientation?: number } = {}) => {
   const { width = 2400, height = 1600, orientation } = opts;
@@ -41,7 +41,8 @@ function setup(listings: Record<string, any>) {
   return { files, update, run, listings };
 }
 
-describe('moving old photos to file storage', () => {
+// Resizing real photos is slow when the whole suite runs at once
+describe('moving old photos to file storage', { timeout: 30_000 }, () => {
   it('shrinks each photo and keeps order, labels and photos missing from the labelled list', async () => {
     const [a, b, c] = await Promise.all([photo(10), photo(60), photo(110)]);
     const t = setup({ l1: { hostId: 'h', title: 'House', images: [a, b, c], labeledImages: [{ url: b, label: 'Pool' }, { url: a, label: 'Lounge' }] } });
@@ -103,5 +104,45 @@ describe('moving old photos to file storage', () => {
     await t.run({ checkpointStore: { load, save } });
     expect(t.listings.l1.images[0]).toContain('firebasestorage');
     expect(t.files.size).toBe(4);
+  });
+});
+
+describe('removing a duplicated listing', () => {
+  const house = { hostId: 'h', title: 'Beach House' };
+  const removal = (seed: Record<string, Record<string, any>>, extra: Record<string, any> = {}) => {
+    const stores: Record<string, Record<string, any>> = { listings: { a: house, b: { ...house, title: 'beach  house ' } }, ...seed };
+    const docs = (coll: string) =>
+      Object.entries(stores[coll] || {}).map(([id, d]) => ({
+        id, updateTime: 'v1', data: () => d, ref: { delete: async () => void delete stores[coll][id] },
+      }));
+    const adminDb = {
+      collection: (coll: string) => ({
+        get: async () => ({ docs: docs(coll) }),
+        doc: (id: string) => ({ get: async () => ({ exists: Boolean(stores[coll]?.[id]) }) }),
+        where: (f: string, _op: string, v: any) => ({ get: async () => ({ docs: docs(coll).filter((d) => d.data()[f] === v) }) }),
+      }),
+    };
+    const backup = vi.fn(async () => {});
+    return { stores, backup, run: () => removeDuplicateListing({ adminDb, removeId: 'b', keepId: 'a', dryRun: false, backup, ...extra }) };
+  };
+  it('saves a copy, then removes only the chosen one', async () => {
+    const t = removal({});
+    await t.run();
+    expect(t.backup).toHaveBeenCalledWith('b', expect.objectContaining({ hostId: 'h' }));
+    expect(Object.keys(t.stores.listings)).toEqual(['a']);
+  });
+  it.each([
+    ['a trial run', {}, { dryRun: true }, false],
+    ['it has a booking', { bookings: { x: { listingId: 'b' } } }, {}, true],
+    ['it has reserved dates', { inventory_stay_slots: { x: { itemId: 'b' } } }, {}, true],
+    ['it has an offer', { special_offers: { offer_b: {} } }, {}, true],
+    ['the other listing is a different property', { listings: { a: { hostId: 'h', title: 'Villa' }, b: house } }, {}, true],
+    ['the listing to keep is missing', { listings: { b: house } }, {}, true],
+    ['the copy cannot be saved', {}, { backup: async () => { throw new Error('disk full'); } }, true],
+  ])('removes nothing when %s', async (_name, seed, extra, throws) => {
+    const t = removal(seed as any, extra);
+    if (throws) await expect(t.run()).rejects.toThrow();
+    else await t.run();
+    expect(t.stores.listings.b).toBeTruthy();
   });
 });

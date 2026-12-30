@@ -327,7 +327,7 @@ export async function checkListingCrossReferences(
   const bookingsSnap = await adminDb.collection('bookings').where('listingId', '==', listingId).get();
   const offersSnap = await adminDb.collection('special_offers').where('listingId', '==', listingId).get();
   const directOfferSnap = await adminDb.collection('special_offers').doc(`offer_${listingId}`).get();
-  const slotsSnap = await adminDb.collection('inventory_stay_slots').where('listingId', '==', listingId).get();
+  const slotsSnap = await adminDb.collection('inventory_stay_slots').where('itemId', '==', listingId).get();
 
   const bookingsCount = bookingsSnap?.size ?? (Array.isArray(bookingsSnap?.docs) ? bookingsSnap.docs.length : 0);
   const queryOffersCount = offersSnap?.size ?? (Array.isArray(offersSnap?.docs) ? offersSnap.docs.length : 0);
@@ -341,6 +341,47 @@ export async function checkListingCrossReferences(
     inventoryStaySlotsCount,
     safeToDeleteOrArchive: bookingsCount === 0 && specialOffersCount === 0 && inventoryStaySlotsCount === 0,
   };
+}
+
+/**
+ * Deletes one copy of a listing that was submitted twice. Refuses unless the other copy exists with the same host and
+ * title, and nothing refers to the copy being removed.
+ */
+export async function removeDuplicateListing(params: {
+  adminDb: any;
+  removeId: string;
+  keepId: string;
+  dryRun: boolean;
+  backup: (docId: string, data: Record<string, any>) => Promise<void>;
+}): Promise<{ title: string }> {
+  const { adminDb, removeId, keepId } = params;
+  if (removeId === keepId) throw new Error('The listing to remove and the one to keep are the same.');
+
+  // Listed rather than opened one by one: Firestore refuses to open the oversized records directly.
+  const docs: any[] = (await adminDb.collection('listings').get()).docs;
+  const remove = docs.find((d) => d.id === removeId);
+  const keep = docs.find((d) => d.id === keepId);
+  if (!remove) throw new Error(`Listing ${removeId} was not found. It may already be removed.`);
+  if (!keep) throw new Error(`The listing to keep (${keepId}) was not found. Nothing was removed.`);
+
+  const [removeData, keepData] = [remove.data(), keep.data()];
+  const key = normalizeDuplicateTitleKey(removeData.hostId, removeData.title);
+  if (!key || key !== normalizeDuplicateTitleKey(keepData.hostId, keepData.title)) {
+    throw new Error('These listings do not have the same host and title. Nothing was removed.');
+  }
+
+  const refs = await checkListingCrossReferences(adminDb, removeId);
+  if (!refs.safeToDeleteOrArchive) {
+    throw new Error(
+      `Listing ${removeId} is in use (bookings: ${refs.bookingsCount}, offers: ${refs.specialOffersCount}, reserved dates: ${refs.inventoryStaySlotsCount}). Nothing was removed.`
+    );
+  }
+
+  if (!params.dryRun) {
+    await params.backup(removeId, removeData);
+    await remove.ref.delete({ lastUpdateTime: remove.updateTime });
+  }
+  return { title: removeData.title };
 }
 
 function docHasInlineBase64(collection: MigratableCollection, data: Record<string, any>): boolean {
