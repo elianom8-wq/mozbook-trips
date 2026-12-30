@@ -306,7 +306,7 @@ service cloud.firestore {
         isAuthenticated() && (
           resource.data.hostId == request.auth.uid || 
           isAdmin() ||
-          request.auth.token.email == 'admin@mozbook.mz'
+          (request.auth.token.email == 'admin@mozbook.mz' && request.auth.token.email_verified == true)
         )
       );
       // Direct client writes blocked: all activities, trips, transport & DMC package mutations

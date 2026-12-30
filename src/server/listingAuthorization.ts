@@ -1,3 +1,5 @@
+import crypto from 'crypto';
+import { assertNoInlineBase64Images } from '../services/imageOptimizationService';
 import {
   isCanonicalAccommodationTypeId,
   isValidCanonicalCategoryTypePair,
@@ -153,6 +155,43 @@ export async function syncStandaloneSpecialOfferForListing(params: {
   }
 }
 
+/** Statuses in which re-submitting the same form may still replace the stored content. */
+const RESUBMITTABLE_STATUSES = new Set(['draft', 'pending', 'pending_approval', 'pending_verification']);
+
+/**
+ * Resolves the document a create request should write to.
+ *
+ * With an idempotency key, the document ID is derived from the owner and the key, so submitting the same
+ * form again (double click, lost response, or saving twice) targets the same record instead of a duplicate.
+ */
+export async function resolveCreateTarget(params: {
+  adminDb: any;
+  collection: 'listings' | 'activities_trips';
+  ownerId: string;
+  idempotencyKey: unknown;
+}): Promise<{ docRef: any; existing: Record<string, any> | null; canReplace: boolean }> {
+  const { adminDb, collection, ownerId, idempotencyKey } = params;
+  const key = typeof idempotencyKey === 'string' ? idempotencyKey.trim() : '';
+  if (key.length < 8 || key.length > 200) {
+    return { docRef: adminDb.collection(collection).doc(), existing: null, canReplace: true };
+  }
+
+  const id = crypto.createHash('sha256').update(`${collection}:${ownerId}:${key}`).digest('hex').slice(0, 28);
+  const docRef = adminDb.collection(collection).doc(id);
+  const snap = await docRef.get();
+  const existing = snap.exists ? { ...snap.data(), id } : null;
+  return { docRef, existing, canReplace: !existing || RESUBMITTABLE_STATUSES.has(String(existing.status || '')) };
+}
+
+/** Photos belong in Storage: embedding them makes a single record cost thousands of billed reads. */
+export function rejectInlineImages(payload: Record<string, any>): RouteActionResult | null {
+  if (assertNoInlineBase64Images(payload).valid) return null;
+  return {
+    statusCode: 400,
+    body: { success: false, error: 'Photos must be uploaded before saving. Please refresh the page and add them again.' },
+  };
+}
+
 /**
  * Authoritative handler for host-only property edits (PATCH /api/listings/:id).
  * Enforces strict ownership: hostId === user.uid.
@@ -200,6 +239,8 @@ export async function handleHostListingPatch(params: {
   }
 
   const updates: Record<string, any> = stripInternalFinancialFields({ ...(rawUpdates || {}) });
+  const inlineImages = rejectInlineImages(updates);
+  if (inlineImages) return inlineImages;
   // Never allow client tampering with immutable ownership or verification flags
   delete updates.id;
   delete updates.hostId;
@@ -872,15 +913,27 @@ export async function handleActivityTripCreate(params: {
     targetStatus = isVerified ? (data.status || 'published') : 'pending';
   }
 
+  const inlineImages = rejectInlineImages(data);
+  if (inlineImages) return inlineImages;
+
+  const { docRef, existing, canReplace } = await resolveCreateTarget({
+    adminDb,
+    collection: 'activities_trips',
+    ownerId: user.uid,
+    idempotencyKey: data.idempotencyKey,
+  });
+  if (existing && !canReplace) {
+    return { statusCode: 200, body: { success: true, id: docRef.id, activity: existing } };
+  }
+
   const serverNow = new Date().toISOString();
-  const docRef = adminDb.collection('activities_trips').doc();
   const record = {
     ...data,
     id: docRef.id,
     hostId: user.uid,
     isHostVerified: isVerified,
     status: targetStatus,
-    createdAt: serverNow,
+    createdAt: existing?.createdAt || serverNow,
     updatedAt: serverNow,
   };
 
@@ -928,6 +981,8 @@ export async function handleActivityTripPatch(params: {
   }
 
   const updates = stripInternalFinancialFields({ ...(rawUpdates || {}) });
+  const inlineImages = rejectInlineImages(updates);
+  if (inlineImages) return inlineImages;
   delete updates.id;
   delete updates.hostId;
   delete updates.isHostVerified;

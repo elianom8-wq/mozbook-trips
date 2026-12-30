@@ -705,7 +705,7 @@ describe('End-to-End Pricing Integrity & PaySuite Readiness Regression Suite', (
         bookingCategory: 'stay',
         amount: amt,
         reason: 'Customer requested cancellation within window',
-        authenticatedUser: { uid: 'admin_1', email: 'admin@mozbook.mz' },
+        authenticatedUser: { uid: 'admin_1', email: 'admin@mozbook.mz', emailVerified: true },
       });
 
       const savedRefund = db.stores.refunds[refundRes.refundId];

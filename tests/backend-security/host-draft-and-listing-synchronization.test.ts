@@ -234,10 +234,11 @@ describe('MozBook — Host Listing Draft Recovery, Verification UX, Automatic Pu
 
   describe('Fix D: Admin Authorization & Audit Invariants', () => {
     it('11. Authorizes permanent primary administrator mozbookinfo@gmail.com', () => {
-      const adminUser = { uid: 'admin_official_1', email: 'mozbookinfo@gmail.com' };
+      const adminUser = { uid: 'admin_official_1', email: 'mozbookinfo@gmail.com', emailVerified: true };
       expect(isUserAdmin(adminUser)).toBe(true);
+      expect(isUserAdmin({ ...adminUser, emailVerified: false })).toBe(false);
 
-      const secondaryAdmin = { uid: 'admin_official_2', email: 'admin@mozbook.mz' };
+      const secondaryAdmin = { uid: 'admin_official_2', email: 'admin@mozbook.mz', emailVerified: true };
       expect(isUserAdmin(secondaryAdmin)).toBe(true);
     });
 
@@ -250,7 +251,7 @@ describe('MozBook — Host Listing Draft Recovery, Verification UX, Automatic Pu
     });
 
     it('13. Case-insensitively authorizes mozbookinfo@gmail.com', () => {
-      const upperCaseAdmin = { uid: 'admin_official_1', email: 'MOZBOOKINFO@GMAIL.COM' };
+      const upperCaseAdmin = { uid: 'admin_official_1', email: 'MOZBOOKINFO@GMAIL.COM', emailVerified: true };
       expect(isUserAdmin(upperCaseAdmin)).toBe(true);
     });
   });

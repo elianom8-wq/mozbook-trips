@@ -287,6 +287,7 @@ export default function CreateListing() {
 
   // Helper to construct serializable draft payload (strictly omitting any identity verification files)
   const getDraftPayload = () => ({
+    idempotencyKey: idempotencyKeyRef.current,
     residenceType,
     canonicalType,
     selectedParentCategory,
@@ -380,6 +381,8 @@ export default function CreateListing() {
 
     const existing = getUserScopedDraft<any>(user.uid, STAY_LISTING_DRAFT_KEY);
     if (existing) {
+      // Same form, same key: retrying after a reload must not create a second listing.
+      if (typeof existing.idempotencyKey === 'string') idempotencyKeyRef.current = existing.idempotencyKey;
       if (existing.residenceType) setResidenceType(existing.residenceType);
       if (existing.canonicalType) {
         setCanonicalType(existing.canonicalType);
