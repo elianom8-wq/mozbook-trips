@@ -8,7 +8,7 @@ import {
   deleteDoc,
   query, 
   where,
-  documentId,
+  writeBatch,
   limit
 } from 'firebase/firestore';
 import { db } from '../firebase';
@@ -81,14 +81,6 @@ const groupMembersCache = new Map<string, { value: GroupMember[]; expiresAt: num
 const inFlightGroupMembers = new Map<string, Promise<GroupMember[]>>();
 const inFlightUserGroups = new Map<string, Promise<TravelGroup[]>>();
 
-function chunkArray<T>(items: T[], size: number): T[][] {
-  const chunks: T[][] = [];
-  for (let i = 0; i < items.length; i += size) {
-    chunks.push(items.slice(i, i + size));
-  }
-  return chunks;
-}
-
 function invalidateTravelGroupMemoryCache(groupId?: string): void {
   if (groupId) {
     groupCache.delete(groupId);
@@ -107,6 +99,24 @@ function invalidateTravelGroupMemoryCache(groupId?: string): void {
 /** Firestore rejects writes that contain undefined values, so drop them first. */
 function withoutUndefined<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
+}
+
+/** True when firestore.rules refused: the trip is private to its creator and invited members. */
+function isPermissionDenied(err: unknown): boolean {
+  return (err as { code?: string })?.code === 'permission-denied';
+}
+
+/** Drops local copies of a trip this account can no longer open, e.g. after being removed. */
+function forgetTripLocally(groupId: string): void {
+  saveStoredCache(STORAGE_GROUPS_KEY, getStoredCache<TravelGroup>(STORAGE_GROUPS_KEY).filter(g => g.id !== groupId));
+  saveStoredCache(STORAGE_MEMBERS_KEY, getStoredCache<GroupMember>(STORAGE_MEMBERS_KEY).filter(m => m.groupId !== groupId));
+  saveStoredCache(STORAGE_GROUP_BOOKINGS_KEY, getStoredCache<GroupBookingLink>(STORAGE_GROUP_BOOKINGS_KEY).filter(b => b.groupId !== groupId));
+}
+
+/** The invitation's document ID is the secret in its link, so it must not be guessable. */
+function createInvitationToken(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(24));
+  return 'tok_' + Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
 }
 
 function cacheGroupBookingLink(link: GroupBookingLink): void {
@@ -258,6 +268,10 @@ export const travelGroupService = {
         }
         groupCache.set(groupId, { value: null, expiresAt: Date.now() + TRAVEL_GROUP_CACHE_TTL_MS });
       } catch (err) {
+        if (isPermissionDenied(err)) {
+          forgetTripLocally(groupId);
+          return null;
+        }
         console.warn('Firestore fetch failed for getTravelGroup:', err);
       }
 
@@ -355,7 +369,7 @@ export const travelGroupService = {
     return updated;
   },
 
-  // 4. Get all groups for a user (batched retrieval to avoid N+1 group/member loops)
+  // 4. Get all groups for a user (parallel reads through the shared group/member caches)
   async getUserGroups(userId: string, userEmail?: string | null): Promise<TravelGroup[]> {
     if (!userId) return [];
     const flightKey = `${userId}:${(userEmail || '').toLowerCase()}`;
@@ -408,109 +422,14 @@ export const travelGroupService = {
       const groupIds = Array.from(userGroupIds);
       if (groupIds.length === 0) return [];
 
-      const now = Date.now();
-      const groupMap = new Map<string, TravelGroup>();
-      const missingGroupIds: string[] = [];
-
-      groupIds.forEach((gid) => {
-        const cached = groupCache.get(gid);
-        if (cached && now < cached.expiresAt) {
-          if (cached.value) {
-            groupMap.set(gid, {
-              ...cached.value,
-              status: calculateGroupStatus(cached.value.startDate, cached.value.endDate),
-            });
-          }
-        } else {
-          missingGroupIds.push(gid);
-        }
-      });
-
-      // Batch-fetch missing travel_groups via chunked documentId() in queries
-      for (const chunk of chunkArray(missingGroupIds, FIRESTORE_IN_QUERY_LIMIT)) {
-        try {
-          const q = query(collection(db, 'travel_groups'), where(documentId(), 'in', chunk));
-          const snap = await getDocs(q);
-          snap.forEach((docSnap) => {
-            const data = docSnap.data() as TravelGroup;
-            const hydrated: TravelGroup = {
-              ...data,
-              id: data.id || docSnap.id,
-              status: calculateGroupStatus(data.startDate, data.endDate),
-            };
-            groupMap.set(hydrated.id, hydrated);
-            groupCache.set(hydrated.id, { value: hydrated, expiresAt: Date.now() + TRAVEL_GROUP_CACHE_TTL_MS });
-          });
-        } catch (err) {
-          console.warn('Batched Firestore fetch failed for travel_groups:', err);
-        }
-      }
-
-      // Fallback to localStorage cache for any groups not returned by Firestore
-      missingGroupIds.forEach((gid) => {
-        if (groupMap.has(gid)) return;
-        const found = cachedGroups.find(g => g.id === gid);
-        if (found) {
-          groupMap.set(gid, {
-            ...found,
-            status: calculateGroupStatus(found.startDate, found.endDate),
-          });
-        }
-      });
-
-      // Batch-fetch members for all discovered groups via chunked groupId in queries
-      const membersByGroup = new Map<string, GroupMember[]>();
-      const missingMemberGroupIds: string[] = [];
-
-      Array.from(groupMap.keys()).forEach((gid) => {
-        const cached = groupMembersCache.get(gid);
-        if (cached && Date.now() < cached.expiresAt) {
-          membersByGroup.set(gid, cached.value);
-        } else {
-          missingMemberGroupIds.push(gid);
-        }
-      });
-
-      for (const chunk of chunkArray(missingMemberGroupIds, FIRESTORE_IN_QUERY_LIMIT)) {
-        try {
-          const q = query(collection(db, 'group_members'), where('groupId', 'in', chunk));
-          const snap = await getDocs(q);
-          const chunkBuckets = new Map<string, GroupMember[]>();
-          chunk.forEach((gid) => chunkBuckets.set(gid, []));
-          snap.forEach((d) => {
-            const member = d.data() as GroupMember;
-            if (member?.groupId) {
-              const bucket = chunkBuckets.get(member.groupId) || [];
-              bucket.push(member);
-              chunkBuckets.set(member.groupId, bucket);
-            }
-          });
-          chunkBuckets.forEach((list, gid) => {
-            if (list.length > 0) {
-              membersByGroup.set(gid, list);
-              groupMembersCache.set(gid, { value: list, expiresAt: Date.now() + TRAVEL_GROUP_CACHE_TTL_MS });
-            } else {
-              const localList = cachedMembers.filter(m => m.groupId === gid);
-              membersByGroup.set(gid, localList);
-            }
-          });
-        } catch (err) {
-          console.warn('Batched Firestore fetch failed for group_members:', err);
-          chunk.forEach((gid) => {
-            membersByGroup.set(gid, cachedMembers.filter(m => m.groupId === gid));
-          });
-        }
-      }
-
-      const resultGroups: TravelGroup[] = [];
-      groupMap.forEach((g, gid) => {
-        const members = membersByGroup.get(gid) || [];
+      // One read per trip rather than a multi-trip query: firestore.rules checks membership
+      // trip by trip, and a single inaccessible trip would make a combined query fail.
+      const resultGroups = (await Promise.all(groupIds.map(async (gid) => {
+        const [group, members] = await Promise.all([this.getTravelGroup(gid), this.getGroupMembers(gid)]);
+        if (!group) return null;
         const activeCount = members.filter(m => m.status === 'active').length;
-        resultGroups.push({
-          ...g,
-          membersCount: activeCount > 0 ? activeCount : (g.membersCount || 1),
-        });
-      });
+        return { ...group, membersCount: activeCount > 0 ? activeCount : (group.membersCount || 1) };
+      }))).filter((g): g is TravelGroup & { membersCount: number } => g !== null);
 
       // Sort by startDate ascending
       return resultGroups.sort((a, b) => a.startDate.localeCompare(b.startDate));
@@ -552,6 +471,7 @@ export const travelGroupService = {
           return firestoreMembers;
         }
       } catch (err) {
+        if (isPermissionDenied(err)) return [];
         console.warn('Firestore fetch failed for getGroupMembers:', err);
       }
 
@@ -578,7 +498,12 @@ export const travelGroupService = {
     const group = await this.getTravelGroup(groupId);
     if (!group) throw new Error('Travel group not found');
 
-    const cleanIdentifier = inviteeIdentifier.trim();
+    if (group.ownerId !== inviter.uid) {
+      throw new Error('Only the person who created this trip can invite people.');
+    }
+
+    const trimmedIdentifier = inviteeIdentifier.trim();
+    const cleanIdentifier = trimmedIdentifier.includes('@') ? trimmedIdentifier.toLowerCase() : trimmedIdentifier;
     if (!cleanIdentifier) throw new Error('Please provide an email or username to invite');
 
     // Check if already an active member
@@ -593,10 +518,11 @@ export const travelGroupService = {
       throw new Error(`${cleanIdentifier} is already an active member of this group`);
     }
 
-    const invitationId = 'inv_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
-    const token = 'tok_' + Math.random().toString(36).substring(2, 10) + Date.now().toString(36);
+    const token = createInvitationToken();
+    const invitationId = token;
     const now = new Date();
-    const expiresAt = new Date(now.getTime() + 14 * 24 * 60 * 60 * 1000).toISOString(); // 14 days
+    const expiresAtMs = now.getTime() + 14 * 24 * 60 * 60 * 1000; // 14 days
+    const expiresAt = new Date(expiresAtMs).toISOString();
 
     const invitation: GroupInvitation = {
       id: invitationId,
@@ -611,13 +537,9 @@ export const travelGroupService = {
       token,
       status: 'pending',
       expiresAt,
+      expiresAtMs,
       createdAt: now.toISOString(),
     };
-
-    // Save invitation to cache
-    const invitations = getStoredCache<GroupInvitation>(STORAGE_INVITATIONS_KEY, []);
-    invitations.unshift(invitation);
-    saveStoredCache(STORAGE_INVITATIONS_KEY, invitations);
 
     // Add member with status 'invited'
     const memberId = `${groupId}_${cleanIdentifier.replace(/[^a-zA-Z0-9]/g, '_')}`;
@@ -633,6 +555,17 @@ export const travelGroupService = {
       invitedBy: inviter.displayName || 'Organizer',
     };
 
+    // Shared copy first: an invitation that was not saved is a link that does not work
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'group_invitations', invitationId), withoutUndefined(invitation));
+    batch.set(doc(db, 'group_members', memberId), withoutUndefined(invitedMember));
+    await batch.commit();
+
+    // Save invitation to cache
+    const invitations = getStoredCache<GroupInvitation>(STORAGE_INVITATIONS_KEY, []);
+    invitations.unshift(invitation);
+    saveStoredCache(STORAGE_INVITATIONS_KEY, invitations);
+
     const members = getStoredCache<GroupMember>(STORAGE_MEMBERS_KEY, []);
     const existingIdx = members.findIndex(m => m.id === memberId);
     if (existingIdx >= 0) {
@@ -641,14 +574,6 @@ export const travelGroupService = {
       members.push(invitedMember);
     }
     saveStoredCache(STORAGE_MEMBERS_KEY, members);
-
-    // Save to Firestore
-    try {
-      await setDoc(doc(db, 'group_invitations', invitationId), invitation);
-      await setDoc(doc(db, 'group_members', memberId), invitedMember);
-    } catch (err) {
-      console.warn('Firestore sync failed for inviteMember:', err);
-    }
 
     invalidateTravelGroupMemoryCache(groupId);
     return invitation;
@@ -660,7 +585,7 @@ export const travelGroupService = {
     const trimmedEmail = (userEmail || '').trim();
     const userEmailLower = trimmedEmail.toLowerCase();
     const recipientIdentifiers = Array.from(
-      new Set([trimmedEmail, userEmailLower, trimmedUid, trimmedUid.toLowerCase()].filter(Boolean))
+      new Set([trimmedEmail, userEmailLower, trimmedUid].filter(Boolean))
     ).slice(0, FIRESTORE_IN_QUERY_LIMIT);
 
     if (recipientIdentifiers.length === 0) {
@@ -727,14 +652,8 @@ export const travelGroupService = {
 
     // 1. Try Firestore lookup
     try {
-      const q = query(
-        collection(db, 'group_invitations'),
-        where('token', '==', cleanToken)
-      );
-      const snap = await getDocs(q);
-      if (!snap.empty) {
-        invitation = snap.docs[0].data() as GroupInvitation;
-      }
+      const snap = await getDoc(doc(db, 'group_invitations', cleanToken));
+      if (snap.exists()) invitation = snap.data() as GroupInvitation;
     } catch (err) {
       console.warn('Firestore query failed for getInvitationByToken:', err);
     }
@@ -797,29 +716,26 @@ export const travelGroupService = {
     }
 
     if (!inv) throw new Error('Invitation not found or invalid');
-    if (inv.status === 'accepted') {
-      return { groupId: inv.groupId, groupName: inv.groupName };
+    const alreadyAccepted = inv.status === 'accepted';
+    if (alreadyAccepted && inv.acceptedByUserId !== user.uid) {
+      throw new Error('This invitation has already been used by someone else.');
+    }
+    if (
+      !alreadyAccepted &&
+      inv.inviteeIdentifier.includes('@') &&
+      inv.inviteeIdentifier.toLowerCase() !== user.email?.toLowerCase()
+    ) {
+      throw new Error(`This invitation was sent to ${inv.inviteeIdentifier}. Sign in with that email to join the trip.`);
     }
     if (inv.status === 'declined') {
       throw new Error('This invitation has already been declined.');
     }
     const isExpired = new Date(inv.expiresAt).getTime() < Date.now();
-    if (isExpired || inv.status === 'expired') {
+    if (!alreadyAccepted && (isExpired || inv.status === 'expired')) {
       throw new Error('This invitation has expired.');
     }
 
     const now = new Date().toISOString();
-    inv.status = 'accepted';
-    inv.acceptedAt = now;
-    inv.acceptedByUserId = user.uid;
-    inv.acceptedByEmail = user.email || undefined;
-    inv.acceptedByName = user.displayName || user.email?.split('@')[0] || undefined;
-
-    if (invIdx >= 0) {
-      invitations[invIdx] = inv;
-      saveStoredCache(STORAGE_INVITATIONS_KEY, invitations);
-    }
-
     // Create/update active membership
     const memberId = `${inv.groupId}_${user.uid}`;
     const activeMember: GroupMember = {
@@ -833,7 +749,42 @@ export const travelGroupService = {
       status: 'active',
       joinedAt: now,
       invitedBy: inv.inviterName,
+      invitationId,
     };
+
+    // Accept and join together: the rules only admit a member whose invitation is accepted
+    const batch = writeBatch(db);
+    if (!alreadyAccepted) {
+      batch.update(doc(db, 'group_invitations', invitationId), {
+        status: 'accepted',
+        acceptedAt: now,
+        acceptedByUserId: user.uid,
+        acceptedByEmail: user.email || null,
+        acceptedByName: user.displayName || null,
+      });
+    }
+    batch.set(doc(db, 'group_members', memberId), withoutUndefined(activeMember));
+    try {
+      await batch.commit();
+    } catch (err) {
+      // Expected when reopening an old link: already a member, or no longer one
+      if (alreadyAccepted) return { groupId: inv.groupId, groupName: inv.groupName };
+      console.warn('Could not accept invitation:', err);
+      throw new Error('This invitation could not be accepted. Ask the trip owner to send a new one.');
+    }
+
+    inv = {
+      ...inv,
+      status: 'accepted',
+      acceptedAt: now,
+      acceptedByUserId: user.uid,
+      acceptedByEmail: user.email || undefined,
+      acceptedByName: user.displayName || user.email?.split('@')[0] || undefined,
+    };
+    if (invIdx >= 0) {
+      invitations[invIdx] = inv;
+      saveStoredCache(STORAGE_INVITATIONS_KEY, invitations);
+    }
 
     const members = getStoredCache<GroupMember>(STORAGE_MEMBERS_KEY, []);
     const cleanIdentifier = inv.inviteeIdentifier.toLowerCase();
@@ -855,33 +806,9 @@ export const travelGroupService = {
     }
     saveStoredCache(STORAGE_MEMBERS_KEY, members);
 
-    // Calculate updated active members count
-    const activeCount = members.filter(m => m.groupId === inv!.groupId && m.status === 'active').length;
-    const groups = getStoredCache<TravelGroup>(STORAGE_GROUPS_KEY, []);
-    const gIdx = groups.findIndex(g => g.id === inv!.groupId);
-    if (gIdx >= 0) {
-      groups[gIdx].membersCount = activeCount;
-      groups[gIdx].updatedAt = now;
-      saveStoredCache(STORAGE_GROUPS_KEY, groups);
-    }
-
-    // Sync to Firestore
     try {
-      await updateDoc(doc(db, 'group_invitations', invitationId), {
-        status: 'accepted',
-        acceptedAt: now,
-        acceptedByUserId: user.uid,
-        acceptedByEmail: user.email || null,
-        acceptedByName: user.displayName || null,
-      });
-      await setDoc(doc(db, 'group_members', memberId), activeMember);
-      await updateDoc(doc(db, 'travel_groups', inv.groupId), {
-        membersCount: activeCount,
-        updatedAt: now,
-      });
-
       // Cleanup placeholder doc if identifier was different from uid
-      const placeholderMemberId = `${inv.groupId}_${cleanIdentifier.replace(/[^a-zA-Z0-9]/g, '_')}`;
+      const placeholderMemberId = `${inv.groupId}_${inv.inviteeIdentifier.replace(/[^a-zA-Z0-9]/g, '_')}`;
       if (placeholderMemberId !== memberId) {
         try {
           await deleteDoc(doc(db, 'group_members', placeholderMemberId));
@@ -907,7 +834,7 @@ export const travelGroupService = {
       throw new Error('Invitation not found or invalid token.');
     }
     if (enriched.invitation.status === 'accepted') {
-      return { groupId: enriched.invitation.groupId, groupName: enriched.invitation.groupName };
+      return this.acceptInvitation(enriched.invitation.id, user);
     }
     if (enriched.invitation.status === 'declined') {
       throw new Error('This invitation has already been declined.');
@@ -1025,6 +952,27 @@ export const travelGroupService = {
     }
 
     const now = new Date().toISOString();
+    // Shared copy first: until it is saved, this person can still open the trip
+    const [memberSnap, sentSnap] = await Promise.all([
+      getDocs(query(
+        collection(db, 'group_members'),
+        where('groupId', '==', groupId),
+        where('userId', '==', memberUserId)
+      )),
+      getDocs(query(
+        collection(db, 'group_invitations'),
+        where('groupId', '==', groupId),
+        where('inviterId', '==', requesterUserId)
+      ))
+    ]);
+    const batch = writeBatch(db);
+    memberSnap.docs.forEach(d => batch.update(doc(db, 'group_members', d.id), { status: 'removed', leftAt: now }));
+    // Withdraw links they have not used yet
+    sentSnap.docs
+      .filter(d => d.data().status === 'pending' && d.data().inviteeIdentifier === memberUserId)
+      .forEach(d => batch.update(doc(db, 'group_invitations', d.id), { status: 'expired' }));
+    await batch.commit();
+
     const members = getStoredCache<GroupMember>(STORAGE_MEMBERS_KEY, []);
     const mIdx = members.findIndex(m => m.groupId === groupId && (m.userId === memberUserId || m.id === memberUserId));
     if (mIdx >= 0) {
@@ -1033,22 +981,6 @@ export const travelGroupService = {
       saveStoredCache(STORAGE_MEMBERS_KEY, members);
     }
 
-    try {
-      const q = query(
-        collection(db, 'group_members'), 
-        where('groupId', '==', groupId),
-        where('userId', '==', memberUserId)
-      );
-      const snap = await getDocs(q);
-      snap.forEach(async d => {
-        await updateDoc(doc(db, 'group_members', d.id), {
-          status: 'removed',
-          leftAt: now
-        });
-      });
-    } catch (err) {
-      console.warn('Firestore update failed for removeMember:', err);
-    }
     invalidateTravelGroupMemoryCache(groupId);
   },
 

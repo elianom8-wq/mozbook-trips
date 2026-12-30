@@ -39,6 +39,9 @@ export default function TravelCompanion() {
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState<'all' | 'upcoming' | 'active' | 'past'>('all');
   
+  // Only the person who created a trip can invite people to it
+  const invitableGroups = groups.filter((g) => g.ownerId === user?.uid);
+
   // Create Modal State
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [showContactsModal, setShowContactsModal] = useState(false);
@@ -231,7 +234,7 @@ export default function TravelCompanion() {
             </button>
             <button
               onClick={() => {
-                setTargetGroupId(groups[0]?.id);
+                setTargetGroupId(invitableGroups[0]?.id);
                 setShowContactsModal(true);
               }}
               className="inline-flex items-center gap-2 px-5 py-3.5 rounded-full bg-white/10 hover:bg-white/20 text-white font-bold text-sm md:text-base border border-white/20 transition-all cursor-pointer backdrop-blur-sm"
@@ -500,7 +503,7 @@ export default function TravelCompanion() {
               <button
                 type="button"
                 onClick={() => {
-                  setTargetGroupId(groups[0]?.id);
+                  setTargetGroupId(invitableGroups[0]?.id);
                   setShowContactsModal(true);
                 }}
                 className="mt-2 text-xs font-bold text-emerald-600 hover:text-emerald-700 inline-flex items-center gap-1 cursor-pointer"
@@ -676,11 +679,11 @@ export default function TravelCompanion() {
         <ContactPickerModal
           isOpen={showContactsModal}
           onClose={() => setShowContactsModal(false)}
-          groupId={targetGroupId || groups[0]?.id}
-          groupName={groups.find((g) => g.id === (targetGroupId || groups[0]?.id))?.name}
+          groupId={targetGroupId || invitableGroups[0]?.id}
+          groupName={groups.find((g) => g.id === (targetGroupId || invitableGroups[0]?.id))?.name}
           onSelectContact={(_contact) => {
             setShowContactsModal(false);
-            const gid = targetGroupId || groups[0]?.id;
+            const gid = targetGroupId || invitableGroups[0]?.id;
             if (gid) {
               navigate(`/travel-companion/group/${gid}`);
             }

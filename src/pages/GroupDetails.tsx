@@ -497,6 +497,7 @@ export default function GroupDetails() {
           </Link>
 
           <div className="flex items-center gap-2">
+            {isOwner && (
             <button
               onClick={() => {
                 setShowInviteModal(true);
@@ -508,6 +509,7 @@ export default function GroupDetails() {
               <UserPlus size={15} />
               <span>Invite People</span>
             </button>
+            )}
 
             {isOwner && (
               <button
@@ -794,6 +796,7 @@ export default function GroupDetails() {
               </div>
 
               {/* Share Group Invitation */}
+              {isOwner && (
               <div className="bg-emerald-900 text-white rounded-3xl p-6 shadow-sm space-y-3">
                 <h3 className="font-bold text-base flex items-center gap-2">
                   <Share2 size={18} className="text-emerald-300" />
@@ -812,6 +815,7 @@ export default function GroupDetails() {
                   Generate Invitation Link
                 </button>
               </div>
+              )}
             </div>
           </div>
         )}
@@ -1274,6 +1278,7 @@ export default function GroupDetails() {
                     </p>
                   </div>
 
+                  {isOwner && (
                   <button
                     onClick={() => {
                       setShowInviteModal(true);
@@ -1285,6 +1290,7 @@ export default function GroupDetails() {
                     <UserPlus size={14} />
                     <span>+ Invite</span>
                   </button>
+                  )}
                 </div>
 
                 <div className="space-y-3">
@@ -1393,6 +1399,7 @@ export default function GroupDetails() {
             </div>
 
             {/* Quick Share Link Card */}
+            {isOwner && (
             <div className="space-y-6">
               <div className="bg-emerald-900 text-white rounded-3xl p-6 shadow-sm flex flex-col justify-between gap-4">
                 <div>
@@ -1416,6 +1423,7 @@ export default function GroupDetails() {
                 </button>
               </div>
             </div>
+            )}
           </div>
         )}
       </div>

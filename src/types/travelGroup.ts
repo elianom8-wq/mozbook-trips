@@ -34,6 +34,8 @@ export interface GroupMember {
   joinedAt: string;
   leftAt?: string;
   invitedBy?: string;
+  /** Accepted invitation that allowed this person in; checked by firestore.rules */
+  invitationId?: string;
 }
 
 export interface GroupInvitation {
@@ -49,6 +51,8 @@ export interface GroupInvitation {
   token: string;
   status: InvitationStatus;
   expiresAt: string;
+  /** Same moment as expiresAt, in a form firestore.rules can compare */
+  expiresAtMs?: number;
   createdAt: string;
   acceptedAt?: string;
   declinedAt?: string;

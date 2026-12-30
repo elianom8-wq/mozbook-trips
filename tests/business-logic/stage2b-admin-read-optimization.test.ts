@@ -99,7 +99,7 @@ describe('Stage 2B — Admin Firestore Read Optimisation', () => {
       fetchSpy.mockRestore();
     });
 
-    it('uses getCountFromServer() for all 5 user activity summary queries', async () => {
+    it('uses getCountFromServer() for all 4 user activity summary queries', async () => {
       vi.mocked(getCountFromServer).mockImplementation(async (target: any) => {
         const refPath = target?.ref?.path || target?.path || '';
         const map: Record<string, number> = {
@@ -107,7 +107,6 @@ describe('Stage 2B — Admin Firestore Read Optimisation', () => {
           activities_trips: 2,
           bookings: 5,
           activity_bookings: 4,
-          travel_groups: 1,
         };
         return { data: () => ({ count: map[refPath] ?? 0 }) } as any;
       });
@@ -118,9 +117,9 @@ describe('Stage 2B — Admin Firestore Read Optimisation', () => {
         propertiesCount: 3,
         activitiesCount: 2,
         bookingsCount: 9, // 5 + 4
-        travelGroupsCount: 1,
       });
-      expect(getCountFromServer).toHaveBeenCalledTimes(5);
+      // Travel Companion trips are private, so admins do not query them
+      expect(getCountFromServer).toHaveBeenCalledTimes(4);
       expect(getDocs).not.toHaveBeenCalled();
     });
   });

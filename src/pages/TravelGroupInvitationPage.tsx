@@ -306,16 +306,16 @@ export default function TravelGroupInvitationPage() {
               </div>
             )}
 
-            {/* Members Count Badge */}
-            <div className="flex items-center justify-between p-3.5 rounded-2xl bg-slate-900/50 border border-slate-700/50 text-xs">
+            {/* Members Count Badge: only people already in the trip can see who joined */}
+            {group && <div className="flex items-center justify-between p-3.5 rounded-2xl bg-slate-900/50 border border-slate-700/50 text-xs">
               <div className="flex items-center gap-2 text-slate-300">
                 <Users size={16} className="text-emerald-400" />
                 <span>Traveling Companions</span>
               </div>
               <span className="px-2.5 py-1 rounded-full bg-emerald-500/20 text-emerald-300 font-bold text-xs border border-emerald-500/30">
-                {group?.membersCount || 1} {group?.membersCount === 1 ? 'member' : 'members'} joined
+                {group.membersCount || 1} {group.membersCount === 1 ? 'member' : 'members'} joined
               </span>
-            </div>
+            </div>}
 
             {/* STATUS-SPECIFIC VIEWS */}
 
