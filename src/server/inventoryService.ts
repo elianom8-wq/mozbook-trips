@@ -34,6 +34,11 @@ import {
   calculateCustomerStayPriceBreakdown,
   sanitizeCancellationSettlementForCustomer,
 } from '../utils/listingFees';
+import {
+  countUnitsForAccommodation,
+  resolveAccommodationUnits,
+  resolveMozbookStayUnits,
+} from '../utils/stayCapacity';
 import { evaluatePromotion, PromotionEvaluationResult } from '../utils/pricingEngine';
 
 export const HOLD_DURATION_MS = 15 * 60 * 1000; // 15 minutes
@@ -956,6 +961,32 @@ export function reserveStayInventoryInMemory(
 }
 
 /**
+ * Slot holds created before room types were tracked have no `accommodationId`.
+ * Look it up from the booking so existing reservations count against the right room type.
+ * Must run in the read phase of the transaction.
+ */
+async function attachRoomTypesToLegacyHolds(
+  transaction: any,
+  adminDb: any,
+  holds: any[],
+  cache: Map<string, string | null>
+): Promise<any[]> {
+  const result: any[] = [];
+  for (const h of holds) {
+    if (h.accommodationId !== undefined || !h.bookingId) {
+      result.push(h);
+      continue;
+    }
+    if (!cache.has(h.bookingId)) {
+      const snap = await transaction.get(adminDb.collection('bookings').doc(h.bookingId));
+      cache.set(h.bookingId, (snap.exists && snap.data()?.accommodationId) || null);
+    }
+    result.push({ ...h, accommodationId: cache.get(h.bookingId) ?? null });
+  }
+  return result;
+}
+
+/**
  * Authoritatively reserves accommodation units across dates with atomic Firestore transaction protection.
  */
 export async function reserveStayInventory(params: ReserveStayParams) {
@@ -1038,6 +1069,7 @@ export async function reserveStayInventory(params: ReserveStayParams) {
               initialHolds.push({
                 bookingId: docSnap.id,
                 customerUserId: b.userId || '',
+                accommodationId: b.accommodationId || null,
                 units: 1,
                 status: 'confirmed',
                 holdExpiresAt: nowIso,
@@ -1049,6 +1081,9 @@ export async function reserveStayInventory(params: ReserveStayParams) {
                 initialHolds.push({
                   bookingId: docSnap.id,
                   customerUserId: b.userId || '',
+                  accommodationId: b.accommodationId || null,
+                  startDate: bCheckIn,
+                  endDate: bCheckOut,
                   units: 1,
                   status: 'hold',
                   holdExpiresAt: new Date(expTime).toISOString(),
@@ -1113,12 +1148,14 @@ export async function reserveStayInventory(params: ReserveStayParams) {
         }
       }
 
-      const totalUnits = Number(listing.totalLodgeUnits || listing.maxGuests || 1);
-      const mozbookUnits = Number(listing.mozbookAllocatedUnits || totalUnits || 1);
+      const mozbookUnits = resolveMozbookStayUnits(listing);
+      const requestedAccommodationId = params.accommodationId || null;
+      const accommodationUnits = resolveAccommodationUnits(listing, requestedAccommodationId);
+      const roomTypeCache = new Map<string, string | null>();
 
       // Read and validate all night slots
       const nightSlotsToUpdate: { ref: any; validHolds: any[]; confirmedUnits: number; date: string }[] = [];
-      let reusableExistingBookingId: string | null = null;
+      const activeHoldsByNight: { ref: any; validHolds: any[]; confirmedUnits: number; date: string }[] = [];
 
       for (const nightStr of nightsList) {
         const slotRef = adminDb.collection('inventory_stay_slots').doc(`${params.listingId}_${nightStr}`);
@@ -1126,47 +1163,59 @@ export async function reserveStayInventory(params: ReserveStayParams) {
         const slotData = slotSnap.exists ? slotSnap.data()! : { confirmedUnits: 0, holds: [] };
         const rawHolds = Array.isArray(slotData.holds) ? slotData.holds : [];
 
-        const validHolds: any[] = [];
-        let committedUnits = 0;
+        const activeHolds = rawHolds.filter((h: any) => {
+          if (h.status === 'confirmed') return true;
+          if (h.status !== 'hold') return false;
+          const expTime = new Date(h.holdExpiresAt || 0).getTime();
+          const inFlightTime = h.paymentInFlight ? new Date(h.inFlightUntil || 0).getTime() : 0;
+          return expTime > now || inFlightTime > now;
+        });
 
-        for (const h of rawHolds) {
-          const units = Number(h.units || 1);
-          if (h.status === 'confirmed') {
-            validHolds.push(h);
-            committedUnits += units;
-          } else if (h.status === 'hold') {
-            const expTime = new Date(h.holdExpiresAt || 0).getTime();
-            const inFlightTime = h.paymentInFlight ? new Date(h.inFlightUntil || 0).getTime() : 0;
-            const isStillValid = expTime > now || inFlightTime > now;
-            if (isStillValid) {
-              validHolds.push(h);
-              committedUnits += units;
-
-              if (h.customerUserId === params.customerUserId && !reusableExistingBookingId) {
-                reusableExistingBookingId = h.bookingId;
-              }
-            }
-          }
-        }
-
-        if (committedUnits >= mozbookUnits) {
-          console.warn(`[Inventory Conflict] Property '${params.listingId}' on ${nightStr}: ${committedUnits}/${mozbookUnits} units committed`);
-          throw new InventoryError(
-            409,
-            `No units available for ${params.startDate} to ${params.endDate}. Date ${nightStr} is fully booked (${committedUnits}/${mozbookUnits} allocated units reserved).`
-          );
-        }
-
-        nightSlotsToUpdate.push({
+        activeHoldsByNight.push({
           ref: slotRef,
-          validHolds,
+          validHolds: await attachRoomTypesToLegacyHolds(transaction, adminDb, activeHolds, roomTypeCache),
           confirmedUnits: slotData.confirmedUnits || 0,
           date: nightStr
         });
       }
 
-      if (reusableExistingBookingId) {
-        return { reusableBookingId: reusableExistingBookingId };
+      // A guest retrying the same stay gets their existing hold back. This must run before the capacity
+      // check, otherwise their own hold would make a one-unit property look sold out to them.
+      const ownHold = activeHoldsByNight[0]?.validHolds.find(
+        (h: any) =>
+          h.status === 'hold' &&
+          h.customerUserId === params.customerUserId &&
+          (h.accommodationId || null) === requestedAccommodationId &&
+          (!h.startDate || h.startDate === params.startDate) &&
+          (!h.endDate || h.endDate === params.endDate) &&
+          activeHoldsByNight.every((n) => n.validHolds.some((x: any) => x.bookingId === h.bookingId))
+      );
+      if (ownHold) {
+        return { reusableBookingId: ownHold.bookingId as string };
+      }
+
+      for (const night of activeHoldsByNight) {
+        const committedUnits = night.validHolds.reduce((sum: number, h: any) => sum + Number(h.units || 1), 0);
+        if (committedUnits >= mozbookUnits) {
+          console.warn(`[Inventory Conflict] Property '${params.listingId}' on ${night.date}: ${committedUnits}/${mozbookUnits} units committed`);
+          throw new InventoryError(
+            409,
+            `No units available for ${params.startDate} to ${params.endDate}. Date ${night.date} is fully booked (${committedUnits}/${mozbookUnits} allocated units reserved).`
+          );
+        }
+
+        if (requestedAccommodationId && accommodationUnits !== null) {
+          const committedOfType = countUnitsForAccommodation(night.validHolds, requestedAccommodationId);
+          if (committedOfType >= accommodationUnits) {
+            console.warn(`[Inventory Conflict] Property '${params.listingId}' room type '${requestedAccommodationId}' on ${night.date}: ${committedOfType}/${accommodationUnits} units committed`);
+            throw new InventoryError(
+              409,
+              `This room type is fully booked on ${night.date}. Please choose another room type or different dates.`
+            );
+          }
+        }
+
+        nightSlotsToUpdate.push(night);
       }
 
       // Authoritative pricing calculation strictly from trusted database listing/unit record
@@ -1235,6 +1284,9 @@ export async function reserveStayInventory(params: ReserveStayParams) {
       const newHold = {
         bookingId,
         customerUserId: params.customerUserId,
+        accommodationId: newBooking.accommodationId,
+        startDate: params.startDate,
+        endDate: params.endDate,
         units: 1,
         status: 'hold',
         holdExpiresAt: holdExpiresAtIso,
@@ -1742,6 +1794,7 @@ export async function checkAndSetInventoryAllocation(params: SetInventoryAllocat
     await adminDb.collection('listings').doc(params.itemId).update({
       totalLodgeUnits: params.totalCapacity,
       mozbookAllocatedUnits: params.mozbookCapacity,
+      unitCountConfirmed: true,
       blockedDates: params.blockedDates,
       updatedAt: new Date().toISOString()
     });
@@ -2501,8 +2554,10 @@ export async function reacquireInventoryHoldForRetry(
         const listingSnap = await transaction.get(listingRef);
         const listingData = listingSnap.exists ? listingSnap.data()! : {};
         const blockedDates: string[] = Array.isArray(listingData.blockedDates) ? listingData.blockedDates : [];
-        const totalUnits = Number(listingData.totalLodgeUnits || listingData.maxGuests || 5);
-        const mozbookUnits = Number(listingData.mozbookAllocatedUnits || totalUnits || 5);
+        const mozbookUnits = resolveMozbookStayUnits(listingData);
+        const accommodationId: string | null = b.accommodationId || null;
+        const accommodationUnits = resolveAccommodationUnits(listingData, accommodationId);
+        const roomTypeCache = new Map<string, string | null>();
 
         const slotReads: Array<{ nightStr: string; ref: any; snap: any }> = [];
         for (const nightStr of nights) {
@@ -2519,7 +2574,7 @@ export async function reacquireInventoryHoldForRetry(
           const data = snap.exists ? snap.data()! : { confirmedUnits: 0, holds: [] };
           const rawHolds = Array.isArray(data.holds) ? data.holds : [];
           let committedUnits = 0;
-          const validOtherHolds: any[] = [];
+          let validOtherHolds: any[] = [];
           for (const h of rawHolds) {
             if (h.bookingId === bookingId) continue;
             const units = Number(h.units || 1);
@@ -2541,6 +2596,17 @@ export async function reacquireInventoryHoldForRetry(
               `Sorry, no units remain on ${nightStr} (${committedUnits}/${mozbookUnits} committed). Cannot retry payment.`
             );
           }
+          validOtherHolds = await attachRoomTypesToLegacyHolds(transaction, adminDb, validOtherHolds, roomTypeCache);
+          if (
+            accommodationId &&
+            accommodationUnits !== null &&
+            countUnitsForAccommodation(validOtherHolds, accommodationId) >= accommodationUnits
+          ) {
+            throw new InventoryError(
+              409,
+              `Sorry, this room type is now fully booked on ${nightStr}. Cannot retry payment.`
+            );
+          }
           slotWrites.push({ ref, snap, validOtherHolds, nightStr });
         }
 
@@ -2549,6 +2615,9 @@ export async function reacquireInventoryHoldForRetry(
           validOtherHolds.push({
             bookingId,
             customerUserId: b.userId || '',
+            accommodationId,
+            startDate: start,
+            endDate: end,
             units: 1,
             status: 'hold',
             holdExpiresAt: newHoldIso,

@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import { resolveMozbookStayUnits, resolveTotalStayUnits } from '../utils/stayCapacity';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { 
   Building2, 
@@ -1928,8 +1929,8 @@ export default function PartnerDashboard() {
                               id: listing.id || '',
                               title: listing.title,
                               type: 'accommodation',
-                              totalCapacity: listing.totalLodgeUnits || listing.maxGuests || 4,
-                              mozbookCapacity: listing.mozbookAllocatedUnits || listing.totalLodgeUnits || listing.maxGuests || 4,
+                              totalCapacity: resolveTotalStayUnits(listing),
+                              mozbookCapacity: resolveMozbookStayUnits(listing),
                               blockedDates: listing.blockedDates || []
                             });
                             setNewBlockedDate('');
@@ -1937,7 +1938,7 @@ export default function PartnerDashboard() {
                           className="text-xs font-bold text-emerald-700 hover:text-emerald-800 flex items-center gap-1 cursor-pointer"
                         >
                           <Sliders size={13} />
-                          <span>Allocation ({listing.mozbookAllocatedUnits || listing.totalLodgeUnits || 'All'} Units)</span>
+                          <span>Allocation ({resolveMozbookStayUnits(listing)} {resolveMozbookStayUnits(listing) === 1 ? 'Unit' : 'Units'})</span>
                         </button>
                       </div>
                       <Link
@@ -3319,7 +3320,7 @@ export default function PartnerDashboard() {
                     })}
                     className="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm focus:ring-2 focus:ring-[#009A60] focus:outline-hidden"
                   />
-                  <span className="text-[10px] text-gray-400 block mt-1">Total physical units or max guests</span>
+                  <span className="text-[10px] text-gray-400 block mt-1">{inventoryModalItem.type === 'accommodation' ? 'Bookable homes, rooms or chalets (not guests)' : 'Maximum guests'}</span>
                 </div>
 
                 <div>

@@ -356,6 +356,8 @@ export interface Listing {
   isMultiUnit?: boolean;
   // MozBook Inventory Allocation & Availability (Prompt 28)
   mozbookAllocatedUnits?: number;
+  /** Set when the host saves the allocation dialog, so the stored unit count is known to be deliberate. */
+  unitCountConfirmed?: boolean;
   blockedDates?: string[];
   // Marketplace Cancellation Policy (Stage 4A)
   cancellationTier?: import('../types/cancellationPolicy').CancellationTierId;

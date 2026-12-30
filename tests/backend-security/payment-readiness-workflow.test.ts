@@ -761,6 +761,7 @@ describe('Phase 1 Payment Readiness: End-to-End PaySuite Workflow & Failure Matr
           price: 1000,
           totalLodgeUnits: 2,
           mozbookAllocatedUnits: 2,
+          unitCountConfirmed: true,
           maxGuests: 2,
         },
       },
