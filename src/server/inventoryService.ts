@@ -1044,12 +1044,14 @@ export async function reserveStayInventory(params: ReserveStayParams) {
     const listingRef = adminDb.collection('listings').doc(params.listingId);
 
     // 1. One-time seed for each night slot if missing
+    let bookingsSnap: any = null;
     for (const nightStr of nightsList) {
       const slotDocId = `${params.listingId}_${nightStr}`;
       const slotRef = adminDb.collection('inventory_stay_slots').doc(slotDocId);
       const snap = await slotRef.get();
       if (!snap.exists) {
-        const bookingsSnap = await adminDb
+        // One query serves every missing night; running it per night multiplied the reads by the stay length.
+        bookingsSnap ??= await adminDb
           .collection('bookings')
           .where('listingId', '==', params.listingId)
           .get();
@@ -1057,7 +1059,7 @@ export async function reserveStayInventory(params: ReserveStayParams) {
         let initialConfirmedUnits = 0;
         const initialHolds: any[] = [];
 
-        bookingsSnap.forEach((docSnap) => {
+        bookingsSnap.forEach((docSnap: any) => {
           const b = docSnap.data();
           if (b.status === 'cancelled') return;
           const bCheckIn = b.checkInDate || b.startDate;

@@ -33,14 +33,14 @@ function createDb(seed: Record<string, Record<string, any>>) {
     stores,
     collection: (coll: string) => ({
       doc: (id: string) => refFor(coll, id),
-      where: (field: string, _op: string, value: any) => ({
+      where: vi.fn((field: string, _op: string, value: any) => ({
         get: async () => {
           const docs = Object.entries(stores[coll] || {})
             .filter(([, d]) => d[field] === value)
             .map(([id, d]) => ({ id, data: () => d }));
           return { empty: !docs.length, docs, forEach: (cb: any) => docs.forEach(cb) };
         },
-      }),
+      })),
     }),
     runTransaction(fn: (tx: any) => Promise<any>) {
       const run = async () => {
@@ -129,6 +129,13 @@ describe('single properties', () => {
     const results = await Promise.allSettled(['a', 'b', 'c', 'd'].map((g) => reserve('villa', g)));
     expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
     expect((results.find((r) => r.status === 'rejected') as PromiseRejectedResult).reason.statusCode).toBe(409);
+  });
+  it('reads existing bookings once per reservation, not once per night', async () => {
+    useDb({ listings: { villa } });
+    const collection = vi.spyOn(db, 'collection');
+    await reserve('villa', 'a', { endDate: day(12), nights: 7 });
+    const queries = collection.mock.results.filter((r, i) => collection.mock.calls[i][0] === 'bookings' && r.value.where.mock?.calls.length);
+    expect(queries).toHaveLength(1);
   });
   it('allows back-to-back stays', async () => {
     useDb({ listings: { villa } });

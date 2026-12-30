@@ -66,6 +66,8 @@ import {
   handleAdminListingPatch,
   handleSaveListingSpecialOffer,
   handleListingDelete,
+  rejectInlineImages,
+  resolveCreateTarget,
   handleActivityTripCreate,
   handleActivityTripPatch,
   handleActivityTripDelete,
@@ -682,6 +684,12 @@ async function startServer() {
       delete listingData.updatedAt;
       delete listingData.updatedByAdmin;
 
+      const inlineImages = rejectInlineImages(listingData);
+      if (inlineImages) {
+        res.status(inlineImages.statusCode).json(inlineImages.body);
+        return;
+      }
+
       const hostId = user.uid;
       const adminDb = getPrivilegedFirestore();
 
@@ -818,14 +826,23 @@ async function startServer() {
       }
 
       const serverNow = new Date().toISOString();
-      const docRef = adminDb.collection('listings').doc();
+      const { docRef, existing, canReplace } = await resolveCreateTarget({
+        adminDb,
+        collection: 'listings',
+        ownerId: hostId,
+        idempotencyKey: listingData.idempotencyKey,
+      });
+      if (existing && !canReplace) {
+        res.status(200).json({ success: true, id: docRef.id, status: existing.status, isHostVerified: isVerified, listing: existing });
+        return;
+      }
       const payload: Record<string, any> = {
         ...listingData,
         id: docRef.id,
         hostId,
         isHostVerified: isVerified,
         status,
-        createdAt: serverNow,
+        createdAt: existing?.createdAt || serverNow,
         updatedAt: serverNow
       };
 
