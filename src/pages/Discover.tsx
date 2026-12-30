@@ -7,7 +7,6 @@ import {
   Zap,
   Utensils,
   Compass,
-  Map as MapIcon,
   Sparkles,
   Navigation,
   RefreshCw,
@@ -45,7 +44,6 @@ import {
 } from '../utils/discoverSections';
 import { useSearch } from '../context/SearchContext';
 import ListingCard from '../components/ListingCard';
-import MozambiqueInteractiveMap from '../components/MozambiqueInteractiveMap';
 import PermissionPromptModal from '../components/PermissionPromptModal';
 import {
   DealCard,
@@ -468,15 +466,6 @@ export default function Discover() {
       (p) => p.id.toLowerCase() === selectedProvince.toLowerCase()
     );
   }, [selectedProvince]);
-
-  // Province-level stay counts for the map
-  const listingCounts = useMemo(() => {
-    const counts: Record<string, number> = {};
-    MOZAMBIQUE_PROVINCES.forEach((p) => {
-      counts[p.id] = filterByProvince(allItems, p.id).filter((item) => item.kind === 'stay').length;
-    });
-    return counts;
-  }, [allItems]);
 
   return (
     <main className="min-h-screen bg-gray-50/60 pb-36">
@@ -952,44 +941,6 @@ export default function Discover() {
               );
             })}
           </div>
-        </section>
-
-
-        {/* ================================================================= */}
-        {/* 8. EXPLORE MOZAMBIQUE — Interactive Provincial Map */}
-        {/* ================================================================= */}
-        <section id="explore-map">
-          <div className="flex items-center justify-between mb-6">
-            <div className="flex items-center gap-2.5">
-              <div className="p-2 bg-emerald-100 text-[#009A60] rounded-xl">
-                <MapIcon size={20} />
-              </div>
-              <div>
-                <h2 className="text-2xl font-black text-gray-900 tracking-tight">
-                  Explore Mozambique
-                </h2>
-                <p className="text-xs text-gray-500">
-                  Geographic territorial map of Mozambique with 11 first-order divisions and Maputo City represented separately
-                </p>
-              </div>
-            </div>
-            {selectedProvince !== 'all' && (
-              <button
-                type="button"
-                onClick={() => setSelectedProvince('all')}
-                className="text-xs font-bold text-[#009A60] hover:underline cursor-pointer"
-              >
-                Reset Map Filter
-              </button>
-            )}
-          </div>
-
-          <MozambiqueInteractiveMap
-            selectedProvince={selectedProvince === 'all' ? 'Maputo City' : selectedProvince}
-            onSelectProvince={(id) => setSelectedProvince(id)}
-            listingCounts={listingCounts}
-            onExploreListings={(provName, capital) => handleDestinationSelect(provName || capital)}
-          />
         </section>
 
       </div>
