@@ -27,7 +27,7 @@ import {
   getFirestoreRestDocumentUrl,
   resolveFirebaseEnvironment,
 } from '../config/firebaseEnvironment';
-import { PaymentLedgerEntry, PaySuitePaymentMethod, RefundRecord } from '../types/payment';
+import { PaymentLedgerEntry, PaySuitePaymentMethod, PaySuiteRefundStatus, RefundRecord, UnappliedPaymentReason } from '../types/payment';
 import { 
   requestPaySuitePayment, 
   requestPaySuiteRefund,
@@ -887,16 +887,6 @@ export async function processPaySuiteWebhook(
     };
   }
 
-  // Cancelled booking guard: Cannot confirm payment for an already cancelled booking
-  if (booking.status === 'cancelled' && isPaymentSuccessEvent) {
-    console.error(`${logPrefix} Booking '${matchedPayment.bookingId}' is cancelled. Rejecting payment confirmation.`);
-    return {
-      success: false,
-      statusCode: 400,
-      error: 'Cannot apply payment to a cancelled reservation.'
-    };
-  }
-
   const paymentAmount = Math.round(Number(matchedPayment.amount));
   const bookingAmount = Math.round(Number(booking.totalAmount || booking.totalMzn || 0));
   const webhookAmount = amount !== undefined ? Math.round(Number(amount)) : paymentAmount;
@@ -924,7 +914,7 @@ export async function processPaySuiteWebhook(
   }
 
   // 9. Idempotency Checks
-  if (isPaymentSuccessEvent && matchedPayment.status === 'paid') {
+  if (isPaymentSuccessEvent && (matchedPayment.status === 'paid' || matchedPayment.status === 'refunded')) {
     console.log(`${logPrefix} Duplicate webhook delivery: Payment '${paymentDocId}' is already settled.`);
     return {
       success: true,
@@ -1005,40 +995,56 @@ export async function processPaySuiteWebhook(
 
   // 11. Authoritative State Transition: Successful Payment
   if (isPaymentSuccessEvent) {
-    // Enforce global Africa/Maputo start-date rule and active hold/in-flight check before confirming
     const bookingStartDateRaw = booking.startDate || booking.checkInDate || booking.date;
     const bookingStartDate = typeof bookingStartDateRaw === 'string' ? bookingStartDateRaw.trim() : '';
-    if (!bookingStartDate || !isStrictlyIsoDate(bookingStartDate) || bookingStartDate < getTodayInMaputoIso()) {
-      console.error(`${logPrefix} Booking '${matchedPayment.bookingId}' has past or invalid start date '${bookingStartDate}'. Rejecting payment confirmation.`);
-      return {
-        success: false,
-        statusCode: 400,
-        error: `Cannot confirm payment for reservation with past or invalid start date (${bookingStartDate || 'missing'}).`
-      };
-    }
-
-    const { inspectBookingHoldState } = await import('./inventoryService');
-    const holdState = await inspectBookingHoldState(
-      matchedPayment.bookingId,
-      matchedPayment.bookingCategory || 'stay',
-      booking,
-      Date.now()
-    );
-    if (!holdState.isActive) {
-      console.error(`${logPrefix} Hold expired for booking '${matchedPayment.bookingId}' (${holdState.reason}). Rejecting confirmation.`);
-      return {
-        success: false,
-        statusCode: 409,
-        error: 'Cannot confirm payment: reservation inventory hold has expired.'
-      };
-    }
-
-    console.log(`${logPrefix} Executing authoritative settlement transition for payment '${paymentDocId}'...`);
     const settledAt = paid_at || new Date().toISOString();
     const txnRef = transaction_id || paysuiteId || lookupPaymentId;
 
+    // The guest's money has already been taken, so a payment that cannot be applied must be refunded, not just rejected.
+    const refundInstead = (unappliedReason: UnappliedPaymentReason) =>
+      refundUnappliedPayment({
+        adminDb,
+        paymentDocId: paymentDocId!,
+        targetCollection,
+        bookingId: matchedPayment!.bookingId,
+        unappliedReason,
+        paidAt: settledAt,
+        transactionRef: txnRef || '',
+        eventName,
+        logPrefix
+      });
+
+    if (booking.paymentStatus === 'paid' || booking.paymentStatus === 'refunded') {
+      return refundInstead('duplicate_payment');
+    }
+    if (booking.status === 'cancelled') {
+      return refundInstead('booking_cancelled');
+    }
+    if (!bookingStartDate || !isStrictlyIsoDate(bookingStartDate) || bookingStartDate < getTodayInMaputoIso()) {
+      return refundInstead('start_date_passed');
+    }
+
+    const { inspectBookingHoldState, reacquireInventoryHoldForRetry, InventoryError } = await import('./inventoryService');
+    const category = matchedPayment.bookingCategory || 'stay';
+    const holdState = await inspectBookingHoldState(matchedPayment.bookingId, category, booking, Date.now());
+    // A failed attempt releases the inventory even though the booking may still look held.
+    if (!holdState.isActive || booking.paymentStatus === 'failed') {
+      try {
+        await reacquireInventoryHoldForRetry(matchedPayment.bookingId, category);
+        console.log(`${logPrefix} Late payment for '${matchedPayment.bookingId}': space is still free, confirming.`);
+      } catch (holdErr: any) {
+        if (holdErr instanceof InventoryError) {
+          return refundInstead('no_longer_available');
+        }
+        console.error(`${logPrefix} Could not check availability for late payment:`, holdErr?.message || holdErr);
+        return { success: false, statusCode: 500, error: 'Could not check availability for this payment. Please retry.' };
+      }
+    }
+
+    console.log(`${logPrefix} Executing authoritative settlement transition for payment '${paymentDocId}'...`);
+
     try {
-      await adminDb.runTransaction(async (transaction) => {
+      const applied = await adminDb.runTransaction(async (transaction) => {
         const pRef = adminDb.collection('payments').doc(paymentDocId!);
         const bRef = adminDb.collection(targetCollection).doc(matchedPayment!.bookingId);
 
@@ -1050,8 +1056,13 @@ export async function processPaySuiteWebhook(
         }
 
         const currentPData = currentPSnap.data() as PaymentLedgerEntry;
-        if (currentPData.status === 'paid') {
-          return;
+        if (currentPData.status === 'paid' || currentPData.status === 'refunded') {
+          return !currentPData.unappliedReason;
+        }
+        // The booking may have been cancelled, or paid through another checkout, since it was read above.
+        const currentBooking = currentBSnap.data()!;
+        if (currentBooking.status === 'cancelled' || currentBooking.paymentStatus === 'paid') {
+          return false;
         }
 
         // Authoritative Payment State Transition
@@ -1074,7 +1085,11 @@ export async function processPaySuiteWebhook(
           confirmedAt: new Date().toISOString(),
           updatedAt: AdminFieldValue.serverTimestamp()
         });
+        return true;
       });
+      if (!applied) {
+        return refundInstead('booking_cancelled');
+      }
 
       console.log(`${logPrefix} Settlement successful! Payment '${paymentDocId}' is PAID, Booking '${matchedPayment.bookingId}' is CONFIRMED.`);
 
@@ -1177,17 +1192,20 @@ export async function processPaySuiteWebhook(
         updatedAtServer: AdminFieldValue.serverTimestamp()
       });
 
-      await adminDb.collection(targetCollection).doc(matchedPayment.bookingId).update({
-        paymentStatus: 'failed',
-        updatedAt: AdminFieldValue.serverTimestamp()
-      });
+      // An abandoned checkout can fail after the guest paid through another one. That must not undo the paid booking.
+      if (booking.paymentStatus !== 'paid' && booking.paymentStatus !== 'refunded') {
+        await adminDb.collection(targetCollection).doc(matchedPayment.bookingId).update({
+          paymentStatus: 'failed',
+          updatedAt: AdminFieldValue.serverTimestamp()
+        });
 
-      // Release atomic inventory hold
-      try {
-        const { releaseInventorySlotReservation } = await import('./inventoryService');
-        await releaseInventorySlotReservation(matchedPayment.bookingId, matchedPayment.bookingCategory);
-      } catch (relErr) {
-        console.warn(`${logPrefix} Inventory hold release note:`, relErr);
+        // Release atomic inventory hold
+        try {
+          const { releaseInventorySlotReservation } = await import('./inventoryService');
+          await releaseInventorySlotReservation(matchedPayment.bookingId, matchedPayment.bookingCategory);
+        } catch (relErr) {
+          console.warn(`${logPrefix} Inventory hold release note:`, relErr);
+        }
       }
 
       try {
@@ -1245,12 +1263,15 @@ export async function processPaySuiteWebhook(
           updatedAtServer: AdminFieldValue.serverTimestamp()
         });
 
-        transaction.update(bRef, {
-          paymentStatus: 'refunded',
-          refundStatus: 'completed',
-          customerProtectionRefundMzn: refundAmount,
-          updatedAt: AdminFieldValue.serverTimestamp()
-        });
+        // Refunding a second payment leaves the booking paid by the first one.
+        if (matchedPayment!.unappliedReason !== 'duplicate_payment') {
+          transaction.update(bRef, {
+            paymentStatus: 'refunded',
+            refundStatus: 'completed',
+            customerProtectionRefundMzn: refundAmount,
+            updatedAt: AdminFieldValue.serverTimestamp()
+          });
+        }
       });
 
       // Update matching refund records in refunds collection
@@ -1258,14 +1279,17 @@ export async function processPaySuiteWebhook(
         .where('paymentId', '==', paymentDocId)
         .get();
       if (!refundDocs.empty) {
-        for (const rDoc of refundDocs.docs) {
-          if (rDoc.data().status !== 'completed') {
-            await rDoc.ref.update({
-              status: 'completed',
-              completedAt,
-              updatedAt: new Date().toISOString()
-            });
-          }
+        // Complete only the refund this event is about, so an earlier failed attempt is not counted as money returned.
+        const open = refundDocs.docs.filter((d) => d.data().status !== 'completed');
+        const byProviderId = open.filter((d) => paysuiteId && d.data().paysuiteRefundId === paysuiteId);
+        const inProgress = open.filter((d) => d.data().status !== 'failed');
+        const toComplete = byProviderId.length ? byProviderId : inProgress.length ? inProgress : open.slice(0, 1);
+        for (const rDoc of toComplete) {
+          await rDoc.ref.update({
+            status: 'completed',
+            completedAt,
+            updatedAt: new Date().toISOString()
+          });
         }
       }
 
@@ -1327,6 +1351,10 @@ export async function processPaySuiteWebhook(
       });
 
       try {
+        const alert = buildRefundAlert(paymentDocId, matchedPayment, 'REFUND_FAILED_ACTION_NEEDED', {
+          failureReason: reason || 'Provider reported refund failure'
+        });
+        await adminDb.collection('admin_audit_logs').doc(`${alert.id}_failed`).set({ ...alert, id: `${alert.id}_failed` });
         await adminDb.collection('payment_audit_logs').add({
           eventId: `evt_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
           eventType: eventName,
@@ -1363,6 +1391,245 @@ export async function processPaySuiteWebhook(
     statusCode: 200,
     status: 'unhandled_event_acknowledged',
     message: `Received event '${eventName}' without state transition.`
+  };
+}
+
+// ============================================================================
+// Payments that arrive but cannot be applied to a booking
+// ============================================================================
+
+const UNAPPLIED_PAYMENT_EXPLANATION: Record<UnappliedPaymentReason, string> = {
+  no_longer_available: 'Your payment arrived after the reservation hold expired, and the space is no longer available.',
+  booking_cancelled: 'Your payment arrived after this reservation was cancelled.',
+  start_date_passed: 'Your payment arrived after the start date of this reservation.',
+  duplicate_payment: 'This reservation was already paid, so the second payment is being returned.'
+};
+
+/** Entry for the activity list on the admin dashboard. */
+function buildRefundAlert(
+  paymentDocId: string,
+  payment: PaymentLedgerEntry,
+  action: string,
+  metadata: Record<string, any>
+) {
+  return {
+    id: `log_refund_${paymentDocId}`,
+    adminUserId: 'system',
+    adminEmail: 'system',
+    action,
+    module: 'payments',
+    targetType: 'payment',
+    targetId: paymentDocId,
+    timestamp: new Date().toISOString(),
+    createdAt: new Date(),
+    metadata: { bookingId: payment.bookingId, bookingRef: payment.bookingRef, amountMzn: Number(payment.amount), ...metadata }
+  };
+}
+
+interface RefundUnappliedPaymentParams {
+  adminDb: AdminFirestore;
+  paymentDocId: string;
+  targetCollection: string;
+  bookingId: string;
+  unappliedReason: UnappliedPaymentReason;
+  paidAt: string;
+  transactionRef: string;
+  eventName: string;
+  logPrefix: string;
+}
+
+/**
+ * Records money that was received but cannot be applied to its booking, alerts the admins and requests a full refund.
+ *
+ * The refund is claimed in a transaction before PaySuite is called, so repeated webhook deliveries cannot refund twice.
+ * It is stored as 'failed' until PaySuite accepts it: if the server stops in between, it shows up as needing attention.
+ */
+async function refundUnappliedPayment(params: RefundUnappliedPaymentParams): Promise<WebhookProcessResult> {
+  const { adminDb, paymentDocId, targetCollection, bookingId, logPrefix } = params;
+  const pRef = adminDb.collection('payments').doc(paymentDocId);
+  const bRef = adminDb.collection(targetCollection).doc(bookingId);
+  const refundId = `ref_unapplied_${paymentDocId}`;
+  const rRef = adminDb.collection('refunds').doc(refundId);
+  const now = new Date().toISOString();
+
+  let claim: { payment: PaymentLedgerEntry; reason: UnappliedPaymentReason; previousNotes: string } | null;
+  try {
+    claim = await adminDb.runTransaction(async (transaction) => {
+      const pSnap = await transaction.get(pRef);
+      const bSnap = await transaction.get(bRef);
+      if (!pSnap.exists || !bSnap.exists) {
+        throw new Error('Payment or booking document does not exist inside transaction.');
+      }
+      const payment = pSnap.data() as PaymentLedgerEntry;
+      const booking = bSnap.data()!;
+      if (payment.status === 'paid' || payment.status === 'refunded') return null;
+
+      const reason: UnappliedPaymentReason =
+        booking.paymentStatus === 'paid' || booking.paymentStatus === 'refunded'
+          ? 'duplicate_payment'
+          : booking.status === 'cancelled'
+            ? 'booking_cancelled'
+            : params.unappliedReason;
+      const amount = Number(payment.amount);
+      const split = calculateCommission(amount);
+      const unconfirmed = 'PaySuite has not confirmed this refund. Check PaySuite before refunding again.';
+
+      const refundRecord: RefundRecord = {
+        id: refundId,
+        paymentId: paymentDocId,
+        paysuitePaymentId: payment.paysuitePaymentId || '',
+        bookingId,
+        bookingRef: payment.bookingRef || booking.bookingRef || bookingId,
+        bookingCategory: payment.bookingCategory || 'stay',
+        hostId: payment.hostId || booking.hostId || 'unknown_host',
+        requestedByUserId: 'system',
+        requestedByRole: 'system',
+        amount,
+        currency: 'MZN',
+        originalPaymentAmount: amount,
+        reason: UNAPPLIED_PAYMENT_EXPLANATION[reason],
+        incidentType: reason === 'duplicate_payment' ? 'duplicate_payment' : 'late_payment',
+        retainedAmountMzn: 0,
+        gatewayFeeDeductedMzn: 0,
+        status: 'failed',
+        failureReason: unconfirmed,
+        commissionAdjustmentMzn: split.commissionAmount,
+        partnerShareAdjustmentMzn: split.partnerShare,
+        createdAt: now,
+        updatedAt: now
+      };
+      transaction.set(rRef, refundRecord);
+      transaction.update(pRef, {
+        status: 'paid',
+        paidAt: params.paidAt,
+        paysuiteTransactionId: params.transactionRef,
+        verifiedAt: now,
+        unappliedReason: reason,
+        refundId,
+        refundStatus: 'failed',
+        updatedAt: now,
+        updatedAtServer: AdminFieldValue.serverTimestamp()
+      });
+      if (reason !== 'duplicate_payment') {
+        transaction.update(bRef, {
+          ...(booking.status !== 'cancelled'
+            ? { status: 'cancelled', cancelledAt: now, cancellationInitiator: 'system', cancellationReason: 'late_payment' }
+            : {}),
+          refundId,
+          refundStatus: 'failed',
+          updatedAt: AdminFieldValue.serverTimestamp()
+        });
+      }
+      const alert = buildRefundAlert(paymentDocId, payment, 'LATE_PAYMENT_REFUND_FAILED_ACTION_NEEDED', {
+        reason,
+        failureReason: unconfirmed
+      });
+      transaction.set(adminDb.collection('admin_audit_logs').doc(alert.id), alert);
+      return { payment, reason, previousNotes: String(booking.operatorFailureNotes || '') };
+    });
+  } catch (err: any) {
+    console.error(`${logPrefix} Could not record unapplied payment '${paymentDocId}':`, err.message);
+    return { success: false, statusCode: 500, error: `Could not record late payment: ${err.message}` };
+  }
+
+  const result = { success: true, statusCode: 200, paymentId: paymentDocId, bookingId };
+  if (!claim) {
+    return { ...result, status: 'already_settled', message: 'Payment was already processed.' };
+  }
+
+  const { payment, reason } = claim;
+  let refundStatus: PaySuiteRefundStatus = 'failed';
+  let paysuiteRefundId = '';
+  let failureReason = '';
+  if (payment.paysuitePaymentId) {
+    try {
+      const response = await requestPaySuiteRefund({
+        payment_id: payment.paysuitePaymentId,
+        amount: Number(payment.amount),
+        reason: UNAPPLIED_PAYMENT_EXPLANATION[reason]
+      });
+      paysuiteRefundId = response.id;
+      refundStatus = (response.status as PaySuiteRefundStatus) || 'pending';
+      if (refundStatus === 'failed') failureReason = 'PaySuite reported that the refund failed.';
+    } catch (err: any) {
+      failureReason = err.message || 'PaySuite refund request failed.';
+    }
+  } else {
+    failureReason = 'Payment record lacks external PaySuite payment identifier.';
+  }
+  const refundFailed = refundStatus === 'failed';
+  console[refundFailed ? 'error' : 'log'](
+    `${logPrefix} Unapplied payment '${paymentDocId}' (${reason}): refund ${refundStatus}. ${failureReason}`
+  );
+
+  try {
+    await adminDb.runTransaction(async (transaction) => {
+      const rSnap = await transaction.get(rRef);
+      // PaySuite's own confirmation can arrive before this point and is more recent.
+      const alreadyCompleted = rSnap.data()?.status === 'completed';
+      const status: PaySuiteRefundStatus = alreadyCompleted ? 'completed' : refundStatus;
+      transaction.update(rRef, {
+        status,
+        failureReason: status === 'failed' ? failureReason : '',
+        ...(paysuiteRefundId ? { paysuiteRefundId } : {}),
+        updatedAt: new Date().toISOString()
+      });
+      transaction.update(pRef, {
+        refundStatus: status,
+        ...(status === 'failed' ? {} : { refundAmount: Number(payment.amount) }),
+        ...(status === 'completed' ? { status: 'refunded' } : {}),
+        updatedAt: new Date().toISOString()
+      });
+      if (reason !== 'duplicate_payment') {
+        const outcome = status === 'failed'
+          ? 'A full refund is due. MozBook has been alerted and will process it.'
+          : status === 'completed'
+            ? 'It has been refunded in full.'
+            : 'We have requested a full refund.';
+        transaction.update(bRef, {
+          refundStatus: status,
+          ...(status === 'completed' ? { paymentStatus: 'refunded' } : {}),
+          ...(status === 'failed' ? {} : { customerProtectionRefundMzn: Number(payment.amount) }),
+          operatorFailureNotes: [claim!.previousNotes, UNAPPLIED_PAYMENT_EXPLANATION[reason], outcome].filter(Boolean).join(' '),
+          updatedAt: AdminFieldValue.serverTimestamp()
+        });
+      }
+      const alert = buildRefundAlert(
+        paymentDocId,
+        payment,
+        status === 'failed' ? 'LATE_PAYMENT_REFUND_FAILED_ACTION_NEEDED' : 'LATE_PAYMENT_REFUND_REQUESTED',
+        { reason, refundStatus: status, ...(status === 'failed' ? { failureReason } : {}) }
+      );
+      transaction.set(adminDb.collection('admin_audit_logs').doc(alert.id), alert);
+    });
+  } catch (err: any) {
+    // The claim stays flagged as needing attention. Asking PaySuite to resend would not refund again.
+    console.error(`${logPrefix} Refund outcome for '${paymentDocId}' could not be saved (${refundStatus}):`, err.message);
+  }
+
+  try {
+    await adminDb.collection('payment_audit_logs').add({
+      eventId: `evt_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+      eventType: params.eventName,
+      paymentId: paymentDocId,
+      bookingId,
+      bookingRef: payment.bookingRef || '',
+      amount: Number(payment.amount),
+      currency: 'MZN',
+      status: refundFailed ? 'unapplied_refund_failed' : 'unapplied_refund_requested',
+      unappliedReason: reason,
+      timestamp: new Date().toISOString(),
+      createdAtServer: AdminFieldValue.serverTimestamp()
+    });
+  } catch (auditErr) {
+    console.warn(`${logPrefix} Audit log recording note:`, auditErr);
+  }
+
+  return {
+    ...result,
+    status: refundFailed ? 'unapplied_refund_failed' : 'unapplied_refund_requested',
+    message: `Payment could not be applied (${reason}). Refund ${refundStatus}.`,
+    bookingRef: payment.bookingRef
   };
 }
 
@@ -1443,14 +1710,19 @@ export async function createRefundRequest(params: CreateRefundRequestParams): Pr
   const paymentsSnap = await adminDb.collection('payments')
     .where('bookingId', '==', bookingId)
     .where('status', '==', 'paid')
-    .limit(1)
     .get();
 
-  if (paymentsSnap.empty) {
+  // A second payment for the same booking is refunded separately. Cancellations must only touch the one that paid for
+  // the booking; an admin refund first retries a second payment whose automatic refund failed.
+  const isDuplicate = (d: any) => d.data().unappliedReason === 'duplicate_payment';
+  const paymentDoc =
+    (!params.fromCancellation && paymentsSnap.docs.find((d) => isDuplicate(d) && d.data().refundStatus === 'failed')) ||
+    paymentsSnap.docs.find((d) => !isDuplicate(d));
+
+  if (!paymentDoc) {
     throw new PaySuiteError('No confirmed paid payment found for this reservation. Cannot refund unpaid booking.', 400);
   }
 
-  const paymentDoc = paymentsSnap.docs[0];
   const payment = paymentDoc.data() as PaymentLedgerEntry;
   const originalPaymentAmount = Number(payment.amount);
 
@@ -1550,12 +1822,14 @@ export async function createRefundRequest(params: CreateRefundRequestParams): Pr
     updatedAt: now
   });
 
-  await bookingSnap.ref.update({
-    refundId,
-    refundStatus: refundRecord.status,
-    customerProtectionRefundMzn: refundAmount,
-    updatedAt: AdminFieldValue.serverTimestamp()
-  });
+  if (!isDuplicate(paymentDoc)) {
+    await bookingSnap.ref.update({
+      refundId,
+      refundStatus: refundRecord.status,
+      customerProtectionRefundMzn: refundAmount,
+      updatedAt: AdminFieldValue.serverTimestamp()
+    });
+  }
 
   return {
     success: refundRecord.status !== 'failed',
@@ -1622,12 +1896,15 @@ export async function syncPaySuiteRefundStatus(refundId: string): Promise<Refund
         });
 
         const targetCollection = refund.bookingCategory === 'stay' ? 'bookings' : 'activity_bookings';
-        await adminDb.collection(targetCollection).doc(refund.bookingId).update({
-          paymentStatus: 'refunded',
-          refundStatus: 'completed',
-          customerProtectionRefundMzn: refund.amount,
-          updatedAt: AdminFieldValue.serverTimestamp()
-        });
+        const paymentSnap = await pRef.get();
+        if (paymentSnap.data()?.unappliedReason !== 'duplicate_payment') {
+          await adminDb.collection(targetCollection).doc(refund.bookingId).update({
+            paymentStatus: 'refunded',
+            refundStatus: 'completed',
+            customerProtectionRefundMzn: refund.amount,
+            updatedAt: AdminFieldValue.serverTimestamp()
+          });
+        }
       } else if (providerRefund.status === 'failed') {
         updates.failureReason = providerRefund.reason || 'Provider reported refund failure';
       }

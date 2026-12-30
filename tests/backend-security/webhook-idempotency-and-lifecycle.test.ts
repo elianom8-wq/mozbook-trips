@@ -226,11 +226,6 @@ describe('PaySuite Webhook HMAC Verification, Idempotency & Lifecycle', () => {
       const isRefundSuccess = event === 'refund.success' || event === 'refund.completed';
       const isRefundFailed = event === 'refund.failed';
 
-      // Cancelled booking check
-      if (booking.status === 'cancelled' && isPaymentSuccess) {
-        return { statusCode: 400, error: 'Cannot apply payment to a cancelled reservation.' };
-      }
-
       // Amount checks
       const webhookAmount = payloadData.amount !== undefined ? Number(payloadData.amount) : payment.amount;
       if (isPaymentSuccess) {
@@ -567,37 +562,6 @@ describe('PaySuite Webhook HMAC Verification, Idempotency & Lifecycle', () => {
       expect(result.statusCode).toBe(200);
       expect(result.status).toBe('payout_completed');
       expect(payout.status).toBe('completed');
-    });
-
-    it('rejects late payment settlement if reservation was already cancelled', () => {
-      const payment: MockPayment = {
-        id: 'pay_3',
-        status: 'pending',
-        amount: 6000,
-        currency: 'MZN',
-        bookingId: 'bk_3',
-        bookingRef: 'MB-EXP-100003',
-        paysuitePaymentId: '01H8X9V8X9Y8Z9A8B8C8D8E8F0'
-      };
-      const booking: MockBookingRecord = {
-        id: 'bk_3',
-        status: 'cancelled',
-        paymentStatus: 'unpaid',
-        fulfillmentStatus: 'unfulfilled',
-        amount: 6000,
-        currency: 'MZN'
-      };
-
-      const result = processAuthoritativeWebhook({
-        event: 'payment.success',
-        payloadData: { id: '01H8X9V8X9Y8Z9A8B8C8D8E8F0', amount: 6000 },
-        payment,
-        booking
-      });
-
-      expect(result.statusCode).toBe(400);
-      expect(result.error).toContain('cancelled reservation');
-      expect(booking.status).toBe('cancelled');
     });
 
     it('rejects webhook with 422 if amount does not match authoritative booking amount', () => {
