@@ -562,7 +562,7 @@ describe('Phase 1 Payment Readiness: End-to-End PaySuite Workflow & Failure Matr
     expect(db.stores.bookings.bk_val_1.status).toBe('pending');
   });
 
-  it('6. Cancelled booking rejects both createPaymentIntent (400) and success webhook confirmation (400)', async () => {
+  it('6. Cancelled booking rejects createPaymentIntent (400) and refunds a payment that still arrives', async () => {
     const today = getTodayInMaputoIso();
     const db = createInMemoryAdminDb({
       bookings: {
@@ -604,6 +604,7 @@ describe('Phase 1 Payment Readiness: End-to-End PaySuite Workflow & Failure Matr
       })
     ).rejects.toMatchObject({ statusCode: 400 });
 
+    mocks.requestPaySuiteRefund.mockResolvedValueOnce({ id: 'ps_refund_cancel_1', status: 'pending' });
     const payload = {
       event: 'payment.success',
       data: { id: 'ps_cancel_1', amount: 4000, currency: 'MZN', status: 'paid' },
@@ -613,8 +614,9 @@ describe('Phase 1 Payment Readiness: End-to-End PaySuite Workflow & Failure Matr
       JSON.stringify(payload),
       signWebhook(payload, secret)
     );
-    expect(whRes.success).toBe(false);
-    expect(whRes.statusCode).toBe(400);
+    expect(whRes).toMatchObject({ statusCode: 200, status: 'unapplied_refund_requested' });
+    expect(mocks.requestPaySuiteRefund).toHaveBeenCalledTimes(1);
+    expect(db.stores.bookings.bk_cancel_1.status).toBe('cancelled');
   });
 
   it('7. Failed payment releases slot hold cleanly, clears paymentInFlightUntil, allows safe retry when available, and blocks retry (409) if sold out', async () => {

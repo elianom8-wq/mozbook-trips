@@ -35,6 +35,9 @@ export type PaySuitePayoutStatus = 'pending' | 'completed' | 'failed' | 'cancell
  */
 export type PaySuiteRefundStatus = 'pending' | 'processing' | 'completed' | 'failed' | 'cancelled';
 
+/** Why a received payment could not be applied to its booking */
+export type UnappliedPaymentReason = 'no_longer_available' | 'booking_cancelled' | 'start_date_passed' | 'duplicate_payment';
+
 // ============================================================================
 // 2. MozBook Core Booking, Payment & Fulfillment Status Separation
 // Rule: PAID ≠ SERVICE DELIVERED
@@ -130,6 +133,9 @@ export interface PaymentLedgerEntry {
   refundAmount?: number;
   refundStatus?: PaySuiteRefundStatus;
   refundReason?: string;
+
+  /** Set when the money arrived but could not be applied to the booking, so it is refunded in full */
+  unappliedReason?: UnappliedPaymentReason;
 
   /** Stage 4A Dispute Isolation & Gateway Fee Accounting */
   isDisputed?: boolean;
@@ -312,7 +318,7 @@ export interface RefundRecord {
 
   /** Stated reason for the refund */
   reason: string;
-  incidentType?: 'operator_inventory_failure' | 'customer_request' | 'weather' | 'admin_intervention' | 'duplicate_payment';
+  incidentType?: 'operator_inventory_failure' | 'customer_request' | 'weather' | 'admin_intervention' | 'duplicate_payment' | 'late_payment';
 
   /** Stage 4A Policy Snapshot Linkage & Gateway Fee Breakdown */
   policyTier?: string;

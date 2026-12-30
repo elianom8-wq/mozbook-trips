@@ -474,10 +474,9 @@ describe('Phase 1C — Global Booking Date Rule, Payment Safety & Pricing Parity
       ).rejects.toMatchObject({ statusCode: 400 });
     });
 
-    it('webhook rejects confirmation for past dates or expired holds while preserving in-flight grace & idempotency', async () => {
+    it('webhook preserves in-flight grace & idempotency', async () => {
       const today = getTodayInMaputoIso();
       const yesterday = addDaysToIsoDate(today, -1);
-      const tomorrow = addDaysToIsoDate(today, 1);
 
       process.env.PAYSUITE_WEBHOOK_SECRET = 'test_phase1c_secret';
       const sign = (body: any) =>
@@ -507,73 +506,9 @@ describe('Phase 1C — Global Booking Date Rule, Payment Safety & Pricing Parity
         runTransaction: async () => {},
       });
 
-      // A. Past booking date rejected with 400
-      activeAdminDbMock = makeAdminDb(
-        {
-          bookingId: 'bk_wh_past',
-          bookingCategory: 'stay',
-          bookingRef: 'MB-WH-PAST',
-          amount: 5000,
-          currency: 'MZN',
-          status: 'pending',
-        },
-        {
-          startDate: yesterday,
-          endDate: today,
-          totalAmount: 5000,
-          currency: 'MZN',
-          status: 'pending',
-          paymentStatus: 'unpaid',
-        }
-      );
-      vi.spyOn(paymentService, 'getPrivilegedFirestore').mockReturnValue(activeAdminDbMock as any);
-      const payloadPast = {
-        event: 'payment.success',
-        data: { id: 'ps_past_1', amount: 5000, status: 'paid' },
-      };
-      const resPast = await paymentService.processPaySuiteWebhook(
-        payloadPast as any,
-        JSON.stringify(payloadPast),
-        sign(payloadPast)
-      );
-      expect(resPast.success).toBe(false);
-      expect(resPast.statusCode).toBe(400);
+      // Past dates and expired holds are refunded instead of rejected: see late-payments.test.ts
 
-      // B. Expired unpaid hold without paymentInFlight rejected with 409
-      const expiredIso = new Date(Date.now() - 120_000).toISOString();
-      activeAdminDbMock = makeAdminDb(
-        {
-          bookingId: 'bk_wh_exp',
-          bookingCategory: 'stay',
-          bookingRef: 'MB-WH-EXP',
-          amount: 5000,
-          currency: 'MZN',
-          status: 'pending',
-        },
-        {
-          startDate: tomorrow,
-          endDate: addDaysToIsoDate(tomorrow, 2),
-          totalAmount: 5000,
-          currency: 'MZN',
-          holdExpiresAt: expiredIso,
-          status: 'pending',
-          paymentStatus: 'unpaid',
-        }
-      );
-      vi.spyOn(paymentService, 'getPrivilegedFirestore').mockReturnValue(activeAdminDbMock as any);
-      const payloadExp = {
-        event: 'payment.success',
-        data: { id: 'ps_exp_1', amount: 5000, status: 'paid' },
-      };
-      const resExp = await paymentService.processPaySuiteWebhook(
-        payloadExp as any,
-        JSON.stringify(payloadExp),
-        sign(payloadExp)
-      );
-      expect(resExp.success).toBe(false);
-      expect(resExp.statusCode).toBe(409);
-
-      // C. Already settled payment keeps idempotency 200 even after date passes
+      // A. Already settled payment keeps idempotency 200 even after date passes
       activeAdminDbMock = makeAdminDb(
         {
           bookingId: 'bk_wh_paid',
@@ -606,7 +541,8 @@ describe('Phase 1C — Global Booking Date Rule, Payment Safety & Pricing Parity
       expect(resIdem.statusCode).toBe(200);
       expect(resIdem.status).toBe('already_settled');
 
-      // D. Active paymentInFlight grace preserves payment hold
+      // B. Active paymentInFlight grace preserves payment hold
+      const expiredIso = new Date(Date.now() - 120_000).toISOString();
       const inFlightUntil = new Date(Date.now() + 300_000).toISOString();
       const { inspectBookingHoldState } = await import('../../src/server/inventoryService');
       const graceState = await inspectBookingHoldState(

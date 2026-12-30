@@ -2590,7 +2590,10 @@ export async function reacquireInventoryHoldForRetry(
 
         const listingRef = adminDb.collection('listings').doc(b.listingId);
         const listingSnap = await transaction.get(listingRef);
-        const listingData = listingSnap.exists ? listingSnap.data()! : {};
+        if (!listingSnap.exists || (listingSnap.data()!.status && listingSnap.data()!.status !== 'published')) {
+          throw new InventoryError(409, 'This property is no longer available for booking.');
+        }
+        const listingData = listingSnap.data()!;
         const blockedDates: string[] = Array.isArray(listingData.blockedDates) ? listingData.blockedDates : [];
         const mozbookUnits = resolveMozbookStayUnits(listingData);
         const accommodationId: string | null = b.accommodationId || null;
@@ -2683,7 +2686,10 @@ export async function reacquireInventoryHoldForRetry(
       } else {
         const actRef = adminDb.collection('activities_trips').doc(b.activityId);
         const actSnap = await transaction.get(actRef);
-        const actData = actSnap.exists ? actSnap.data()! : {};
+        if (!actSnap.exists || (actSnap.data()!.status && actSnap.data()!.status !== 'published')) {
+          throw new InventoryError(409, 'This experience is no longer available for booking.');
+        }
+        const actData = actSnap.data()!;
         const blockedDates: string[] = Array.isArray(actData.blockedDates) ? actData.blockedDates : [];
         if (blockedDates.includes(b.date)) {
           throw new InventoryError(409, `Date ${b.date} is no longer available for this experience.`);
