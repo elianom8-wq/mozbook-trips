@@ -24,8 +24,11 @@ import {
   GroupBookingParticipant,
   GroupCostAllocation,
   GroupParticipantType,
-  ShareSettlementStatus
+  ShareSettlementStatus,
+  GroupSplitMode,
+  TripPlanItemInput
 } from '../types/travelGroup';
+import { getDefaultSplitMode, isPlannedLink, validateCustomShares } from '../utils/tripPlan';
 import { addDaysToIsoDate, getTodayInMaputoIso, isStrictlyIsoDate } from '../utils/minimumStay';
 
 // Local storage fallback keys for offline persistence and resilient state
@@ -101,6 +104,53 @@ function invalidateTravelGroupMemoryCache(groupId?: string): void {
   inFlightUserGroups.clear();
 }
 
+/** Firestore rejects writes that contain undefined values, so drop them first. */
+function withoutUndefined<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+function cacheGroupBookingLink(link: GroupBookingLink): void {
+  // Planned items live in Firestore only: a cached copy would bring back items a friend removed.
+  if (isPlannedLink(link)) return;
+  const stored = getStoredCache<GroupBookingLink>(STORAGE_GROUP_BOOKINGS_KEY, []);
+  const idx = stored.findIndex(b => b.id === link.id);
+  if (idx >= 0) stored[idx] = link;
+  else stored.unshift(link);
+  saveStoredCache(STORAGE_GROUP_BOOKINGS_KEY, stored);
+}
+
+/** Shared copy first, so members never overwrite each other from a stale local copy. */
+async function loadGroupBookingLink(groupId: string, bookingId: string): Promise<GroupBookingLink | null> {
+  const linkId = `${groupId}_${bookingId}`;
+  try {
+    const snap = await getDoc(doc(db, 'travel_group_bookings', linkId));
+    if (snap.exists()) return snap.data() as GroupBookingLink;
+  } catch (err) {
+    console.warn('Firestore fetch failed for group booking link:', err);
+  }
+  return getStoredCache<GroupBookingLink>(STORAGE_GROUP_BOOKINGS_KEY, [])
+    .find(b => b.id === linkId || (b.groupId === groupId && b.bookingId === bookingId)) || null;
+}
+
+async function saveGroupBookingParticipants(link: GroupBookingLink): Promise<void> {
+  cacheGroupBookingLink(link);
+  try {
+    await updateDoc(doc(db, 'travel_group_bookings', link.id), withoutUndefined({
+      participants: link.participants,
+      costAllocation: link.costAllocation,
+      updatedAt: link.updatedAt
+    }));
+  } catch (err) {
+    if (isPlannedLink(link)) throw err;
+    // Bookings linked before undefined values were stripped exist only in the booker's browser: share them now
+    try {
+      await setDoc(doc(db, 'travel_group_bookings', link.id), withoutUndefined(link));
+    } catch (createErr) {
+      console.warn('Firestore save failed for group booking participants:', createErr);
+    }
+  }
+}
+
 export const travelGroupService = {
   // 1. Create a Travel Group
   async createTravelGroup(
@@ -165,8 +215,8 @@ export const travelGroupService = {
 
     // Persist to Firestore
     try {
-      await setDoc(doc(db, 'travel_groups', groupId), group);
-      await setDoc(doc(db, 'group_members', memberId), ownerMember);
+      await setDoc(doc(db, 'travel_groups', groupId), withoutUndefined(group));
+      await setDoc(doc(db, 'group_members', memberId), withoutUndefined(ownerMember));
     } catch (err) {
       console.warn('Firestore sync failed for createTravelGroup, using local cache:', err);
     }
@@ -1079,16 +1129,27 @@ export const travelGroupService = {
     payerUserId: string,
     payerName: string,
     participants: GroupBookingParticipant[],
-    currency = 'MZN'
+    currency = 'MZN',
+    requestedMode: GroupSplitMode = 'equal'
   ): GroupCostAllocation {
     const includedList = participants.filter(p => p.status === 'included');
     const includedCount = Math.max(1, includedList.length);
     const fairShare = Math.round(totalAmount / includedCount);
 
-    // Apply fair-share amount to all included participants
+    // A custom split only stands while it still adds up to the total
+    const customStillValid =
+      requestedMode === 'custom' &&
+      validateCustomShares(includedList.map(p => p.customShareMzn ?? -1), totalAmount) === null;
+    const splitMode: GroupSplitMode =
+      requestedMode === 'custom' && !customStillValid ? 'equal' : requestedMode;
+
     participants.forEach(p => {
+      if (splitMode !== 'custom') delete p.customShareMzn;
       if (p.status === 'included') {
-        p.allocatedShareMzn = fairShare;
+        p.allocatedShareMzn =
+          splitMode === 'custom' ? p.customShareMzn
+          : splitMode === 'individual' ? (p.userId === payerUserId ? totalAmount : 0)
+          : fairShare;
         if (!p.shareSettlementStatus) {
           p.shareSettlementStatus = p.userId === payerUserId ? 'settled' : 'pending';
         }
@@ -1106,9 +1167,13 @@ export const travelGroupService = {
       payerUserId,
       payerName,
       includedCount,
-      fairSharePerPersonMzn: fairShare,
+      fairSharePerPersonMzn: splitMode === 'individual' ? totalAmount : fairShare,
       settledSharesCount,
-      pendingSharesCount
+      pendingSharesCount,
+      splitMode,
+      ...(requestedMode === 'custom' && !customStillValid
+        ? { notes: 'The custom split was reset to equal because the price or the people included changed.' }
+        : {})
     };
   },
 
@@ -1132,6 +1197,10 @@ export const travelGroupService = {
       paymentStatus?: string;
       fulfillmentStatus?: string;
       notes?: string;
+      pricingType?: string;
+      itemId?: string;
+      /** Trip plan item this booking replaces; its split carries over */
+      planItemId?: string | null;
     },
     user: { uid: string; displayName?: string | null; email?: string | null }
   ): Promise<GroupBookingLink> {
@@ -1141,17 +1210,18 @@ export const travelGroupService = {
       throw new Error('Only active members of this travel group can link bookings.');
     }
 
-    // Default all active group members as included participants initially
-    const activeMembers = (await this.getGroupMembers(groupId)).filter(m => m.status === 'active');
-    const participants: GroupBookingParticipant[] = activeMembers.map(m => ({
-      userId: m.userId,
-      displayName: m.displayName,
-      email: m.email,
-      status: 'included',
-      isExternalGuest: false,
-      guestType: 'member',
-      shareSettlementStatus: m.userId === user.uid ? 'settled' : 'pending'
-    }));
+    const planned = bookingData.planItemId
+      ? await loadGroupBookingLink(groupId, bookingData.planItemId)
+      : null;
+    const splitMode =
+      planned?.costAllocation?.splitMode ||
+      getDefaultSplitMode(bookingData.bookingCategory, bookingData.pricingType);
+
+    const participants: GroupBookingParticipant[] = (
+      planned && splitMode !== 'individual'
+        ? planned.participants.map(p => ({ ...p }))
+        : await this.buildDefaultParticipants(groupId, user, splitMode)
+    ).map(p => ({ ...p, shareSettlementStatus: p.userId === user.uid ? 'settled' : 'pending' }));
 
     const now = new Date().toISOString();
     const linkId = `${groupId}_${bookingData.bookingId}`;
@@ -1162,7 +1232,8 @@ export const travelGroupService = {
       user.uid,
       user.displayName || 'Booking Organizer',
       participants,
-      bookingData.currency || 'MZN'
+      bookingData.currency || 'MZN',
+      splitMode
     );
 
     const link: GroupBookingLink = {
@@ -1189,26 +1260,169 @@ export const travelGroupService = {
       updatedAt: now,
       participants,
       costAllocation,
-      notes: bookingData.notes
+      notes: bookingData.notes,
+      pricingType: bookingData.pricingType,
+      itemId: bookingData.itemId
     };
 
-    // Save in Local Storage Cache
-    const stored = getStoredCache<GroupBookingLink>(STORAGE_GROUP_BOOKINGS_KEY, []);
-    const existingIdx = stored.findIndex(b => b.id === linkId);
-    if (existingIdx >= 0) {
-      stored[existingIdx] = link;
-    } else {
-      stored.unshift(link);
-    }
-    saveStoredCache(STORAGE_GROUP_BOOKINGS_KEY, stored);
+    cacheGroupBookingLink(link);
 
     // Save in Firestore `travel_group_bookings` collection
     try {
-      await setDoc(doc(db, 'travel_group_bookings', linkId), link);
+      await setDoc(doc(db, 'travel_group_bookings', linkId), withoutUndefined(link));
+      if (planned && isPlannedLink(planned)) {
+        await deleteDoc(doc(db, 'travel_group_bookings', planned.id));
+      }
     } catch (err) {
       console.warn('Firestore setDoc failed for travel_group_bookings, stored locally:', err);
     }
 
+    return link;
+  },
+
+  // Everyone active shares by default; individual items only include the person booking
+  async buildDefaultParticipants(
+    groupId: string,
+    user: { uid: string; displayName?: string | null; email?: string | null },
+    splitMode: GroupSplitMode
+  ): Promise<GroupBookingParticipant[]> {
+    const activeMembers = (await this.getGroupMembers(groupId)).filter(m => m.status === 'active');
+    const included = splitMode === 'individual'
+      ? activeMembers.filter(m => m.userId === user.uid)
+      : activeMembers;
+    const participants: GroupBookingParticipant[] = included.map(m => ({
+      userId: m.userId,
+      displayName: m.displayName,
+      email: m.email,
+      status: 'included',
+      isExternalGuest: false,
+      guestType: 'member'
+    }));
+    if (!participants.some(p => p.userId === user.uid)) {
+      participants.unshift({
+        userId: user.uid,
+        displayName: user.displayName || user.email?.split('@')[0] || 'Group Member',
+        email: user.email || '',
+        status: 'included',
+        isExternalGuest: false,
+        guestType: 'member'
+      });
+    }
+    return participants;
+  },
+
+  // 13B. Add an item to the shared trip plan, or update one. Does not reserve anything.
+  async savePlanItem(
+    groupId: string,
+    item: TripPlanItemInput,
+    user: { uid: string; displayName?: string | null; email?: string | null },
+    planItemId?: string | null
+  ): Promise<GroupBookingLink> {
+    if (!(await this.isUserGroupMember(groupId, user.uid, user.email))) {
+      throw new Error('Only active members of this trip can add to its plan.');
+    }
+    if (!isStrictlyIsoDate(item.dateOrStartDate) || (item.endDate && !isStrictlyIsoDate(item.endDate))) {
+      throw new Error('Please choose valid dates first.');
+    }
+
+    const existing = planItemId ? await loadGroupBookingLink(groupId, planItemId) : null;
+    if (existing && !isPlannedLink(existing)) throw new Error('This item has already been booked.');
+    if (existing) await this.assertCanManageLink(existing, user.uid);
+
+    const now = new Date().toISOString();
+    const bookingId = existing?.bookingId || `plan_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
+    const splitMode =
+      existing?.costAllocation?.splitMode || getDefaultSplitMode(item.bookingCategory, item.pricingType);
+    const participants = existing
+      ? existing.participants.map(p => ({ ...p }))
+      : await this.buildDefaultParticipants(groupId, user, splitMode);
+    const createdByUserId = existing?.createdByUserId || user.uid;
+    const createdByName =
+      existing?.createdByName || user.displayName || user.email?.split('@')[0] || 'Group Member';
+
+    const link: GroupBookingLink = {
+      ...item,
+      id: `${groupId}_${bookingId}`,
+      groupId,
+      bookingId,
+      bookingRef: '',
+      currency: 'MZN',
+      status: 'planned',
+      paymentStatus: 'unpaid',
+      fulfillmentStatus: 'unfulfilled',
+      createdByUserId,
+      createdByName,
+      createdAt: existing?.createdAt || now,
+      updatedAt: now,
+      participants,
+      costAllocation: this.computeCostAllocation(
+        item.totalAmount, createdByUserId, createdByName, participants, 'MZN', splitMode
+      )
+    };
+    // Failures surface to the traveller: a plan friends cannot see is not a shared plan
+    await setDoc(doc(db, 'travel_group_bookings', link.id), withoutUndefined(link));
+    return link;
+  },
+
+  async removePlanItem(groupId: string, planItemId: string, requesterUserId: string): Promise<void> {
+    const link = await loadGroupBookingLink(groupId, planItemId);
+    if (!link) return;
+    if (!isPlannedLink(link)) throw new Error('This item has already been booked.');
+    await this.assertCanManageLink(link, requesterUserId);
+    await deleteDoc(doc(db, 'travel_group_bookings', link.id));
+  },
+
+  async assertCanManageLink(link: GroupBookingLink, requesterUserId: string): Promise<void> {
+    if (link.createdByUserId === requesterUserId) return;
+    const group = await this.getTravelGroup(link.groupId);
+    if (group?.ownerId !== requesterUserId) {
+      throw new Error('Only the trip owner or the person who added this can change it.');
+    }
+  },
+
+  // 13C. Choose who shares a cost and how. Works for planned and booked items.
+  async updateCostSplit(
+    groupId: string,
+    bookingId: string,
+    split: {
+      mode: 'equal' | 'custom';
+      people: { userId: string; displayName: string; email?: string; included: boolean; amount?: number }[];
+    },
+    requesterUserId: string
+  ): Promise<GroupBookingLink> {
+    const link = await loadGroupBookingLink(groupId, bookingId);
+    if (!link) throw new Error('This item is no longer in the trip.');
+    if (link.costAllocation?.splitMode === 'individual') {
+      throw new Error('This is an individual booking, so there is nothing to split.');
+    }
+    await this.assertCanManageLink(link, requesterUserId);
+
+    const included = split.people.filter(p => p.included);
+    if (included.length === 0) throw new Error('Include at least one person in the split.');
+    if (split.mode === 'custom') {
+      const problem = validateCustomShares(included.map(p => p.amount ?? -1), link.totalAmount);
+      if (problem) throw new Error(problem);
+    }
+
+    link.participants = split.people.map(p => {
+      const previous = (link.participants || []).find(x => x.userId === p.userId);
+      const next: GroupBookingParticipant = {
+        ...(previous || { isExternalGuest: false, guestType: 'member' as const }),
+        userId: p.userId,
+        displayName: p.displayName,
+        email: p.email || previous?.email || '',
+        status: p.included ? 'included' : 'opted_out'
+      };
+      if (split.mode === 'custom' && p.included) next.customShareMzn = p.amount;
+      else delete next.customShareMzn;
+      return next;
+    });
+    link.costAllocation = this.computeCostAllocation(
+      link.totalAmount, link.createdByUserId, link.createdByName || 'Organizer',
+      link.participants, link.currency, split.mode
+    );
+    link.updatedAt = new Date().toISOString();
+    await saveGroupBookingParticipants(link);
     return link;
   },
 
@@ -1236,21 +1450,42 @@ export const travelGroupService = {
 
     // Merge Cache
     const cached = getStoredCache<GroupBookingLink>(STORAGE_GROUP_BOOKINGS_KEY, []);
-    cached.filter(b => b.groupId === groupId).forEach(cb => {
+    cached.filter(b => b.groupId === groupId && !isPlannedLink(b)).forEach(cb => {
       if (!links.some(l => l.id === cb.id)) {
         links.push(cb);
       }
     });
 
+    // Status copied at booking time goes stale once a payment lands, so the booker's own view refreshes it for everyone
+    const refreshStatus = (link: GroupBookingLink, data: any) => {
+      const next = {
+        status: data.status || link.status,
+        paymentStatus: data.paymentStatus || link.paymentStatus,
+        fulfillmentStatus: data.fulfillmentStatus || link.fulfillmentStatus
+      };
+      if (
+        next.status === link.status &&
+        next.paymentStatus === link.paymentStatus &&
+        next.fulfillmentStatus === link.fulfillmentStatus
+      ) return;
+      Object.assign(link, next);
+      updateDoc(doc(db, 'travel_group_bookings', link.id), next)
+        .catch(err => console.warn('Could not share refreshed booking status:', err));
+    };
+    // Security rules only let travellers query their own bookings
+    const ownBookings = requesterUserId ? [where('userId', '==', requesterUserId)] : [];
+
     // Also look up any bookings directly in `bookings` and `activity_bookings` where travelGroupId == groupId
     try {
-      const stayQ = query(collection(db, 'bookings'), where('travelGroupId', '==', groupId));
+      const stayQ = query(collection(db, 'bookings'), where('travelGroupId', '==', groupId), ...ownBookings);
       const staySnap = await getDocs(stayQ);
       staySnap.forEach(d => {
         const data = d.data();
         const bId = d.id;
-        const exists = links.some(l => l.bookingId === bId);
-        if (!exists) {
+        const existing = links.find(l => l.bookingId === bId);
+        if (existing) {
+          refreshStatus(existing, data);
+        } else {
           links.push({
             id: `${groupId}_${bId}`,
             groupId,
@@ -1280,13 +1515,15 @@ export const travelGroupService = {
     }
 
     try {
-      const actQ = query(collection(db, 'activity_bookings'), where('travelGroupId', '==', groupId));
+      const actQ = query(collection(db, 'activity_bookings'), where('travelGroupId', '==', groupId), ...ownBookings);
       const actSnap = await getDocs(actQ);
       actSnap.forEach(d => {
         const data = d.data();
         const bId = d.id;
-        const exists = links.some(l => l.bookingId === bId);
-        if (!exists) {
+        const existing = links.find(l => l.bookingId === bId);
+        if (existing) {
+          refreshStatus(existing, data);
+        } else {
           links.push({
             id: `${groupId}_${bId}`,
             groupId,
@@ -1325,21 +1562,7 @@ export const travelGroupService = {
     newStatus: 'included' | 'opted_out',
     requesterUserId: string
   ): Promise<GroupBookingLink> {
-    const linkId = `${groupId}_${bookingId}`;
-    const stored = getStoredCache<GroupBookingLink>(STORAGE_GROUP_BOOKINGS_KEY, []);
-    let link = stored.find(b => b.id === linkId || (b.groupId === groupId && b.bookingId === bookingId));
-
-    if (!link) {
-      // Try to load from Firestore
-      try {
-        const snap = await getDoc(doc(db, 'travel_group_bookings', linkId));
-        if (snap.exists()) {
-          link = snap.data() as GroupBookingLink;
-        }
-      } catch (err) {
-        console.warn('Firestore fetch failed:', err);
-      }
-    }
+    const link = await loadGroupBookingLink(groupId, bookingId);
 
     if (!link) {
       throw new Error('Group booking link not found');
@@ -1377,29 +1600,12 @@ export const travelGroupService = {
       link.createdByUserId,
       link.createdByName || 'Organizer',
       updatedParticipants,
-      link.currency
+      link.currency,
+      link.costAllocation?.splitMode
     );
     link.updatedAt = now;
 
-    // Update Cache
-    const idx = stored.findIndex(b => b.id === link!.id);
-    if (idx >= 0) {
-      stored[idx] = link;
-    } else {
-      stored.push(link);
-    }
-    saveStoredCache(STORAGE_GROUP_BOOKINGS_KEY, stored);
-
-    // Update Firestore
-    try {
-      await updateDoc(doc(db, 'travel_group_bookings', link.id), {
-        participants: updatedParticipants,
-        costAllocation: link.costAllocation,
-        updatedAt: now
-      });
-    } catch (err) {
-      console.warn('Firestore update failed for updateParticipantStatus:', err);
-    }
+    await saveGroupBookingParticipants(link);
 
     return link;
   },
@@ -1417,20 +1623,7 @@ export const travelGroupService = {
     },
     requesterUserId: string
   ): Promise<GroupBookingLink> {
-    const linkId = `${groupId}_${bookingId}`;
-    const stored = getStoredCache<GroupBookingLink>(STORAGE_GROUP_BOOKINGS_KEY, []);
-    let link = stored.find(b => b.id === linkId || (b.groupId === groupId && b.bookingId === bookingId));
-
-    if (!link) {
-      try {
-        const snap = await getDoc(doc(db, 'travel_group_bookings', linkId));
-        if (snap.exists()) {
-          link = snap.data() as GroupBookingLink;
-        }
-      } catch (err) {
-        console.warn('Firestore fetch failed:', err);
-      }
-    }
+    const link = await loadGroupBookingLink(groupId, bookingId);
 
     if (!link) throw new Error('Booking link not found');
 
@@ -1465,26 +1658,12 @@ export const travelGroupService = {
       link.createdByUserId,
       link.createdByName || 'Organizer',
       updatedParticipants,
-      link.currency
+      link.currency,
+      link.costAllocation?.splitMode
     );
     link.updatedAt = now;
 
-    // Cache update
-    const idx = stored.findIndex(b => b.id === link!.id);
-    if (idx >= 0) stored[idx] = link;
-    else stored.push(link);
-    saveStoredCache(STORAGE_GROUP_BOOKINGS_KEY, stored);
-
-    // Firestore update
-    try {
-      await updateDoc(doc(db, 'travel_group_bookings', link.id), {
-        participants: updatedParticipants,
-        costAllocation: link.costAllocation,
-        updatedAt: now
-      });
-    } catch (err) {
-      console.warn('Firestore update failed for addExternalGuestToBooking:', err);
-    }
+    await saveGroupBookingParticipants(link);
 
     return link;
   },
@@ -1496,9 +1675,7 @@ export const travelGroupService = {
     guestUserId: string,
     requesterUserId: string
   ): Promise<GroupBookingLink> {
-    const linkId = `${groupId}_${bookingId}`;
-    const stored = getStoredCache<GroupBookingLink>(STORAGE_GROUP_BOOKINGS_KEY, []);
-    let link = stored.find(b => b.id === linkId || (b.groupId === groupId && b.bookingId === bookingId));
+    const link = await loadGroupBookingLink(groupId, bookingId);
 
     if (!link) throw new Error('Booking link not found');
 
@@ -1511,23 +1688,12 @@ export const travelGroupService = {
       link.createdByUserId,
       link.createdByName || 'Organizer',
       updatedParticipants,
-      link.currency
+      link.currency,
+      link.costAllocation?.splitMode
     );
     link.updatedAt = now;
 
-    const idx = stored.findIndex(b => b.id === link!.id);
-    if (idx >= 0) stored[idx] = link;
-    saveStoredCache(STORAGE_GROUP_BOOKINGS_KEY, stored);
-
-    try {
-      await updateDoc(doc(db, 'travel_group_bookings', link.id), {
-        participants: updatedParticipants,
-        costAllocation: link.costAllocation,
-        updatedAt: now
-      });
-    } catch (err) {
-      console.warn('Firestore update failed for removeExternalGuestFromBooking:', err);
-    }
+    await saveGroupBookingParticipants(link);
 
     return link;
   },
@@ -1540,9 +1706,7 @@ export const travelGroupService = {
     settlementStatus: ShareSettlementStatus,
     requesterUserId: string
   ): Promise<GroupBookingLink> {
-    const linkId = `${groupId}_${bookingId}`;
-    const stored = getStoredCache<GroupBookingLink>(STORAGE_GROUP_BOOKINGS_KEY, []);
-    let link = stored.find(b => b.id === linkId || (b.groupId === groupId && b.bookingId === bookingId));
+    const link = await loadGroupBookingLink(groupId, bookingId);
 
     if (!link) throw new Error('Booking link not found');
 
@@ -1559,23 +1723,12 @@ export const travelGroupService = {
       link.createdByUserId,
       link.createdByName || 'Organizer',
       updatedParticipants,
-      link.currency
+      link.currency,
+      link.costAllocation?.splitMode
     );
     link.updatedAt = now;
 
-    const idx = stored.findIndex(b => b.id === link!.id);
-    if (idx >= 0) stored[idx] = link;
-    saveStoredCache(STORAGE_GROUP_BOOKINGS_KEY, stored);
-
-    try {
-      await updateDoc(doc(db, 'travel_group_bookings', link.id), {
-        participants: updatedParticipants,
-        costAllocation: link.costAllocation,
-        updatedAt: now
-      });
-    } catch (err) {
-      console.warn('Firestore update failed for updateParticipantSettlement:', err);
-    }
+    await saveGroupBookingParticipants(link);
 
     return link;
   },

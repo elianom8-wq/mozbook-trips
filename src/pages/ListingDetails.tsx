@@ -4,6 +4,8 @@ import { createStayBooking } from '../services/bookingService';
 import { Booking } from '../types/booking';
 import { auth } from '../firebase';
 import CheckoutSummaryModal from '../components/CheckoutSummaryModal';
+import AddToTripButton from '../components/AddToTripButton';
+import { withTravelGroup } from '../utils/tripPlan';
 import { 
   Star, 
   MessageCircle, 
@@ -151,6 +153,12 @@ export default function ListingDetails() {
     });
     setCheckInDate(carriedDates.isExplicitValid ? carriedDates.checkIn : '');
     setCheckOutDate(carriedDates.isExplicitValid ? carriedDates.checkOut : '');
+    const carriedAdults = Number(searchParams.get('adults'));
+    if (Number.isInteger(carriedAdults) && carriedAdults >= 1 && carriedAdults <= 10) {
+      setAdults(carriedAdults);
+      const carriedChildren = Number(searchParams.get('children'));
+      setChildren(Number.isInteger(carriedChildren) && carriedChildren >= 0 && carriedChildren <= 5 ? carriedChildren : 0);
+    }
     setBookingError(null);
   }, [id, searchParams]);
 
@@ -493,24 +501,24 @@ export default function ListingDetails() {
             <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse" />
             <div>
               <span className="font-bold text-emerald-900 block">
-                Booking for Private Travel Group
+                Planning a trip
               </span>
               <span className="text-emerald-700">
-                Reserving this stay will automatically attach it to your Travel Companion group workspace and shared itinerary.
+                Add this stay to your trip plan, or reserve it now. Either way it appears in your shared trip.
               </span>
             </div>
           </div>
           <Link
-            to={`/travel-companion/group/${linkedGroupId}`}
+            to={`/travel-companion/group/${linkedGroupId}?tab=itinerary`}
             className="text-emerald-800 font-bold hover:underline shrink-0"
           >
-            ← Back to Group Workspace
+            ← Back to trip plan
           </Link>
         </div>
       )}
 
       {/* Back button */}
-      <Link to="/" className="inline-flex items-center gap-1 text-sm font-semibold text-gray-600 hover:text-gray-900 mb-4 transition-colors">
+      <Link to={withTravelGroup('/', `?${searchParams}`)} className="inline-flex items-center gap-1 text-sm font-semibold text-gray-600 hover:text-gray-900 mb-4 transition-colors">
         <ChevronLeft size={18} />
         <span>Back to listings</span>
       </Link>
@@ -1273,7 +1281,9 @@ export default function ListingDetails() {
                           currency: 'MZN',
                           status: newBooking.status,
                           paymentStatus: newBooking.paymentStatus,
-                          fulfillmentStatus: newBooking.fulfillmentStatus
+                          fulfillmentStatus: newBooking.fulfillmentStatus,
+                          itemId: listing.id,
+                          planItemId: searchParams.get('planItemId')
                         },
                         {
                           uid: currentUser.uid,
@@ -1641,6 +1651,27 @@ export default function ListingDetails() {
                             <span>{user ? 'Reserve Now' : 'Sign In to Reserve'}</span>
                           )}
                         </button>
+                      )}
+
+                      {!isUnpublished && (
+                        <AddToTripButton
+                          groupId={linkedGroupId}
+                          planItemId={searchParams.get('planItemId')}
+                          item={stayValidation.valid && stayNights > 0 ? {
+                            itemId: listing.id!,
+                            bookingCategory: 'stay',
+                            title: selectedAccommodation ? `${listing.title} — ${selectedAccommodation.name}` : listing.title,
+                            city: listing.city,
+                            location: listing.location,
+                            image: mainPhoto?.url || listing.images?.[0],
+                            dateOrStartDate: checkInDate,
+                            endDate: checkOutDate,
+                            totalAmount,
+                            adults,
+                            children,
+                            accommodationId: selectedAccommodation?.id,
+                          } : null}
+                        />
                       )}
 
                       <p className="text-center text-xs text-gray-400">You won't be charged yet — Status: Unpaid</p>
