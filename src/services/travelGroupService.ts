@@ -908,7 +908,7 @@ export const travelGroupService = {
       const members = await this.getGroupMembers(groupId);
       const otherActive = members.filter(m => m.userId !== userId && m.status === 'active');
       if (otherActive.length > 0) {
-        throw new Error('As the Group Owner, you must transfer ownership to another active member before leaving.');
+        throw new Error('You created this trip, so you can only leave once everyone else has left or been removed.');
       }
     }
 
@@ -948,7 +948,7 @@ export const travelGroupService = {
       throw new Error('Only the Group Owner can remove members');
     }
     if (memberUserId === group.ownerId) {
-      throw new Error('You cannot remove the group owner. Transfer ownership first.');
+      throw new Error('The person who created the trip cannot be removed.');
     }
 
     const now = new Date().toISOString();
@@ -981,77 +981,6 @@ export const travelGroupService = {
       saveStoredCache(STORAGE_MEMBERS_KEY, members);
     }
 
-    invalidateTravelGroupMemoryCache(groupId);
-  },
-
-  // 12. Transfer Ownership (Owner only)
-  async transferOwnership(
-    groupId: string, 
-    newOwnerUserId: string, 
-    currentOwnerUserId: string
-  ): Promise<void> {
-    const group = await this.getTravelGroup(groupId);
-    if (!group) throw new Error('Group not found');
-    if (group.ownerId !== currentOwnerUserId) {
-      throw new Error('Only the current Group Owner can transfer ownership');
-    }
-
-    const members = await this.getGroupMembers(groupId);
-    const newOwnerMember = members.find(m => m.userId === newOwnerUserId && m.status === 'active');
-    if (!newOwnerMember) {
-      throw new Error('Ownership can only be transferred to an active group member');
-    }
-
-    const now = new Date().toISOString();
-
-    // 1. Update Group document
-    const updatedGroup: TravelGroup = {
-      ...group,
-      ownerId: newOwnerUserId,
-      ownerName: newOwnerMember.displayName,
-      ownerEmail: newOwnerMember.email,
-      updatedAt: now,
-    };
-
-    const groups = getStoredCache<TravelGroup>(STORAGE_GROUPS_KEY, []);
-    const gIdx = groups.findIndex(g => g.id === groupId);
-    if (gIdx >= 0) groups[gIdx] = updatedGroup;
-    saveStoredCache(STORAGE_GROUPS_KEY, groups);
-
-    // 2. Update Member roles
-    const cachedMembers = getStoredCache<GroupMember>(STORAGE_MEMBERS_KEY, []);
-    cachedMembers.forEach(m => {
-      if (m.groupId === groupId) {
-        if (m.userId === currentOwnerUserId) {
-          m.role = 'member';
-        } else if (m.userId === newOwnerUserId) {
-          m.role = 'owner';
-        }
-      }
-    });
-    saveStoredCache(STORAGE_MEMBERS_KEY, cachedMembers);
-
-    // 3. Sync to Firestore
-    try {
-      await updateDoc(doc(db, 'travel_groups', groupId), {
-        ownerId: newOwnerUserId,
-        ownerName: newOwnerMember.displayName,
-        ownerEmail: newOwnerMember.email,
-        updatedAt: now
-      });
-
-      // Update old owner member doc
-      const oldQ = query(collection(db, 'group_members'), where('groupId', '==', groupId), where('userId', '==', currentOwnerUserId));
-      const oldSnap = await getDocs(oldQ);
-      oldSnap.forEach(async d => await updateDoc(doc(db, 'group_members', d.id), { role: 'member' }));
-
-      // Update new owner member doc
-      const newQ = query(collection(db, 'group_members'), where('groupId', '==', groupId), where('userId', '==', newOwnerUserId));
-      const newSnap = await getDocs(newQ);
-      newSnap.forEach(async d => await updateDoc(doc(db, 'group_members', d.id), { role: 'owner' }));
-    } catch (err) {
-      console.warn('Firestore update failed for transferOwnership:', err);
-    }
     invalidateTravelGroupMemoryCache(groupId);
   },
 

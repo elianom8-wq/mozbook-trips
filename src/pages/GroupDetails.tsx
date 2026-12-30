@@ -15,7 +15,6 @@ import {
   Share2, 
   Clock, 
   UserX, 
-  ArrowRightLeft,
   AlertTriangle,
   Compass,
   CreditCard,
@@ -93,9 +92,6 @@ export default function GroupDetails() {
   const [savingEdit, setSavingEdit] = useState(false);
   const [editError, setEditError] = useState('');
 
-  const [showTransferModal, setShowTransferModal] = useState(false);
-  const [selectedNewOwner, setSelectedNewOwner] = useState('');
-  const [transferring, setTransferring] = useState(false);
 
   const [showLeaveModal, setShowLeaveModal] = useState(false);
   const [leaving, setLeaving] = useState(false);
@@ -394,28 +390,6 @@ export default function GroupDetails() {
     }
   };
 
-  // Handle Transfer Ownership
-  const handleTransferOwnership = async () => {
-    if (!group || !selectedNewOwner) return;
-    const targetMember = members.find(m => m.userId === selectedNewOwner);
-    if (!targetMember) return;
-
-    if (!window.confirm(`Transfer group ownership to ${targetMember.displayName}? You will become a regular member.`)) {
-      return;
-    }
-
-    setTransferring(true);
-    try {
-      await travelGroupService.transferOwnership(group.id, selectedNewOwner, currentUserId);
-      setShowTransferModal(false);
-      await loadGroupData();
-    } catch (err: any) {
-      alert(err?.message || 'Failed to transfer ownership');
-    } finally {
-      setTransferring(false);
-    }
-  };
-
   // Handle Leave Group
   const handleLeaveGroup = async () => {
     if (!group) return;
@@ -481,7 +455,7 @@ export default function GroupDetails() {
   const activeMembers = members.filter(m => m.status === 'active');
   const tripSummary = summariseTrip(tripLinks, currentUserId);
   const invitedMembers = members.filter(m => m.status === 'invited');
-  const otherActiveMembers = activeMembers.filter(m => m.userId !== currentUserId);
+  const canLeave = !isOwner || activeMembers.every(m => m.userId === currentUserId);
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 pb-28 pt-4">
@@ -522,25 +496,17 @@ export default function GroupDetails() {
               </button>
             )}
 
-            {isOwner && otherActiveMembers.length > 0 && (
+            {/* The creator stays for as long as others are in the trip */}
+            {canLeave && (
               <button
-                onClick={() => setShowTransferModal(true)}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 text-xs font-semibold shadow-2xs transition-colors cursor-pointer"
-                title="Transfer Ownership"
+                onClick={() => setShowLeaveModal(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white border border-rose-200 hover:bg-rose-50 text-rose-600 text-xs font-semibold shadow-2xs transition-colors cursor-pointer"
+                title="Leave Group"
               >
-                <ArrowRightLeft size={14} />
-                <span className="hidden md:inline">Transfer Ownership</span>
+                <LogOut size={14} />
+                <span className="hidden sm:inline">Leave Group</span>
               </button>
             )}
-
-            <button
-              onClick={() => setShowLeaveModal(true)}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white border border-rose-200 hover:bg-rose-50 text-rose-600 text-xs font-semibold shadow-2xs transition-colors cursor-pointer"
-              title="Leave Group"
-            >
-              <LogOut size={14} />
-              <span className="hidden sm:inline">Leave Group</span>
-            </button>
           </div>
         </div>
       </div>
@@ -1697,91 +1663,15 @@ export default function GroupDetails() {
         </div>
       )}
 
-      {/* TRANSFER OWNERSHIP MODAL */}
-      {showTransferModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-          <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-slate-200">
-            <h3 className="text-lg font-bold text-slate-900 mb-2">Transfer Group Ownership</h3>
-            <p className="text-xs text-slate-500 mb-4">
-              Select an active group member to become the new Group Owner. After transfer, you will become a regular member.
-            </p>
-
-            <div className="space-y-2 mb-5">
-              {otherActiveMembers.map((m) => (
-                <label
-                  key={m.userId}
-                  className={`flex items-center justify-between p-3 rounded-xl border cursor-pointer transition-all ${
-                    selectedNewOwner === m.userId 
-                      ? 'border-emerald-500 bg-emerald-50/50' 
-                      : 'border-slate-200 hover:bg-slate-50'
-                  }`}
-                >
-                  <div className="flex items-center gap-2.5">
-                    <input
-                      type="radio"
-                      name="newOwner"
-                      value={m.userId}
-                      checked={selectedNewOwner === m.userId}
-                      onChange={() => setSelectedNewOwner(m.userId)}
-                      className="text-emerald-600 focus:ring-emerald-500"
-                    />
-                    <div>
-                      <span className="font-bold text-xs text-slate-900 block">{m.displayName}</span>
-                      <span className="text-[11px] text-slate-500">{m.email}</span>
-                    </div>
-                  </div>
-                </label>
-              ))}
-            </div>
-
-            <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-100">
-              <button
-                type="button"
-                onClick={() => setShowTransferModal(false)}
-                className="px-4 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded-xl"
-              >
-                Cancel
-              </button>
-              <button
-                onClick={handleTransferOwnership}
-                disabled={!selectedNewOwner || transferring}
-                className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl disabled:opacity-50"
-              >
-                {transferring ? 'Transferring...' : 'Confirm Transfer'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
       {/* LEAVE GROUP MODAL */}
       {showLeaveModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
           <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-slate-200">
             <h3 className="text-lg font-bold text-slate-900 mb-2">Leave Travel Group</h3>
 
-            {isOwner && otherActiveMembers.length > 0 ? (
-              <div className="p-4 bg-amber-50 border border-amber-200 rounded-2xl text-amber-900 text-xs mb-4">
-                <AlertTriangle size={18} className="text-amber-600 mb-1" />
-                <p className="font-bold mb-1">Owner Action Required</p>
-                <p>
-                  As the Group Owner, you cannot leave the group until you transfer ownership to another active member.
-                </p>
-                <button
-                  onClick={() => {
-                    setShowLeaveModal(false);
-                    setShowTransferModal(true);
-                  }}
-                  className="mt-3 px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-bold"
-                >
-                  Transfer Ownership First
-                </button>
-              </div>
-            ) : (
-              <p className="text-xs text-slate-600 mb-5 leading-relaxed">
-                Are you sure you want to leave <strong>{group.name}</strong>? Your participation status will change to "Left".
-              </p>
-            )}
+            <p className="text-xs text-slate-600 mb-5 leading-relaxed">
+              Are you sure you want to leave <strong>{group.name}</strong>? Your participation status will change to "Left".
+            </p>
 
             <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-100">
               <button
@@ -1791,15 +1681,13 @@ export default function GroupDetails() {
               >
                 Cancel
               </button>
-              {(!isOwner || otherActiveMembers.length === 0) && (
-                <button
-                  onClick={handleLeaveGroup}
-                  disabled={leaving}
-                  className="px-5 py-2 bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs rounded-xl disabled:opacity-50"
-                >
-                  {leaving ? 'Leaving...' : 'Yes, Leave Group'}
-                </button>
-              )}
+              <button
+                onClick={handleLeaveGroup}
+                disabled={leaving}
+                className="px-5 py-2 bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs rounded-xl disabled:opacity-50"
+              >
+                {leaving ? 'Leaving...' : 'Yes, Leave Group'}
+              </button>
             </div>
           </div>
         </div>
