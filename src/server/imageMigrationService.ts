@@ -1,10 +1,10 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import sharp from 'sharp';
 import { isShowcaseListingId } from '../data/mockListings';
 import {
   buildStorageObjectPath,
-  calculateTargetDimensions,
   deduplicateListingMedia,
   IMAGE_VARIANT_TARGETS,
   ImageStorageMetadata,
@@ -132,6 +132,15 @@ export interface RunImageMigrationOptions {
   resumeFromCheckpoint?: boolean;
   skipDuplicateHostTitles?: boolean;
   maxDocsPerCollection?: number;
+  /** Called with the original values of every field about to change. If it throws, the record is left alone. */
+  backup?: (entry: ImageBackupEntry) => Promise<void>;
+}
+
+export interface ImageBackupEntry {
+  collection: MigratableCollection;
+  docId: string;
+  /** Original values. A field that did not exist is null. */
+  fields: Record<string, any>;
 }
 
 export function isAlreadyStorageUrl(value: unknown): boolean {
@@ -184,156 +193,31 @@ export function parseBase64DataUri(value: unknown): ParsedDataUriImage | null {
   return null;
 }
 
-/**
- * Lightweight image header parser (PNG IHDR, JPEG SOF0/SOF2, WebP VP8/VP8X)
- * used when native `sharp` binary is unavailable in constrained runtimes.
- */
-export function inspectImageDimensionsFromBuffer(buffer: Buffer): { width: number; height: number } {
-  if (buffer.length >= 24 && buffer.toString('ascii', 1, 4) === 'PNG') {
-    return {
-      width: buffer.readUInt32BE(16),
-      height: buffer.readUInt32BE(20),
-    };
-  }
-
-  if (buffer.length >= 30 && buffer.toString('ascii', 0, 4) === 'RIFF' && buffer.toString('ascii', 8, 12) === 'WEBP') {
-    const chunk = buffer.toString('ascii', 12, 16);
-    if (chunk === 'VP8X' && buffer.length >= 30) {
-      const w = 1 + (buffer[24] | (buffer[25] << 8) | (buffer[26] << 16));
-      const h = 1 + (buffer[27] | (buffer[28] << 8) | (buffer[29] << 16));
-      return { width: w, height: h };
-    }
-    if (chunk === 'VP8 ' && buffer.length >= 30) {
-      return {
-        width: buffer.readUInt16LE(26) & 0x3fff,
-        height: buffer.readUInt16LE(28) & 0x3fff,
-      };
-    }
-  }
-
-  if (buffer.length >= 4 && buffer[0] === 0xff && buffer[1] === 0xd8) {
-    let offset = 2;
-    while (offset + 8 < buffer.length) {
-      if (buffer[offset] !== 0xff) break;
-      const marker = buffer[offset + 1];
-      offset += 2;
-      if (marker === 0xd9 || marker === 0xda) break;
-      const segLen = buffer.readUInt16BE(offset);
-      if (segLen < 2 || offset + segLen > buffer.length) break;
-      if (
-        (marker >= 0xc0 && marker <= 0xc3) ||
-        (marker >= 0xc5 && marker <= 0xc7) ||
-        (marker >= 0xc9 && marker <= 0xcb) ||
-        (marker >= 0xcd && marker <= 0xcf)
-      ) {
-        if (offset + 7 <= buffer.length) {
-          return {
-            height: buffer.readUInt16BE(offset + 3),
-            width: buffer.readUInt16BE(offset + 5),
-          };
-        }
-      }
-      offset += segLen;
-    }
-  }
-
-  return { width: 1200, height: 900 };
-}
-
 export class DefaultNodeImageProcessor implements ServerImageProcessor {
-  private sharpFactory: any | null | undefined = undefined;
-
-  private async getSharp(): Promise<any | null> {
-    if (this.sharpFactory !== undefined) return this.sharpFactory;
-    try {
-      const sharpModuleName = 'sharp';
-      const mod = await import(/* @vite-ignore */ sharpModuleName);
-      this.sharpFactory = mod?.default || mod;
-    } catch {
-      this.sharpFactory = null;
-    }
-    return this.sharpFactory;
-  }
-
-  async processVariants(
-    parsed: ParsedDataUriImage,
-    requestedVariants: ImageVariantSize[]
-  ): Promise<{
-    naturalWidth: number;
-    naturalHeight: number;
-    variants: Partial<Record<ImageVariantSize, EncodedVariantPayload>>;
-  }> {
-    const sharp = await this.getSharp();
-    if (sharp) {
-      const rotated = sharp(parsed.buffer).rotate();
-      const meta = await rotated.metadata();
-      const naturalWidth = meta.width || 1200;
-      const naturalHeight = meta.height || 900;
-      const hasAlpha = Boolean(meta.hasAlpha && parsed.mimeType === 'image/png');
-      const variants: Partial<Record<ImageVariantSize, EncodedVariantPayload>> = {};
-
-      for (const variant of requestedVariants) {
-        const spec = IMAGE_VARIANT_TARGETS[variant];
-        const target = calculateTargetDimensions(naturalWidth, naturalHeight, spec.maxWidth, spec.maxHeight);
-        let pipeline = sharp(parsed.buffer).rotate().resize(target.width, target.height, {
-          fit: 'inside',
-          withoutEnlargement: true,
-        });
-
-        let contentType: 'image/webp' | 'image/png' | 'image/jpeg' = 'image/webp';
-        let extension: 'webp' | 'png' | 'jpg' = 'webp';
-        const qualityPct = Math.round(spec.quality * 100);
-
-        if (hasAlpha) {
-          pipeline = pipeline.webp({ quality: qualityPct, alphaQuality: 90 });
-        } else {
-          pipeline = pipeline.webp({ quality: qualityPct });
-        }
-
-        const outBuffer = await pipeline.toBuffer();
-        variants[variant] = {
-          variant,
-          buffer: outBuffer,
-          width: target.width,
-          height: target.height,
-          contentType,
-          extension,
-          bytes: outBuffer.length,
-        };
-      }
-
-      return { naturalWidth, naturalHeight, variants };
-    }
-
-    // Pure-Node structural fallback (used in tests or when sharp native binary is absent)
-    const dims = inspectImageDimensionsFromBuffer(parsed.buffer);
+  async processVariants(parsed: ParsedDataUriImage, requestedVariants: ImageVariantSize[]) {
+    // autoOrient holds the size after applying the camera rotation, which matters for portrait phone photos.
+    const { autoOrient } = await sharp(parsed.buffer).metadata();
     const variants: Partial<Record<ImageVariantSize, EncodedVariantPayload>> = {};
-    const contentType: 'image/webp' | 'image/png' | 'image/jpeg' =
-      parsed.mimeType === 'image/png'
-        ? 'image/png'
-        : parsed.mimeType === 'image/webp'
-        ? 'image/webp'
-        : 'image/jpeg';
 
     for (const variant of requestedVariants) {
       const spec = IMAGE_VARIANT_TARGETS[variant];
-      const target = calculateTargetDimensions(dims.width, dims.height, spec.maxWidth, spec.maxHeight);
+      const { data, info } = await sharp(parsed.buffer)
+        .rotate()
+        .resize(spec.maxWidth, spec.maxHeight, { fit: 'inside', withoutEnlargement: true })
+        .webp({ quality: Math.round(spec.quality * 100) })
+        .toBuffer({ resolveWithObject: true });
       variants[variant] = {
         variant,
-        buffer: parsed.buffer,
-        width: target.width,
-        height: target.height,
-        contentType,
-        extension: parsed.extension,
-        bytes: parsed.buffer.length,
+        buffer: data,
+        width: info.width,
+        height: info.height,
+        contentType: 'image/webp',
+        extension: 'webp',
+        bytes: data.length,
       };
     }
 
-    return {
-      naturalWidth: dims.width,
-      naturalHeight: dims.height,
-      variants,
-    };
+    return { naturalWidth: autoOrient.width, naturalHeight: autoOrient.height, variants };
   }
 }
 
@@ -443,7 +327,7 @@ export async function checkListingCrossReferences(
   const bookingsSnap = await adminDb.collection('bookings').where('listingId', '==', listingId).get();
   const offersSnap = await adminDb.collection('special_offers').where('listingId', '==', listingId).get();
   const directOfferSnap = await adminDb.collection('special_offers').doc(`offer_${listingId}`).get();
-  const slotsSnap = await adminDb.collection('inventory_stay_slots').where('listingId', '==', listingId).get();
+  const slotsSnap = await adminDb.collection('inventory_stay_slots').where('itemId', '==', listingId).get();
 
   const bookingsCount = bookingsSnap?.size ?? (Array.isArray(bookingsSnap?.docs) ? bookingsSnap.docs.length : 0);
   const queryOffersCount = offersSnap?.size ?? (Array.isArray(offersSnap?.docs) ? offersSnap.docs.length : 0);
@@ -457,6 +341,47 @@ export async function checkListingCrossReferences(
     inventoryStaySlotsCount,
     safeToDeleteOrArchive: bookingsCount === 0 && specialOffersCount === 0 && inventoryStaySlotsCount === 0,
   };
+}
+
+/**
+ * Deletes one copy of a listing that was submitted twice. Refuses unless the other copy exists with the same host and
+ * title, and nothing refers to the copy being removed.
+ */
+export async function removeDuplicateListing(params: {
+  adminDb: any;
+  removeId: string;
+  keepId: string;
+  dryRun: boolean;
+  backup: (docId: string, data: Record<string, any>) => Promise<void>;
+}): Promise<{ title: string }> {
+  const { adminDb, removeId, keepId } = params;
+  if (removeId === keepId) throw new Error('The listing to remove and the one to keep are the same.');
+
+  // Listed rather than opened one by one: Firestore refuses to open the oversized records directly.
+  const docs: any[] = (await adminDb.collection('listings').get()).docs;
+  const remove = docs.find((d) => d.id === removeId);
+  const keep = docs.find((d) => d.id === keepId);
+  if (!remove) throw new Error(`Listing ${removeId} was not found. It may already be removed.`);
+  if (!keep) throw new Error(`The listing to keep (${keepId}) was not found. Nothing was removed.`);
+
+  const [removeData, keepData] = [remove.data(), keep.data()];
+  const key = normalizeDuplicateTitleKey(removeData.hostId, removeData.title);
+  if (!key || key !== normalizeDuplicateTitleKey(keepData.hostId, keepData.title)) {
+    throw new Error('These listings do not have the same host and title. Nothing was removed.');
+  }
+
+  const refs = await checkListingCrossReferences(adminDb, removeId);
+  if (!refs.safeToDeleteOrArchive) {
+    throw new Error(
+      `Listing ${removeId} is in use (bookings: ${refs.bookingsCount}, offers: ${refs.specialOffersCount}, reserved dates: ${refs.inventoryStaySlotsCount}). Nothing was removed.`
+    );
+  }
+
+  if (!params.dryRun) {
+    await params.backup(removeId, removeData);
+    await remove.ref.delete({ lastUpdateTime: remove.updateTime });
+  }
+  return { title: removeData.title };
 }
 
 function docHasInlineBase64(collection: MigratableCollection, data: Record<string, any>): boolean {
@@ -889,6 +814,7 @@ export async function runBase64ImageMigration(
         let duplicateImagesDeduplicated = 0;
         let uploadedVariantsCount = 0;
         let totalStorageBytesProjected = 0;
+        let writeStarted = false;
 
         try {
           let updates: Record<string, any> = {};
@@ -910,6 +836,14 @@ export async function runBase64ImageMigration(
             } else if (Array.isArray(data.images)) {
               data.images.forEach((rawUrl: string) => {
                 if (rawUrl) sourcePairs.push({ url: rawUrl });
+              });
+            }
+
+            // Keep photos that are missing from the labelled list
+            if (Array.isArray(data.images)) {
+              const listed = new Set(sourcePairs.map((pair) => pair.url));
+              data.images.forEach((rawUrl: string) => {
+                if (rawUrl && !listed.has(rawUrl)) sourcePairs.push({ url: rawUrl });
               });
             }
 
@@ -939,7 +873,12 @@ export async function runBase64ImageMigration(
               });
             }
 
-            const deduped = deduplicateListingMedia(migratedPhotos);
+            // Photos already in Storage keep the sizes recorded for them
+            const existingMetadata: Record<string, ImageStorageMetadata> = {};
+            for (const m of Array.isArray(data.imageMetadata) ? data.imageMetadata : []) {
+              if (m?.url) existingMetadata[m.url] = m;
+            }
+            const deduped = deduplicateListingMedia(migratedPhotos, existingMetadata);
 
             let migratedUnits = data.accommodations;
             if (Array.isArray(data.accommodations)) {
@@ -1132,7 +1071,17 @@ export async function runBase64ImageMigration(
           const bytesSaved = Math.max(0, beforeBytes - afterBytes);
 
           if (!dryRun) {
-            await options.adminDb.collection(coll).doc(docId).update(updates);
+            await options.backup?.({
+              collection: coll,
+              docId,
+              fields: Object.fromEntries(Object.keys(updates).map((key) => [key, data[key] ?? null])),
+            });
+            writeStarted = true;
+            // Fails instead of overwriting if the host edited the record while its photos were uploading
+            const ref = options.adminDb.collection(coll).doc(docId);
+            await (docSnap.updateTime
+              ? ref.update(updates, { lastUpdateTime: docSnap.updateTime })
+              : ref.update(updates));
             completedSet.add(docKey);
             checkpoint.completedDocKeys.push(docKey);
             if (options.checkpointStore) {
@@ -1161,8 +1110,8 @@ export async function runBase64ImageMigration(
             createdStoragePaths,
           });
         } catch (err: any) {
-          // Roll back any Storage objects created during this failed document attempt
-          if (!dryRun && options.storageUploader?.deleteObject) {
+          // Remove uploads from a failed attempt, but only if the record cannot be using them yet
+          if (!dryRun && !writeStarted && options.storageUploader?.deleteObject) {
             for (const p of createdStoragePaths) {
               await options.storageUploader.deleteObject(p).catch(() => {});
             }
