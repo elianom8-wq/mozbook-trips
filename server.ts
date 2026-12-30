@@ -1916,7 +1916,7 @@ async function startServer() {
       const result = await cancelBookingWithOperatorAccountability({
         bookingId,
         bookingCategory: bookingCategory || 'stay',
-        cancellationReason: cancellationReason || 'operator_inventory_failure',
+        cancellationReason,
         cancellationInitiator,
         notes: notes || '',
         operatorUser: user
@@ -2377,7 +2377,7 @@ Output strictly a JSON object matching this schema:
     // Host isolation: Ensure caller is authorized for this host account
     if (caller && !isCronAuthorized) {
       const isHost = (hostId && caller.uid === hostId) || (caller.email && userEmail && caller.email.toLowerCase() === userEmail.toLowerCase());
-      const isAdmin = caller.email === 'admin@mozbook.mz' || caller.email === 'mozbookinfo@gmail.com';
+      const isAdmin = isUserAdmin(caller);
       if (!isHost && !isAdmin) {
         return res.status(403).json({
           success: false,
@@ -2605,7 +2605,7 @@ Output strictly a JSON object matching this schema:
     }
 
     if (caller && !isCronAuthorized) {
-      const isAdmin = caller.email === 'admin@mozbook.mz' || caller.email === 'mozbookinfo@gmail.com';
+      const isAdmin = isUserAdmin(caller);
       if (!isAdmin) {
         const isAuthoritativeOwner = 
           (authoritativeHostId && caller.uid === authoritativeHostId) ||

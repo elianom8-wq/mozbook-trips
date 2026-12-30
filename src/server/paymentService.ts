@@ -513,10 +513,14 @@ export async function getAuthoritativePayment(paymentId: string): Promise<Paymen
  * Authoritative Admin / Role Authorization Helper
  * Reused across all admin and privileged resource checks.
  */
-export function isUserAdmin(user: { uid: string; email?: string; role?: string } | null | undefined): boolean {
+export function isUserAdmin(
+  user: { uid: string; email?: string; emailVerified?: boolean; role?: string } | null | undefined
+): boolean {
   if (!user) return false;
+  if (user.role === 'admin') return true;
+  // Anyone can register an address they do not own, so an email only counts once it is verified.
   const email = user.email?.toLowerCase();
-  return email === 'mozbookinfo@gmail.com' || email === 'admin@mozbook.mz' || user.role === 'admin';
+  return user.emailVerified === true && (email === 'mozbookinfo@gmail.com' || email === 'admin@mozbook.mz');
 }
 
 /**
@@ -1375,9 +1379,12 @@ export interface CreateRefundRequestParams {
   policyTier?: string;
   policyVersion?: string;
   retainedAmountMzn?: number;
+  /** Set only by the cancellation flow, which has already applied the policy to work out the amount. */
+  fromCancellation?: boolean;
   authenticatedUser: {
     uid: string;
     email?: string;
+    emailVerified?: boolean;
     displayName?: string;
   };
 }
@@ -1422,6 +1429,14 @@ export async function createRefundRequest(params: CreateRefundRequestParams): Pr
 
   if (!isOwner && !isHost && !isAdmin) {
     throw new PaySuiteError('Unauthorized: You are not authorized to request a refund for this reservation.', 403);
+  }
+
+  // A direct refund skips the cancellation policy and leaves the booking active, so only admins may issue one.
+  if (!isAdmin && !params.fromCancellation) {
+    throw new PaySuiteError(
+      'Refunds are issued by cancelling the reservation. Please cancel it, or contact MozBook support.',
+      403
+    );
   }
 
   // 3. Locate paid payment in payments collection

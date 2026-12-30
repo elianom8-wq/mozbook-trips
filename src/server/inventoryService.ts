@@ -517,7 +517,17 @@ export async function reserveExperienceInventory(params: ReserveExperienceParams
   const holdExpiresAtIso = new Date(now + HOLD_DURATION_MS).toISOString();
   const normalizedDate = preDateCheck.normalizedDate;
   const slotDocId = `${params.activityId}_${normalizedDate}`;
-  const requestedSeats = Number(params.totalGuests || 1);
+  const requestedSeats = Number(params.totalGuests ?? 1);
+  // Price follows adults and children while capacity follows seats, so the two must agree.
+  const childrenCount = Number(params.children ?? 0);
+  const adultsCount = Number(params.adults ?? requestedSeats - childrenCount);
+  if (
+    ![requestedSeats, adultsCount, childrenCount].every((n) => Number.isInteger(n) && n >= 0) ||
+    requestedSeats < 1 ||
+    adultsCount + childrenCount !== requestedSeats
+  ) {
+    throw new InventoryError(400, 'The number of adults and children must add up to the number of guests.');
+  }
   const bookingId = `bk_exp_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
   const bookingRef = 'MB-EXP-' + Math.floor(100000 + Math.random() * 900000);
 
@@ -674,9 +684,7 @@ export async function reserveExperienceInventory(params: ReserveExperienceParams
       }
 
       // Authoritative pricing calculation strictly from trusted database activity/transport/package record
-      const adultsCount = Math.max(0, Number(params.adults !== undefined ? params.adults : requestedSeats));
-      const childrenCount = Math.max(0, Number(params.children !== undefined ? params.children : 0));
-      const actPricingType = act.pricingType || params.pricingType || 'per_person';
+      const actPricingType = act.pricingType || 'per_person';
 
       const expBreakdown = calculateCustomerExperiencePriceBreakdown({
         offering: {
@@ -1857,8 +1865,18 @@ export interface CancelBookingParams {
   cancellationReason: CancellationReasonType | 'operator_inventory_failure' | 'customer_request' | 'weather' | 'other' | string;
   cancellationInitiator?: CancellationInitiator;
   notes?: string;
-  operatorUser: { uid: string; email?: string; displayName?: string };
+  operatorUser: { uid: string; email?: string; emailVerified?: boolean; displayName?: string };
 }
+
+/** What a guest may say about their own cancellation. Everything else is decided by the host or MozBook. */
+const CUSTOMER_CANCELLATION_REASONS = new Set([
+  'customer_request',
+  'customer_request_before_deadline',
+  'customer_request_after_deadline',
+  'customer_date_change',
+  'non_refundable',
+  'other',
+]);
 
 /**
  * Authoritatively executes booking cancellation with server-side operator accountability,
@@ -1894,8 +1912,25 @@ export async function cancelBookingWithOperatorAccountability(params: CancelBook
   const bookingAmount = Number(booking.totalAmount || booking.totalMzn || 0);
   const hostId = booking.hostId || params.operatorUser.uid;
 
-  // Determine initiator
-  const initiator: CancellationInitiator = params.cancellationInitiator || (isAdmin ? 'admin' : isHost ? 'operator' : 'customer');
+  // The initiator decides who pays, so it comes from the caller's role. Only an admin may record another party.
+  const initiator: CancellationInitiator = isAdmin
+    ? params.cancellationInitiator || 'admin'
+    : isHost
+      ? 'operator'
+      : 'customer';
+
+  if (!isAdmin && !isHost && params.cancellationReason && !CUSTOMER_CANCELLATION_REASONS.has(params.cancellationReason)) {
+    throw new InventoryError(
+      403,
+      'Only the host or MozBook can record this cancellation reason. Please contact MozBook support if the host could not honour your booking.'
+    );
+  }
+
+  // A no-show keeps the guest's money, so a host cannot claim one before the booking has started.
+  const bookingStartDate = String(booking.startDate || booking.checkInDate || booking.date || '');
+  if (isHost && !isAdmin && params.cancellationReason === 'customer_no_show' && !(bookingStartDate && bookingStartDate <= getTodayInMaputoIso())) {
+    throw new InventoryError(400, 'A no-show can only be recorded on or after the start date.');
+  }
 
   // Normalize reason
   let reason: CancellationReasonType = 'customer_request_before_deadline';
@@ -2004,6 +2039,7 @@ export async function cancelBookingWithOperatorAccountability(params: CancelBook
         policyTier: settlement.tierId,
         policyVersion: booking.cancellationSnapshot?.policyVersion || '1.0.0',
         retainedAmountMzn: settlement.retainedAmountMzn,
+        fromCancellation: true,
         authenticatedUser: params.operatorUser
       });
       updates.refundStatus = refundResult.status;
