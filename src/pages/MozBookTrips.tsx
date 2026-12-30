@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { 
   Compass, 
   MapPin, 
@@ -54,6 +54,7 @@ import { formatPromotionBadgeLabel } from '../utils/pricingEngine';
 
 export default function MozBookTrips() {
   const [searchParams] = useSearchParams();
+  const navigate = useNavigate();
   const { user, login } = useAuth();
   const linkedGroupId = searchParams.get('groupId') || searchParams.get('travelGroupId') || null;
   const [activities, setActivities] = useState<ActivityTrip[]>([]);
@@ -62,7 +63,7 @@ export default function MozBookTrips() {
 
   // Filters
   const [selectedType, setSelectedType] = useState<'all' | 'activity' | 'trip' | 'transport' | 'dmc_package'>('all');
-  const [selectedCity, setSelectedCity] = useState<string>('all');
+  const [selectedCity, setSelectedCity] = useState<string>(() => searchParams.get('city') || 'all');
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
   const [isLocating, setIsLocating] = useState(false);
   const [locationError, setLocationError] = useState<string | null>(null);
@@ -216,6 +217,19 @@ export default function MozBookTrips() {
     setIncludePickup(act.pickup?.offered || false);
     setPickupNotes('');
   };
+
+  // Links from Discover arrive as /trips?select=<id>: open that experience once it has loaded.
+  const linkedActivityId = searchParams.get('select');
+  useEffect(() => {
+    if (!linkedActivityId) return;
+    const linked = activities.find((act) => act.id === linkedActivityId && act.status === 'published');
+    if (!linked) return;
+    if (linked.type === 'dmc_package') {
+      navigate(`/packages/${linked.id}`, { replace: true });
+    } else {
+      handleOpenBooking(linked);
+    }
+  }, [linkedActivityId, activities]);
 
   const handleConfirmBooking = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -564,7 +578,7 @@ export default function MozBookTrips() {
                 </span>
               </button>
 
-              {cities.map((city) => (
+              {(cities.includes(selectedCity) ? cities : [...cities, selectedCity]).map((city) => (
                 <button
                   key={city}
                   type="button"

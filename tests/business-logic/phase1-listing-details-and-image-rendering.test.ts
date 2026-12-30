@@ -369,7 +369,7 @@ describe('Phase 1: Listing Details, Lightweight Subscriptions & Responsive Image
       expect(homeSrc).toContain('resolveListingImageUrl(');
       expect(discoverSrc).toContain('lightweight: true');
       expect(discoverSrc).toContain('resolveListingImageUrl(');
-      expect(discoverSrc).toContain('buildImageSrcSet(');
+      expect(readSrc('src/components/DiscoverCards.tsx')).toContain('buildImageSrcSet(');
 
       expect(detailsSrc).toContain('getListingByIdWithStatus');
       expect(detailsSrc).not.toContain('getListingById(');

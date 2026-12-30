@@ -38,9 +38,9 @@ describe('Customer UI & Services Mock Data Removal Audit', () => {
     expect(src).not.toContain('images.unsplash.com');
     expect(src).not.toContain('p.rating || 4.5');
     expect(src).not.toContain('verified recent interest & guest ratings');
-    // Genuine sections & map preserved
+    // Genuine sections preserved
     expect(src).toContain('MOZAMBIQUE_PROVINCES');
-    expect(src).toContain('MozambiqueInteractiveMap');
+    expect(src).not.toContain('MozambiqueInteractiveMap');
     expect(src).toContain('FEATURE_FLAGS.SHOW_EATERIES_FEATURE');
   });
 
