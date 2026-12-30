@@ -84,6 +84,7 @@ import {
   sanitizeRefundForCustomer,
 } from "./src/utils/listingFees";
 import { getPartnerFinancialOverview } from "./src/server/partnerFinancialsService";
+import { getDiscoverFeed, invalidateDiscoverCatalog } from "./src/server/discoverFeedService";
 
 dotenv.config();
 
@@ -181,6 +182,32 @@ async function startServer() {
   // Health API
   app.get("/api/health", (req, res) => {
     res.json({ status: "ok", message: "Mozbook API is healthy", hasGeminiKey: !!process.env.GEMINI_API_KEY });
+  });
+
+  // Published inventory changed: refresh the shared Discover feed on its next request.
+  app.use(["/api/listings", "/api/activities", "/api/admin/listings", "/api/admin/hosts"], (req, res, next) => {
+    if (req.method !== "GET") {
+      res.on("finish", () => {
+        if (res.statusCode < 400) invalidateDiscoverCatalog();
+      });
+    }
+    next();
+  });
+
+  /**
+   * GET /api/discover
+   * Public, cached feed of published stays and experiences with relative popularity scores.
+   */
+  app.get("/api/discover", async (_req, res) => {
+    try {
+      const feed = await getDiscoverFeed();
+      res.set("Cache-Control", "public, max-age=60");
+      res.status(200).json({ success: true, ...feed });
+    } catch (err: any) {
+      console.warn("[API] /api/discover unavailable:", err?.message || err);
+      res.set("Cache-Control", "no-store");
+      res.status(503).json({ success: false, error: "Discover inventory is temporarily unavailable." });
+    }
   });
 
   // Helper: Verify authenticated user strictly from verified Firebase ID token
