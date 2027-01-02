@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { sanitizeSearchDateRange } from '../utils/minimumStay';
+import { withTravelGroup } from '../utils/tripPlan';
 
 export interface SearchFilters {
   destination: string;
@@ -88,7 +89,7 @@ export function SearchProvider({ children }: { children: React.ReactNode }) {
   const clearFilters = () => {
     setFilters(DEFAULT_FILTERS);
     if (location.pathname === '/') {
-      navigate('/', { replace: true });
+      navigate(withTravelGroup('/', location.search), { replace: true });
     }
   };
 
@@ -136,7 +137,7 @@ export function SearchProvider({ children }: { children: React.ReactNode }) {
     if (filters.pets > 0) params.set('pets', filters.pets.toString());
 
     const queryString = params.toString();
-    navigate(`/${queryString ? `?${queryString}` : ''}`);
+    navigate(withTravelGroup(`/${queryString ? `?${queryString}` : ''}`, location.search));
   };
 
   return (

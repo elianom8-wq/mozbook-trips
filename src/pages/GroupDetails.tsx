@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { useParams, Link, useNavigate } from 'react-router-dom';
+import { useParams, Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { 
   ArrowLeft, 
   MapPin, 
@@ -15,7 +15,6 @@ import {
   Share2, 
   Clock, 
   UserX, 
-  ArrowRightLeft,
   AlertTriangle,
   Compass,
   CreditCard,
@@ -45,6 +44,9 @@ import {
   ShareSettlementStatus,
   GroupCostAllocation
 } from '../types/travelGroup';
+import TripPlanner, { TripBrowseBar } from '../components/TripPlanner';
+import SplitEditor from '../components/SplitEditor';
+import { isPlannedLink, summariseTrip } from '../utils/tripPlan';
 import ContactPickerModal from '../components/ContactPickerModal';
 import { ContactInfo } from '../services/permissionService';
 import { formatIsoDateCalendar, getTodayInMaputoIso, isStrictlyIsoDate } from '../utils/minimumStay';
@@ -52,13 +54,19 @@ import { formatIsoDateCalendar, getTodayInMaputoIso, isStrictlyIsoDate } from '.
 export default function GroupDetails() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const { user } = useAuth();
 
   const [group, setGroup] = useState<TravelGroup | null>(null);
   const [members, setMembers] = useState<GroupMember[]>([]);
-  const [groupBookings, setGroupBookings] = useState<GroupBookingLink[]>([]);
+  // Everything in the trip: planned items and real bookings
+  const [tripLinks, setTripLinks] = useState<GroupBookingLink[]>([]);
+  const groupBookings = tripLinks.filter((l) => !isPlannedLink(l));
+  const [editingSplitFor, setEditingSplitFor] = useState<string | null>(null);
   const [itineraryItems, setItineraryItems] = useState<GroupItineraryItem[]>([]);
-  const [activeTab, setActiveTab] = useState<'overview' | 'itinerary' | 'bookings' | 'members'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'itinerary' | 'bookings' | 'members'>(
+    searchParams.get('tab') === 'itinerary' ? 'itinerary' : 'overview'
+  );
   const [bookingFilter, setBookingFilter] = useState<'all' | 'stay' | 'activity' | 'trip'>('all');
   const [updatingParticipant, setUpdatingParticipant] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -84,9 +92,6 @@ export default function GroupDetails() {
   const [savingEdit, setSavingEdit] = useState(false);
   const [editError, setEditError] = useState('');
 
-  const [showTransferModal, setShowTransferModal] = useState(false);
-  const [selectedNewOwner, setSelectedNewOwner] = useState('');
-  const [transferring, setTransferring] = useState(false);
 
   const [showLeaveModal, setShowLeaveModal] = useState(false);
   const [leaving, setLeaving] = useState(false);
@@ -119,7 +124,7 @@ export default function GroupDetails() {
       setError('Authentication required: Please sign in to access this private travel group workspace.');
       setGroup(null);
       setMembers([]);
-      setGroupBookings([]);
+      setTripLinks([]);
       setItineraryItems([]);
       setLoading(false);
       return;
@@ -145,7 +150,7 @@ export default function GroupDetails() {
         setError('This is a private Travel Companion group. Only invited and accepted group members can view this workspace.');
         setGroup(null);
         setMembers([]);
-        setGroupBookings([]);
+        setTripLinks([]);
         setItineraryItems([]);
         return;
       }
@@ -167,7 +172,7 @@ export default function GroupDetails() {
           travelGroupService.getGroupBookings(id, currentUserId, currentUserEmail),
           travelGroupService.getGroupItinerary(id, currentUserId, currentUserEmail)
         ]);
-        setGroupBookings(bookings);
+        setTripLinks(bookings);
         setItineraryItems(itinerary);
       } catch (bookingErr) {
         console.warn('Failed to fetch group bookings/itinerary:', bookingErr);
@@ -187,6 +192,16 @@ export default function GroupDetails() {
   const isMember = members.some(m => (m.userId === currentUserId || m.email === currentUserEmail) && m.status === 'active');
   const userRole = isOwner ? 'owner' : (isMember ? 'member' : 'guest');
 
+  const refreshBookings = async () => {
+    if (!group) return;
+    const [bookings, itinerary] = await Promise.all([
+      travelGroupService.getGroupBookings(group.id, currentUserId, currentUserEmail),
+      travelGroupService.getGroupItinerary(group.id, currentUserId, currentUserEmail)
+    ]);
+    setTripLinks(bookings);
+    setItineraryItems(itinerary);
+  };
+
   // Handle Participant Inclusion Toggle
   const handleToggleParticipant = async (bookingId: string, participantUserId: string, currentStatus: 'included' | 'opted_out') => {
     if (!group) return;
@@ -198,7 +213,7 @@ export default function GroupDetails() {
         travelGroupService.getGroupBookings(group.id, currentUserId, currentUserEmail),
         travelGroupService.getGroupItinerary(group.id, currentUserId, currentUserEmail)
       ]);
-      setGroupBookings(bookings);
+      setTripLinks(bookings);
       setItineraryItems(itinerary);
     } catch (err: any) {
       alert(err?.message || 'Failed to update participant status');
@@ -217,7 +232,7 @@ export default function GroupDetails() {
         travelGroupService.getGroupBookings(group.id, currentUserId, currentUserEmail),
         travelGroupService.getGroupItinerary(group.id, currentUserId, currentUserEmail)
       ]);
-      setGroupBookings(bookings);
+      setTripLinks(bookings);
       setItineraryItems(itinerary);
     } catch (err: any) {
       alert(err?.message || 'Failed to remove booking from group');
@@ -245,7 +260,7 @@ export default function GroupDetails() {
         travelGroupService.getGroupBookings(group.id, currentUserId, currentUserEmail),
         travelGroupService.getGroupItinerary(group.id, currentUserId, currentUserEmail)
       ]);
-      setGroupBookings(bookings);
+      setTripLinks(bookings);
       setItineraryItems(itinerary);
       setActiveBookingForGuest(null);
       setGuestFormData({ displayName: '', email: '', guestType: 'companion', guestPhone: '', notes: '' });
@@ -266,7 +281,7 @@ export default function GroupDetails() {
         travelGroupService.getGroupBookings(group.id, currentUserId, currentUserEmail),
         travelGroupService.getGroupItinerary(group.id, currentUserId, currentUserEmail)
       ]);
-      setGroupBookings(bookings);
+      setTripLinks(bookings);
       setItineraryItems(itinerary);
     } catch (err: any) {
       alert(err?.message || 'Failed to remove companion');
@@ -283,7 +298,7 @@ export default function GroupDetails() {
         travelGroupService.getGroupBookings(group.id, currentUserId, currentUserEmail),
         travelGroupService.getGroupItinerary(group.id, currentUserId, currentUserEmail)
       ]);
-      setGroupBookings(bookings);
+      setTripLinks(bookings);
       setItineraryItems(itinerary);
     } catch (err: any) {
       alert(err?.message || 'Failed to update share settlement status');
@@ -375,28 +390,6 @@ export default function GroupDetails() {
     }
   };
 
-  // Handle Transfer Ownership
-  const handleTransferOwnership = async () => {
-    if (!group || !selectedNewOwner) return;
-    const targetMember = members.find(m => m.userId === selectedNewOwner);
-    if (!targetMember) return;
-
-    if (!window.confirm(`Transfer group ownership to ${targetMember.displayName}? You will become a regular member.`)) {
-      return;
-    }
-
-    setTransferring(true);
-    try {
-      await travelGroupService.transferOwnership(group.id, selectedNewOwner, currentUserId);
-      setShowTransferModal(false);
-      await loadGroupData();
-    } catch (err: any) {
-      alert(err?.message || 'Failed to transfer ownership');
-    } finally {
-      setTransferring(false);
-    }
-  };
-
   // Handle Leave Group
   const handleLeaveGroup = async () => {
     if (!group) return;
@@ -460,8 +453,9 @@ export default function GroupDetails() {
   }
 
   const activeMembers = members.filter(m => m.status === 'active');
+  const tripSummary = summariseTrip(tripLinks, currentUserId);
   const invitedMembers = members.filter(m => m.status === 'invited');
-  const otherActiveMembers = activeMembers.filter(m => m.userId !== currentUserId);
+  const canLeave = !isOwner || activeMembers.every(m => m.userId === currentUserId);
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 pb-28 pt-4">
@@ -477,6 +471,7 @@ export default function GroupDetails() {
           </Link>
 
           <div className="flex items-center gap-2">
+            {isOwner && (
             <button
               onClick={() => {
                 setShowInviteModal(true);
@@ -488,6 +483,7 @@ export default function GroupDetails() {
               <UserPlus size={15} />
               <span>Invite People</span>
             </button>
+            )}
 
             {isOwner && (
               <button
@@ -500,25 +496,17 @@ export default function GroupDetails() {
               </button>
             )}
 
-            {isOwner && otherActiveMembers.length > 0 && (
+            {/* The creator stays for as long as others are in the trip */}
+            {canLeave && (
               <button
-                onClick={() => setShowTransferModal(true)}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 text-xs font-semibold shadow-2xs transition-colors cursor-pointer"
-                title="Transfer Ownership"
+                onClick={() => setShowLeaveModal(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white border border-rose-200 hover:bg-rose-50 text-rose-600 text-xs font-semibold shadow-2xs transition-colors cursor-pointer"
+                title="Leave Group"
               >
-                <ArrowRightLeft size={14} />
-                <span className="hidden md:inline">Transfer Ownership</span>
+                <LogOut size={14} />
+                <span className="hidden sm:inline">Leave Group</span>
               </button>
             )}
-
-            <button
-              onClick={() => setShowLeaveModal(true)}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white border border-rose-200 hover:bg-rose-50 text-rose-600 text-xs font-semibold shadow-2xs transition-colors cursor-pointer"
-              title="Leave Group"
-            >
-              <LogOut size={14} />
-              <span className="hidden sm:inline">Leave Group</span>
-            </button>
           </div>
         </div>
       </div>
@@ -597,7 +585,7 @@ export default function GroupDetails() {
             }`}
           >
             <Calendar size={16} />
-            <span>Group Itinerary</span>
+            <span>Trip Plan</span>
             {itineraryItems.length > 0 && (
               <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-emerald-100 text-emerald-800">
                 {itineraryItems.length}
@@ -645,53 +633,15 @@ export default function GroupDetails() {
                   <div>
                     <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
                       <Compass size={18} className="text-emerald-600" />
-                      <span>Book For This Group</span>
+                      <span>Build your trip</span>
                     </h2>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      Find stays and experiences in {group.destination} linked directly to {group.name}
+                      Add stays in more than one place, with activities in between. Travelling alone works too.
                     </p>
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 pt-1">
-                  <Link
-                    to={`/?destination=${encodeURIComponent(group.destination.split(',')[0].trim())}&groupId=${group.id}`}
-                    className="p-4 rounded-2xl bg-slate-50 border border-slate-200 hover:border-emerald-500 hover:bg-emerald-50/40 transition-all group flex flex-col justify-between"
-                  >
-                    <div>
-                      <div className="w-9 h-9 rounded-xl bg-emerald-100 text-emerald-800 flex items-center justify-center mb-2.5 group-hover:scale-105 transition-transform">
-                        <Luggage size={18} />
-                      </div>
-                      <h3 className="font-bold text-sm text-slate-900">Find Stays & Lodges</h3>
-                      <p className="text-[11px] text-slate-500 mt-1 leading-relaxed">
-                        Search beach villas and lodges in {group.destination} for your travel group.
-                      </p>
-                    </div>
-                    <div className="mt-3 inline-flex items-center gap-1 text-xs font-bold text-emerald-700">
-                      <span>Explore Accommodations</span>
-                      <span>→</span>
-                    </div>
-                  </Link>
-
-                  <Link
-                    to={`/trips?city=${encodeURIComponent(group.destination.split(',')[0].trim())}&groupId=${group.id}`}
-                    className="p-4 rounded-2xl bg-slate-50 border border-slate-200 hover:border-emerald-500 hover:bg-emerald-50/40 transition-all group flex flex-col justify-between"
-                  >
-                    <div>
-                      <div className="w-9 h-9 rounded-xl bg-emerald-100 text-emerald-800 flex items-center justify-center mb-2.5 group-hover:scale-105 transition-transform">
-                        <Compass size={18} />
-                      </div>
-                      <h3 className="font-bold text-sm text-slate-900">MozBook Activities & Trips</h3>
-                      <p className="text-[11px] text-slate-500 mt-1 leading-relaxed">
-                        Add island excursions, ocean safaris, and tours directly into your itinerary.
-                      </p>
-                    </div>
-                    <div className="mt-3 inline-flex items-center gap-1 text-xs font-bold text-emerald-700">
-                      <span>Browse Activities</span>
-                      <span>→</span>
-                    </div>
-                  </Link>
-                </div>
+                <TripBrowseBar group={group} />
               </div>
 
               {/* Itinerary Preview */}
@@ -703,7 +653,7 @@ export default function GroupDetails() {
                       <span>Shared Itinerary Summary</span>
                     </h2>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      {itineraryItems.length === 0 ? 'No bookings added to this itinerary yet' : `${itineraryItems.length} planned group reservation${itineraryItems.length > 1 ? 's' : ''}`}
+                      {itineraryItems.length === 0 ? 'Nothing added yet' : `${tripSummary.bookedCount} booked, ${tripSummary.plannedCount} planned`}
                     </p>
                   </div>
 
@@ -719,7 +669,7 @@ export default function GroupDetails() {
                   <div className="py-8 text-center text-slate-400 space-y-3">
                     <Calendar size={36} className="mx-auto text-slate-300" />
                     <p className="text-xs">
-                      No activities or stays have been scheduled yet. Click <strong>Book For This Group</strong> above to add items to your shared itinerary.
+                      Nothing here yet. Choose a destination above and add your first stay or activity.
                     </p>
                   </div>
                 ) : (
@@ -789,23 +739,30 @@ export default function GroupDetails() {
 
             {/* Right Column: Group Highlights & Next Phase Notes */}
             <div className="space-y-6">
-              {/* Cost Splitting Roadmap Notice */}
+              {/* Trip cost and this member's share */}
               <div className="bg-white rounded-3xl p-6 border border-slate-200 shadow-sm space-y-3">
                 <div className="flex items-center gap-2 text-emerald-800 font-bold text-sm">
                   <CreditCard size={18} className="text-emerald-600" />
-                  <span>Cost Splitting (Phase 2 Roadmap)</span>
+                  <span>Trip cost</span>
                 </div>
-                <p className="text-xs text-slate-600 leading-relaxed">
-                  Individual participant inclusion and booking linkages are established. In Phase 2, group members can pay their split amounts directly through PaySuite (M-Pesa, E-Mola, Cards).
-                </p>
-                <div className="p-3 bg-slate-50 rounded-xl text-[11px] text-slate-500 border border-slate-100">
-                  ✓ Group-to-booking relational link active<br />
-                  ✓ Individual participation toggling active<br />
-                  ✓ Unified chronological itinerary active
+                <div className="flex justify-between text-sm text-slate-600">
+                  <span>Trip total</span>
+                  <span className="font-bold text-slate-900 tabular-nums">MZN {tripSummary.total.toLocaleString()}</span>
                 </div>
+                <div className="flex justify-between text-sm text-slate-600">
+                  <span>Your share</span>
+                  <span className="font-bold text-emerald-800 tabular-nums">MZN {tripSummary.myShare.toLocaleString()}</span>
+                </div>
+                <button
+                  onClick={() => setActiveTab('itinerary')}
+                  className="text-xs font-bold text-emerald-700 hover:underline cursor-pointer"
+                >
+                  Open trip plan to edit splits →
+                </button>
               </div>
 
               {/* Share Group Invitation */}
+              {isOwner && (
               <div className="bg-emerald-900 text-white rounded-3xl p-6 shadow-sm space-y-3">
                 <h3 className="font-bold text-base flex items-center gap-2">
                   <Share2 size={18} className="text-emerald-300" />
@@ -824,118 +781,20 @@ export default function GroupDetails() {
                   Generate Invitation Link
                 </button>
               </div>
+              )}
             </div>
           </div>
         )}
 
-        {/* TAB 2: UNIFIED GROUP ITINERARY */}
+        {/* TAB 2: TRIP PLAN (planned items and bookings in date order) */}
         {activeTab === 'itinerary' && (
-          <div className="bg-white rounded-3xl p-6 md:p-8 border border-slate-200 shadow-sm space-y-6">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-slate-100">
-              <div>
-                <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
-                  <Calendar size={20} className="text-emerald-600" />
-                  <span>Chronological Group Itinerary</span>
-                </h2>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Ordered timeline of all stays and activities connected to this trip
-                </p>
-              </div>
-
-              <div className="flex items-center gap-2">
-                <Link
-                  to={`/?destination=${encodeURIComponent(group.destination.split(',')[0].trim())}&groupId=${group.id}`}
-                  className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-xl font-bold text-xs transition-colors"
-                >
-                  + Add Stay
-                </Link>
-                <Link
-                  to={`/trips?city=${encodeURIComponent(group.destination.split(',')[0].trim())}&groupId=${group.id}`}
-                  className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold text-xs transition-colors"
-                >
-                  + Add Activity
-                </Link>
-              </div>
-            </div>
-
-            {itineraryItems.length === 0 ? (
-              <div className="py-16 text-center text-slate-400 space-y-3">
-                <Calendar size={48} className="mx-auto text-slate-300" />
-                <h3 className="font-bold text-slate-700 text-sm">No Itinerary Items Yet</h3>
-                <p className="text-xs max-w-sm mx-auto">
-                  When you or other group members reserve stays or activities with this group ID, they automatically appear on this timeline.
-                </p>
-              </div>
-            ) : (
-              <div className="relative border-l-2 border-emerald-200 ml-4 pl-6 space-y-8 my-4">
-                {itineraryItems.map((item) => {
-                  const includedParticipants = item.participants.filter(p => p.status === 'included');
-
-                  return (
-                    <div key={item.id} className="relative group">
-                      {/* Timeline Dot */}
-                      <div className="absolute -left-[31px] top-1.5 w-4 h-4 rounded-full bg-emerald-600 border-4 border-white shadow-xs" />
-
-                      <div className="bg-slate-50 border border-slate-200 rounded-2xl p-5 hover:border-slate-300 transition-colors space-y-3">
-                        <div className="flex flex-wrap items-start justify-between gap-2">
-                          <div>
-                            <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-800 bg-emerald-100 px-2.5 py-0.5 rounded-full inline-block mb-1.5">
-                              {item.bookingCategory}
-                            </span>
-                            <h3 className="font-bold text-base text-slate-900">{item.title}</h3>
-                            <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500 mt-1 font-medium">
-                              <span>📅 {item.date} {item.endDate ? `to ${item.endDate}` : ''}</span>
-                              {item.time && <span>⏰ {item.time}</span>}
-                              {item.city && <span>📍 {item.city}</span>}
-                              {item.bookingRef && <span className="font-mono text-slate-400">Ref: {item.bookingRef}</span>}
-                            </div>
-                          </div>
-
-                          {item.totalAmount && (
-                            <div className="text-right">
-                              <span className="text-xs text-slate-400 block">Total</span>
-                              <span className="font-extrabold text-sm text-slate-900">
-                                MZN {item.totalAmount.toLocaleString()}
-                              </span>
-                            </div>
-                          )}
-                        </div>
-
-                        {/* Participants for this itinerary item */}
-                        <div className="pt-3 border-t border-slate-200/60 flex flex-wrap items-center justify-between gap-2 text-xs">
-                          <div className="flex items-center gap-2">
-                            <span className="text-slate-500 font-medium">
-                              Participating ({includedParticipants.length}/{item.participants.length || activeMembers.length}):
-                            </span>
-                            <div className="flex flex-wrap gap-1">
-                              {includedParticipants.map(p => (
-                                <span
-                                  key={p.userId}
-                                  className="px-2 py-0.5 bg-white border border-slate-200 rounded-md text-[11px] font-semibold text-slate-700"
-                                >
-                                  {p.displayName}
-                                </span>
-                              ))}
-                            </div>
-                          </div>
-
-                          {item.bookingId && (
-                            <Link
-                              to={`/booking/${item.bookingId}/status?ref=${encodeURIComponent(item.bookingRef || '')}`}
-                              className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-700 hover:underline"
-                            >
-                              <span>View Booking</span>
-                              <ExternalLink size={12} />
-                            </Link>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
+          <TripPlanner
+            group={group}
+            members={members}
+            links={tripLinks}
+            currentUserId={currentUserId}
+            onChanged={refreshBookings}
+          />
         )}
 
         {/* TAB 3: GROUP BOOKINGS & PARTICIPANT ARCHITECTURE */}
@@ -1041,6 +900,28 @@ export default function GroupDetails() {
 
                         {/* Fair-Share Cost Allocation & Participant Architecture (Prompt 28) */}
                         {(() => {
+                          const splitMode = booking.costAllocation?.splitMode || 'equal';
+                          if (splitMode === 'individual') {
+                            return (
+                              <p className="pt-4 border-t border-slate-200 text-sm text-slate-700">
+                                Individual booking, paid by {booking.createdByName || 'the traveller'}. Nothing to split.
+                              </p>
+                            );
+                          }
+                          if (editingSplitFor === booking.id) {
+                            return (
+                              <SplitEditor
+                                link={booking}
+                                members={members}
+                                onCancel={() => setEditingSplitFor(null)}
+                                onSave={async (split) => {
+                                  await travelGroupService.updateCostSplit(group.id, booking.bookingId, split, currentUserId);
+                                  await refreshBookings();
+                                  setEditingSplitFor(null);
+                                }}
+                              />
+                            );
+                          }
                           const externalGuests = participants.filter(p => p.isExternalGuest);
                           const memberParticipants = activeMembers;
                           const includedCount = Math.max(1, includedList.length);
@@ -1068,7 +949,7 @@ export default function GroupDetails() {
 
                                   <div className="flex items-center gap-2">
                                     <span className="px-2.5 py-1 rounded-full text-xs font-extrabold bg-emerald-200 text-emerald-950">
-                                      MZN {fairShareMzn.toLocaleString()} / person
+                                      {splitMode === 'custom' ? 'Custom split' : `MZN ${fairShareMzn.toLocaleString()} / person`}
                                     </span>
                                     <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-white text-slate-700 border border-emerald-200">
                                       {settledCount}/{includedList.length} Settled
@@ -1112,6 +993,14 @@ export default function GroupDetails() {
                                   </span>
                                 </div>
 
+                                {(isOwner || booking.createdByUserId === currentUserId) && (
+                                  <button
+                                    onClick={() => setEditingSplitFor(booking.id)}
+                                    className="ml-auto mr-2 px-3 py-1.5 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-800 text-[11px] font-bold cursor-pointer"
+                                  >
+                                    Edit split
+                                  </button>
+                                )}
                                 <button
                                   onClick={() => {
                                     setActiveBookingForGuest(booking.bookingId);
@@ -1184,7 +1073,7 @@ export default function GroupDetails() {
                                         {isIncluded && (
                                           <div className="flex items-center justify-between pt-1 border-t border-emerald-100 text-[11px]">
                                             <span className="font-semibold text-emerald-900">
-                                              Share: MZN {fairShareMzn.toLocaleString()}
+                                              Share: MZN {(existingP?.allocatedShareMzn ?? fairShareMzn).toLocaleString()}
                                             </span>
                                             {(isOwner || booking.createdByUserId === currentUserId) ? (
                                               <button
@@ -1278,7 +1167,7 @@ export default function GroupDetails() {
                                           {isIncluded && (
                                             <div className="flex items-center justify-between pt-1 border-t border-teal-100 text-[11px]">
                                               <span className="font-semibold text-teal-900">
-                                                Share: MZN {fairShareMzn.toLocaleString()}
+                                                Share: MZN {(guest.allocatedShareMzn ?? fairShareMzn).toLocaleString()}
                                               </span>
                                               {(isOwner || booking.createdByUserId === currentUserId) ? (
                                                 <button
@@ -1355,6 +1244,7 @@ export default function GroupDetails() {
                     </p>
                   </div>
 
+                  {isOwner && (
                   <button
                     onClick={() => {
                       setShowInviteModal(true);
@@ -1366,6 +1256,7 @@ export default function GroupDetails() {
                     <UserPlus size={14} />
                     <span>+ Invite</span>
                   </button>
+                  )}
                 </div>
 
                 <div className="space-y-3">
@@ -1474,6 +1365,7 @@ export default function GroupDetails() {
             </div>
 
             {/* Quick Share Link Card */}
+            {isOwner && (
             <div className="space-y-6">
               <div className="bg-emerald-900 text-white rounded-3xl p-6 shadow-sm flex flex-col justify-between gap-4">
                 <div>
@@ -1497,6 +1389,7 @@ export default function GroupDetails() {
                 </button>
               </div>
             </div>
+            )}
           </div>
         )}
       </div>
@@ -1770,91 +1663,15 @@ export default function GroupDetails() {
         </div>
       )}
 
-      {/* TRANSFER OWNERSHIP MODAL */}
-      {showTransferModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-          <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-slate-200">
-            <h3 className="text-lg font-bold text-slate-900 mb-2">Transfer Group Ownership</h3>
-            <p className="text-xs text-slate-500 mb-4">
-              Select an active group member to become the new Group Owner. After transfer, you will become a regular member.
-            </p>
-
-            <div className="space-y-2 mb-5">
-              {otherActiveMembers.map((m) => (
-                <label
-                  key={m.userId}
-                  className={`flex items-center justify-between p-3 rounded-xl border cursor-pointer transition-all ${
-                    selectedNewOwner === m.userId 
-                      ? 'border-emerald-500 bg-emerald-50/50' 
-                      : 'border-slate-200 hover:bg-slate-50'
-                  }`}
-                >
-                  <div className="flex items-center gap-2.5">
-                    <input
-                      type="radio"
-                      name="newOwner"
-                      value={m.userId}
-                      checked={selectedNewOwner === m.userId}
-                      onChange={() => setSelectedNewOwner(m.userId)}
-                      className="text-emerald-600 focus:ring-emerald-500"
-                    />
-                    <div>
-                      <span className="font-bold text-xs text-slate-900 block">{m.displayName}</span>
-                      <span className="text-[11px] text-slate-500">{m.email}</span>
-                    </div>
-                  </div>
-                </label>
-              ))}
-            </div>
-
-            <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-100">
-              <button
-                type="button"
-                onClick={() => setShowTransferModal(false)}
-                className="px-4 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded-xl"
-              >
-                Cancel
-              </button>
-              <button
-                onClick={handleTransferOwnership}
-                disabled={!selectedNewOwner || transferring}
-                className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl disabled:opacity-50"
-              >
-                {transferring ? 'Transferring...' : 'Confirm Transfer'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
       {/* LEAVE GROUP MODAL */}
       {showLeaveModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
           <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-slate-200">
             <h3 className="text-lg font-bold text-slate-900 mb-2">Leave Travel Group</h3>
 
-            {isOwner && otherActiveMembers.length > 0 ? (
-              <div className="p-4 bg-amber-50 border border-amber-200 rounded-2xl text-amber-900 text-xs mb-4">
-                <AlertTriangle size={18} className="text-amber-600 mb-1" />
-                <p className="font-bold mb-1">Owner Action Required</p>
-                <p>
-                  As the Group Owner, you cannot leave the group until you transfer ownership to another active member.
-                </p>
-                <button
-                  onClick={() => {
-                    setShowLeaveModal(false);
-                    setShowTransferModal(true);
-                  }}
-                  className="mt-3 px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-bold"
-                >
-                  Transfer Ownership First
-                </button>
-              </div>
-            ) : (
-              <p className="text-xs text-slate-600 mb-5 leading-relaxed">
-                Are you sure you want to leave <strong>{group.name}</strong>? Your participation status will change to "Left".
-              </p>
-            )}
+            <p className="text-xs text-slate-600 mb-5 leading-relaxed">
+              Are you sure you want to leave <strong>{group.name}</strong>? Your participation status will change to "Left".
+            </p>
 
             <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-100">
               <button
@@ -1864,15 +1681,13 @@ export default function GroupDetails() {
               >
                 Cancel
               </button>
-              {(!isOwner || otherActiveMembers.length === 0) && (
-                <button
-                  onClick={handleLeaveGroup}
-                  disabled={leaving}
-                  className="px-5 py-2 bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs rounded-xl disabled:opacity-50"
-                >
-                  {leaving ? 'Leaving...' : 'Yes, Leave Group'}
-                </button>
-              )}
+              <button
+                onClick={handleLeaveGroup}
+                disabled={leaving}
+                className="px-5 py-2 bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs rounded-xl disabled:opacity-50"
+              >
+                {leaving ? 'Leaving...' : 'Yes, Leave Group'}
+              </button>
             </div>
           </div>
         </div>

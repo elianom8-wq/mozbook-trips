@@ -409,16 +409,60 @@ service cloud.firestore {
              (!('status' in data) || data.status in ['upcoming', 'active', 'completed']);
     }
 
-    // Travel Companion / Group Bookings Rules
+    // Travel Companion trips are private: only the person who created a trip and the
+    // people they invited (once they accept) can see anything in it. Admins are not exempt.
+    function getTrip(groupId) {
+      return get(/databases/$(database)/documents/travel_groups/$(groupId)).data;
+    }
+
+    function isTripOwner(groupId) {
+      return isAuthenticated() && getTrip(groupId).ownerId == request.auth.uid;
+    }
+
+    function isActiveTripMember(groupId) {
+      return isAuthenticated() &&
+        exists(/databases/$(database)/documents/group_members/$(groupId + '_' + request.auth.uid)) &&
+        get(/databases/$(database)/documents/group_members/$(groupId + '_' + request.auth.uid)).data.status == 'active';
+    }
+
+    function isInTrip(groupId) {
+      return isActiveTripMember(groupId) || isTripOwner(groupId);
+    }
+
+    // Joining needs an invitation from the trip owner that this same user has accepted.
+    // getAfter: the acceptance and the membership are written in one batch.
+    function hasAcceptedInvitation(member) {
+      let invitation = getAfter(/databases/$(database)/documents/group_invitations/$(member.invitationId)).data;
+      return invitation.groupId == member.groupId &&
+             invitation.status == 'accepted' &&
+             invitation.acceptedByUserId == request.auth.uid &&
+             invitation.inviterId == getTrip(member.groupId).ownerId;
+    }
+
+    function isJoiningAsSelf(memberId, member) {
+      return member.userId == request.auth.uid &&
+             memberId == member.groupId + '_' + request.auth.uid &&
+             member.role == 'member' &&
+             member.status == 'active' &&
+             hasAcceptedInvitation(member);
+    }
+
+    // An invitation sent to an email address only works for that email address.
+    // One sent to a phone number or name works once, for whoever holds the private link.
+    function isInvitationForMe(invitation) {
+      return !invitation.inviteeIdentifier.matches('.*@.*') ||
+             invitation.inviteeIdentifier.lower() == request.auth.token.email.lower();
+    }
+
     match /travel_groups/{groupId} {
-      allow read: if true;
+      allow read: if isAuthenticated() &&
+        (resource.data.ownerId == request.auth.uid || isActiveTripMember(groupId));
       allow create: if isAuthenticated() &&
                        !isShowcaseListingId(groupId) &&
                        request.resource.data.ownerId == request.auth.uid &&
                        (!('membersCount' in request.resource.data) || request.resource.data.membersCount == 1) &&
                        isValidTravelGroup(request.resource.data);
       allow update: if isAuthenticated() && !isShowcaseListingId(groupId) && (
-        isAdmin() ||
         (
           resource.data.ownerId == request.auth.uid &&
           request.resource.data.ownerId == resource.data.ownerId &&
@@ -426,6 +470,7 @@ service cloud.firestore {
           isValidTravelGroup(request.resource.data)
         ) ||
         (
+          isActiveTripMember(groupId) &&
           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['membersCount', 'updatedAt']) &&
           request.resource.data.membersCount is number &&
           request.resource.data.membersCount >= 1 &&
@@ -440,33 +485,105 @@ service cloud.firestore {
     }
 
     match /group_members/{memberId} {
-      allow read: if isAuthenticated();
+      allow read: if isAuthenticated() &&
+        (resource.data.userId == request.auth.uid || isInTrip(resource.data.groupId));
       allow create: if isAuthenticated() && (
-        request.resource.data.userId == request.auth.uid || 
-        request.resource.data.status == 'invited'
+        // The trip creator's own record
+        (
+          memberId == request.resource.data.groupId + '_' + request.auth.uid &&
+          request.resource.data.userId == request.auth.uid &&
+          request.resource.data.role == 'owner' &&
+          isTripOwner(request.resource.data.groupId)
+        ) ||
+        // Placeholder for someone the creator has invited
+        (
+          request.resource.data.status == 'invited' &&
+          request.resource.data.role == 'member' &&
+          isTripOwner(request.resource.data.groupId)
+        ) ||
+        isJoiningAsSelf(memberId, request.resource.data)
       );
-      allow update: if isAuthenticated();
+      allow update: if isAuthenticated() &&
+        request.resource.data.groupId == resource.data.groupId &&
+        request.resource.data.userId == resource.data.userId && (
+          // The creator manages members but cannot make someone a member without their acceptance
+          (
+            isTripOwner(resource.data.groupId) &&
+            (request.resource.data.status != 'active' || resource.data.status == 'active')
+          ) ||
+          // Members can leave
+          (
+            resource.data.userId == request.auth.uid &&
+            resource.data.status == 'active' &&
+            request.resource.data.status == 'left' &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'leftAt'])
+          ) ||
+          // Coming back after leaving or being removed needs an invitation sent after that
+          (
+            resource.data.status != 'active' &&
+            isJoiningAsSelf(memberId, request.resource.data) &&
+            getAfter(/databases/$(database)/documents/group_invitations/$(request.resource.data.invitationId)).data.createdAt
+              > resource.data.get('leftAt', '')
+          )
+        );
       allow delete: if isAuthenticated() && (
-        resource.data.userId == request.auth.uid || 
-        resource.data.status == 'invited' ||
-        isAdmin()
+        isTripOwner(resource.data.groupId) ||
+        (resource.data.status == 'invited' && isActiveTripMember(resource.data.groupId))
       );
     }
 
     match /group_invitations/{invitationId} {
-      allow read: if true;
-      allow create: if isAuthenticated() && request.resource.data.inviterId == request.auth.uid;
-      allow update: if isAuthenticated();
+      // The document ID is the secret in the invitation link, so opening one requires the link
+      allow get: if true;
+      // Browsing only ever returns invitations you sent or that were sent to you
+      allow list: if isAuthenticated() && (
+        resource.data.inviterId == request.auth.uid ||
+        resource.data.inviteeIdentifier == request.auth.uid ||
+        (
+          request.auth.token.email_verified == true &&
+          resource.data.inviteeIdentifier in [request.auth.token.email, request.auth.token.email.lower()]
+        )
+      );
+      allow create: if isAuthenticated() &&
+        request.resource.data.inviterId == request.auth.uid &&
+        request.resource.data.status == 'pending' &&
+        request.resource.data.inviteeIdentifier is string &&
+        request.resource.data.createdAt is string &&
+        request.resource.data.expiresAtMs is number &&
+        invitationId.size() >= 32 &&
+        isTripOwner(request.resource.data.groupId);
+      allow update: if isAuthenticated() && resource.data.status == 'pending' && (
+        // Accept or decline your own invitation
+        (
+          isInvitationForMe(resource.data) &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(
+            ['status', 'acceptedAt', 'acceptedByUserId', 'acceptedByEmail', 'acceptedByName', 'declinedAt']
+          ) &&
+          (
+            request.resource.data.status == 'declined' ||
+            (
+              request.resource.data.status == 'accepted' &&
+              request.resource.data.acceptedByUserId == request.auth.uid &&
+              request.time.toMillis() < resource.data.get('expiresAtMs', request.time.toMillis() + 1)
+            )
+          )
+        ) ||
+        // Withdraw an invitation you sent
+        (
+          resource.data.inviterId == request.auth.uid &&
+          request.resource.data.status == 'expired' &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
+        )
+      );
       allow delete: if isAuthenticated() && (
-        resource.data.inviterId == request.auth.uid || 
+        resource.data.inviterId == request.auth.uid ||
         isAdmin()
       );
     }
 
     match /travel_group_bookings/{linkId} {
-      // Group bookings can only be read by authenticated active members or owners of the group
-      allow read: if isAuthenticated();
-      // Can be linked by authenticated group members or owners
+      // Trip plan items and linked bookings: people in the trip only
+      allow read: if isAuthenticated() && isInTrip(resource.data.groupId);
       allow create: if isAuthenticated() &&
         !isShowcaseListingId(linkId) &&
         request.resource.data.keys().hasAll(['groupId', 'bookingId', 'createdByUserId']) &&
@@ -475,14 +592,22 @@ service cloud.firestore {
         request.resource.data.bookingId is string &&
         request.resource.data.bookingId.size() > 0 &&
         request.resource.data.createdByUserId == request.auth.uid &&
+        isInTrip(request.resource.data.groupId) &&
         hasNoShowcaseReference(request.resource.data);
       allow update: if isAuthenticated() &&
         request.resource.data.groupId is string &&
         request.resource.data.groupId == resource.data.groupId &&
         request.resource.data.bookingId is string &&
         request.resource.data.bookingId == resource.data.bookingId &&
+        request.resource.data.createdByUserId == resource.data.createdByUserId &&
+        isInTrip(resource.data.groupId) &&
         hasNoShowcaseReference(request.resource.data);
-      allow delete: if isAuthenticated();
+      // Anyone in the trip may book a planned item, which replaces it
+      allow delete: if isAuthenticated() && (
+        isTripOwner(resource.data.groupId) ||
+        (isActiveTripMember(resource.data.groupId) &&
+          (resource.data.createdByUserId == request.auth.uid || resource.data.status == 'planned'))
+      );
     }
 
     // Operator Inventory Accountability Debits (Prompt 28C - Part 6)

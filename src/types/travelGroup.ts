@@ -34,6 +34,8 @@ export interface GroupMember {
   joinedAt: string;
   leftAt?: string;
   invitedBy?: string;
+  /** Accepted invitation that allowed this person in; checked by firestore.rules */
+  invitationId?: string;
 }
 
 export interface GroupInvitation {
@@ -49,6 +51,8 @@ export interface GroupInvitation {
   token: string;
   status: InvitationStatus;
   expiresAt: string;
+  /** Same moment as expiresAt, in a form firestore.rules can compare */
+  expiresAtMs?: number;
   createdAt: string;
   acceptedAt?: string;
   declinedAt?: string;
@@ -78,6 +82,11 @@ export type GroupParticipantStatus = 'included' | 'opted_out';
 export type GroupParticipantType = 'member' | 'external_adult' | 'external_child' | 'companion';
 export type ShareSettlementStatus = 'settled' | 'pending' | 'waived';
 
+/**
+ * equal: split evenly · custom: amounts chosen by the group · individual: the booker pays for their own place
+ */
+export type GroupSplitMode = 'equal' | 'custom' | 'individual';
+
 export interface GroupBookingParticipant {
   userId: string;
   displayName: string;
@@ -89,6 +98,8 @@ export interface GroupBookingParticipant {
   guestPhone?: string;
   // Cost allocation & fair-share tracking
   allocatedShareMzn?: number;
+  /** Amount chosen in a custom split */
+  customShareMzn?: number;
   shareSettlementStatus?: ShareSettlementStatus;
   notes?: string;
 }
@@ -106,6 +117,7 @@ export interface GroupCostAllocation {
   fairSharePerPersonMzn: number;
   settledSharesCount: number;
   pendingSharesCount: number;
+  splitMode?: GroupSplitMode;
   notes?: string;
 }
 
@@ -137,6 +149,35 @@ export interface GroupBookingLink {
   participants: GroupBookingParticipant[];
   costAllocation?: GroupCostAllocation;
   notes?: string;
+
+  // Trip plan fields. Items with status 'planned' are not reservations yet.
+  itemId?: string; // listing or activity ID
+  pricingType?: string;
+  adults?: number;
+  children?: number;
+  days?: number;
+  pickupRequested?: boolean;
+  accommodationId?: string;
+}
+
+/** What the listing and activity pages send when adding something to a trip plan */
+export interface TripPlanItemInput {
+  itemId: string;
+  bookingCategory: GroupBookingCategory;
+  title: string;
+  city?: string;
+  location?: string;
+  image?: string;
+  dateOrStartDate: string;
+  endDate?: string;
+  time?: string;
+  totalAmount: number;
+  pricingType?: string;
+  adults: number;
+  children: number;
+  days?: number;
+  pickupRequested?: boolean;
+  accommodationId?: string;
 }
 
 export interface GroupItineraryItem {

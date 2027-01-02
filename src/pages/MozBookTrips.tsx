@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { 
   Compass, 
@@ -37,6 +37,8 @@ import {
   getEffectiveActivityOfferPrice
 } from '../services/activityTripService';
 import CheckoutSummaryModal from '../components/CheckoutSummaryModal';
+import ModalShell from '../components/ModalShell';
+import AddToTripButton from '../components/AddToTripButton';
 import { permissionService } from '../services/permissionService';
 import PermissionPromptModal from '../components/PermissionPromptModal';
 import { useAuth } from '../context/AuthContext';
@@ -62,7 +64,7 @@ export default function MozBookTrips() {
 
   // Filters
   const [selectedType, setSelectedType] = useState<'all' | 'activity' | 'trip' | 'transport' | 'dmc_package'>('all');
-  const [selectedCity, setSelectedCity] = useState<string>('all');
+  const [selectedCity, setSelectedCity] = useState<string>(() => searchParams.get('city') || 'all');
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
   const [isLocating, setIsLocating] = useState(false);
   const [locationError, setLocationError] = useState<string | null>(null);
@@ -121,6 +123,7 @@ export default function MozBookTrips() {
   }, [bookingActivity, bookingDate, bookingTime]);
 
   const cities = ['all', 'Ponta do Ouro', 'Vilankulo', 'Tofo', 'Gorongosa', 'Maputo', 'Inhambane'];
+  if (!cities.includes(selectedCity)) cities.push(selectedCity);
 
   const handleAroundYouClick = () => {
     setLocationError(null);
@@ -216,6 +219,34 @@ export default function MozBookTrips() {
     setIncludePickup(act.pickup?.offered || false);
     setPickupNotes('');
   };
+
+  // Opened from a trip plan: show that activity with the planned details filled in
+  const planItemId = searchParams.get('planItemId');
+  const openedFromPlan = useRef(false);
+  const [planItemMissing, setPlanItemMissing] = useState(false);
+  useEffect(() => {
+    const activityId = searchParams.get('activityId');
+    if (!activityId || isLoading || openedFromPlan.current) return;
+    openedFromPlan.current = true;
+    const act = activities.find((a) => a.id === activityId && a.status === 'published');
+    if (!act) {
+      setPlanItemMissing(true);
+      return;
+    }
+    handleOpenBooking(act);
+    const numberParam = (name: string, min: number) => {
+      const value = Number(searchParams.get(name));
+      return searchParams.has(name) && Number.isInteger(value) && value >= min ? value : null;
+    };
+    const plannedDate = searchParams.get('date');
+    if (plannedDate && plannedDate >= getTodayInMaputoIso()) setBookingDate(plannedDate);
+    if (searchParams.get('time')) setBookingTime(searchParams.get('time')!);
+    setAdults(numberParam('adults', 1) ?? 1);
+    setChildren(numberParam('children', 0) ?? 0);
+    setDays(numberParam('days', 1) ?? 1);
+    if (searchParams.has('pickup')) setIncludePickup(searchParams.get('pickup') === '1');
+  }, [activities, isLoading, searchParams]);
+  const isBookingThePlannedItem = Boolean(planItemId && bookingActivity?.id === searchParams.get('activityId'));
 
   const handleConfirmBooking = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -329,12 +360,15 @@ export default function MozBookTrips() {
               currency: 'MZN',
               status: newBooking.status,
               paymentStatus: newBooking.paymentStatus || 'unpaid',
-              fulfillmentStatus: newBooking.fulfillmentStatus || 'unfulfilled'
+              fulfillmentStatus: newBooking.fulfillmentStatus || 'unfulfilled',
+              pricingType: bookingActivity.pricingType,
+              itemId: bookingActivity.id,
+              planItemId: isBookingThePlannedItem ? planItemId : null
             },
             {
-              uid: user?.uid || 'guest_traveler',
-              displayName: contactName.trim() || user?.displayName,
-              email: contactEmail.trim() || user?.email
+              uid: currentUser.uid,
+              displayName: currentUser.displayName || contactName.trim(),
+              email: currentUser.email
             }
           );
         } catch (linkErr) {
@@ -364,19 +398,25 @@ export default function MozBookTrips() {
               <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse" />
               <div>
                 <span className="font-bold text-emerald-900 block">
-                  Booking for Private Travel Group
+                  Planning a trip
                 </span>
                 <span className="text-emerald-700">
-                  Any excursion or trip reserved will automatically sync to your private group itinerary.
+                  Add activities to your trip plan, or book them now. Either way they appear in your shared trip.
                 </span>
               </div>
             </div>
             <Link
-              to={`/travel-companion/group/${linkedGroupId}`}
+              to={`/travel-companion/group/${linkedGroupId}?tab=itinerary`}
               className="text-emerald-800 font-bold hover:underline shrink-0"
             >
-              ← Back to Group Workspace
+              ← Back to trip plan
             </Link>
+          </div>
+        )}
+
+        {planItemMissing && (
+          <div role="alert" className="bg-amber-50 border border-amber-200 rounded-2xl p-4 text-sm text-amber-900">
+            That activity is no longer available. Choose another one below, or remove it from your trip plan.
           </div>
         )}
 
@@ -845,9 +885,12 @@ export default function MozBookTrips() {
 
       {/* BOOKING MODAL */}
       {bookingActivity && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4 animate-fade-in">
-          <div className="bg-white w-full max-w-lg rounded-3xl p-6 md:p-8 shadow-2xl border border-gray-200 max-h-[90vh] overflow-y-auto">
-            <div className="flex items-center justify-between mb-4 pb-3 border-b border-gray-100">
+        <ModalShell
+          onClose={() => setBookingActivity(null)}
+          locked={isBookingSubmitting}
+          label={`Reserve ${bookingActivity.title}`}
+          header={
+            <div className="flex items-center justify-between gap-3 px-6 md:px-8 py-4 border-b border-gray-100">
               <div>
                 <span className="text-[11px] font-bold uppercase tracking-wider text-[#009A60] block">
                   Reserve Experience ·{' '}
@@ -868,12 +911,16 @@ export default function MozBookTrips() {
               </div>
               <button
                 onClick={() => setBookingActivity(null)}
-                className="p-1.5 rounded-full text-gray-400 hover:text-gray-700"
+                type="button"
+                aria-label="Close"
+                className="p-2 rounded-full text-gray-500 hover:bg-gray-100 hover:text-gray-800 cursor-pointer"
               >
                 <X size={18} />
               </button>
             </div>
-
+          }
+        >
+          <div className="p-6 md:p-8">
             {/* Capacity Status Notice */}
             <div className="bg-gray-50 rounded-xl p-3 mb-4 text-xs flex items-center justify-between border border-gray-200">
               <span className="text-gray-600 font-medium">Available spaces for selected date:</span>
@@ -1199,8 +1246,50 @@ export default function MozBookTrips() {
                 </button>
               </div>
             </form>
+
+            {/* Outside the booking form: it has its own form for naming a new trip */}
+            <div className="pt-4 mt-4 border-t border-gray-100">
+              <AddToTripButton
+                key={`${bookingActivity.id}_${bookingDate}_${bookingTime}`}
+                groupId={linkedGroupId}
+                planItemId={isBookingThePlannedItem ? planItemId : null}
+                item={
+                  validateExperienceBookingDate({
+                    date: bookingDate,
+                    offeringType: bookingActivity.type,
+                    scheduleType: bookingActivity.scheduleType,
+                    specificDates: bookingActivity.specificDates,
+                    departureDates: (bookingActivity as any).departureDates,
+                    blockedDates: bookingActivity.blockedDates,
+                  }).valid
+                    ? {
+                        itemId: bookingActivity.id,
+                        bookingCategory: bookingActivity.type === 'trip' ? 'trip' : 'activity',
+                        title: bookingActivity.title,
+                        city: bookingActivity.city,
+                        image: bookingActivity.coverImage || bookingActivity.images?.[0],
+                        dateOrStartDate: bookingDate,
+                        time: bookingTime,
+                        totalAmount: calculateCustomerExperiencePriceBreakdown({
+                          offering: bookingActivity,
+                          adults,
+                          children,
+                          totalGuests: adults + children,
+                          pickupRequested: includePickup && Boolean(bookingActivity.pickup?.offered),
+                          days: bookingActivity.pricingType === 'per_day' ? Math.max(1, days) : undefined,
+                        }).totalPayable,
+                        pricingType: bookingActivity.pricingType,
+                        adults,
+                        children,
+                        days: bookingActivity.pricingType === 'per_day' ? Math.max(1, days) : undefined,
+                        pickupRequested: includePickup && Boolean(bookingActivity.pickup?.offered),
+                      }
+                    : null
+                }
+              />
+            </div>
           </div>
-        </div>
+        </ModalShell>
       )}
 
       {confirmedBooking && (

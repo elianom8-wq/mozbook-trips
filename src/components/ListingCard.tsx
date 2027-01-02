@@ -1,11 +1,12 @@
 import React from 'react';
 import { Star, Heart, Tag } from 'lucide-react';
 import { motion } from 'motion/react';
-import { Link } from 'react-router-dom';
+import { Link, useLocation } from 'react-router-dom';
 import { SpecialOffer } from '../services/listingService';
 import { formatPromotionBadgeLabel, getEffectiveListingOfferPrice } from '../utils/pricingEngine';
 import { useOptionalSearch } from '../context/SearchContext';
 import { sanitizeSearchDateRange } from '../utils/minimumStay';
+import { withTravelGroup } from '../utils/tripPlan';
 
 import {
   buildImageSrcSet,
@@ -51,6 +52,8 @@ const ListingCard: React.FC<ListingCardProps> = ({
   const detailUrl = carriedDates.isExplicitValid
     ? `/listing/${id}?checkIn=${encodeURIComponent(carriedDates.checkIn)}&checkOut=${encodeURIComponent(carriedDates.checkOut)}`
     : `/listing/${id}`;
+
+  const { search: currentSearch } = useLocation();
 
   const pricing = getEffectiveListingOfferPrice({ price, specialOffer });
   const hasActiveDeal = pricing.hasActiveOffer;
@@ -105,7 +108,7 @@ const ListingCard: React.FC<ListingCardProps> = ({
       whileHover={{ y: -4 }}
       className="group cursor-pointer"
     >
-      <Link to={detailUrl}>
+      <Link to={withTravelGroup(detailUrl, currentSearch)}>
         <div className="relative aspect-square overflow-hidden rounded-xl mb-3 bg-gray-100">
           {hasValidImage ? (
             <img 

@@ -125,7 +125,6 @@ export default function AdminUsers() {
         propertiesCount: 0,
         activitiesCount: 0,
         bookingsCount: 0,
-        travelGroupsCount: 0,
       });
     } finally {
       setActivityLoading(false);
@@ -764,7 +763,7 @@ export default function AdminUsers() {
                         <div className="p-3 bg-slate-900 border border-slate-800 rounded-xl">
                           <UsersRound size={16} className="text-indigo-400 mx-auto mb-1" />
                           <span className="text-lg font-black text-white block">
-                            {activitySummary?.travelGroupsCount ?? 0}
+                            Private
                           </span>
                           <span className="text-[10px] text-slate-400 font-mono">Travel Groups</span>
                         </div>

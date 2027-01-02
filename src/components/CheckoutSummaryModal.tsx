@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
+import ModalShell from './ModalShell';
 import { 
   X, 
-  ShieldCheck, 
+  ArrowLeft, 
   CreditCard, 
   Smartphone, 
   Lock, 
@@ -120,34 +121,81 @@ export default function CheckoutSummaryModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 overflow-y-auto animate-fade-in">
-      <div 
-        className="bg-white rounded-3xl shadow-2xl max-w-lg w-full overflow-hidden border border-gray-100 relative my-8"
-        onClick={(e) => e.stopPropagation()}
-      >
-        {/* Modal Header */}
-        <div className="bg-[#009A60] text-white px-6 py-5 flex items-center justify-between">
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-2xl bg-white/15 flex items-center justify-center shrink-0">
-              <ShieldCheck size={22} className="text-white" />
-            </div>
-            <div>
-              <span className="text-[10px] font-bold tracking-widest uppercase opacity-85 block">
-                Official Checkout · PaySuite Gateway
-              </span>
-              <h3 className="text-base font-bold">Review & Pay Reservation</h3>
-            </div>
+    <ModalShell
+      onClose={onClose}
+      locked={isSubmitting}
+      label="Review and pay reservation"
+      header={
+        <div className="bg-[#009A60] text-white px-4 sm:px-6 py-4 flex items-center gap-3">
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={isSubmitting}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white/15 hover:bg-white/25 text-xs font-bold transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            <ArrowLeft size={16} />
+            <span>Back</span>
+          </button>
+          <div className="min-w-0 flex-1">
+            <span className="text-[10px] font-bold tracking-widest uppercase opacity-85 block truncate">
+              Official Checkout · PaySuite Gateway
+            </span>
+            <h3 className="text-base font-bold">Review & Pay Reservation</h3>
           </div>
-          {!isSubmitting && (
-            <button
-              onClick={onClose}
-              className="p-1.5 rounded-full hover:bg-white/20 transition-colors cursor-pointer text-white/80 hover:text-white"
-            >
-              <X size={20} />
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={isSubmitting}
+            aria-label="Close"
+            className="p-2 rounded-full hover:bg-white/20 transition-colors cursor-pointer text-white disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            <X size={20} />
+          </button>
         </div>
+      }
+      footer={
+        <div className="p-4 space-y-2">
+          {/* Error Message */}
+          {errorMessage && (
+            <div className="bg-red-50 border border-red-200 rounded-2xl p-3.5 flex items-start gap-2.5 text-xs text-red-800 animate-fade-in">
+              <AlertCircle size={16} className="text-red-600 shrink-0 mt-0.5" />
+              <div>
+                <span className="font-bold block">Payment Request Failed</span>
+                <span>{errorMessage}</span>
+              </div>
+            </div>
+          )}
+            <button
+              type="button"
+              onClick={handleProceedToPayment}
+              disabled={isSubmitting}
+              className="w-full py-3.5 px-4 bg-[#009A60] hover:bg-[#008250] text-white font-bold rounded-2xl shadow-md transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed text-sm"
+            >
+              {isSubmitting ? (
+                <>
+                  <Loader2 size={18} className="animate-spin" />
+                  <span>Connecting to PaySuite Gateway...</span>
+                </>
+              ) : (
+                <>
+                  <span>Pay MZN {booking.totalAmount.toLocaleString()} with PaySuite</span>
+                  <ExternalLink size={16} />
+                </>
+              )}
+            </button>
 
+            {!isSubmitting && (
+              <button
+                type="button"
+                onClick={onClose}
+                className="w-full py-2.5 text-xs text-gray-500 hover:text-gray-800 font-semibold transition-colors cursor-pointer text-center"
+              >
+                Cancel and pay later (saved in My Bookings)
+              </button>
+            )}
+        </div>
+      }
+    >
         <div className="p-6 space-y-6">
           {/* Reservation Card Preview */}
           <div className="bg-gray-50 border border-gray-200/80 rounded-2xl p-4 space-y-3">
@@ -430,17 +478,6 @@ export default function CheckoutSummaryModal({
             </div>
           </div>
 
-          {/* Error Message */}
-          {errorMessage && (
-            <div className="bg-red-50 border border-red-200 rounded-2xl p-3.5 flex items-start gap-2.5 text-xs text-red-800 animate-fade-in">
-              <AlertCircle size={16} className="text-red-600 shrink-0 mt-0.5" />
-              <div>
-                <span className="font-bold block">Payment Request Failed</span>
-                <span>{errorMessage}</span>
-              </div>
-            </div>
-          )}
-
           {/* Affirmative Legal Acceptance Checkbox (Prompt 28A Phase 6) */}
           <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-2xl space-y-2">
             <label className="flex items-start gap-2.5 cursor-pointer select-none">
@@ -487,40 +524,7 @@ export default function CheckoutSummaryModal({
               Upon clicking below, you will be redirected to PaySuite to authorize payment. Your booking will confirm automatically upon settlement.
             </p>
           </div>
-
-          {/* Action Buttons */}
-          <div className="space-y-2 pt-2">
-            <button
-              type="button"
-              onClick={handleProceedToPayment}
-              disabled={isSubmitting}
-              className="w-full py-3.5 px-4 bg-[#009A60] hover:bg-[#008250] text-white font-bold rounded-2xl shadow-md transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed text-sm"
-            >
-              {isSubmitting ? (
-                <>
-                  <Loader2 size={18} className="animate-spin" />
-                  <span>Connecting to PaySuite Gateway...</span>
-                </>
-              ) : (
-                <>
-                  <span>Pay MZN {booking.totalAmount.toLocaleString()} with PaySuite</span>
-                  <ExternalLink size={16} />
-                </>
-              )}
-            </button>
-
-            {!isSubmitting && (
-              <button
-                type="button"
-                onClick={onClose}
-                className="w-full py-2.5 text-xs text-gray-500 hover:text-gray-800 font-semibold transition-colors cursor-pointer text-center"
-              >
-                Pay Later (Saved in My Bookings)
-              </button>
-            )}
-          </div>
         </div>
-      </div>
-    </div>
+    </ModalShell>
   );
 }

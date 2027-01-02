@@ -511,17 +511,15 @@ export const adminService = {
       propertiesCount: 0,
       activitiesCount: 0,
       bookingsCount: 0,
-      travelGroupsCount: 0,
     };
 
     if (!userId) return summary;
 
-    const [propsRes, actsRes, staysRes, actBookingsRes, groupsRes] = await Promise.allSettled([
+    const [propsRes, actsRes, staysRes, actBookingsRes] = await Promise.allSettled([
       getCountFromServer(query(collection(db, 'listings'), where('hostId', '==', userId))),
       getCountFromServer(query(collection(db, 'activities_trips'), where('hostId', '==', userId))),
       getCountFromServer(query(collection(db, 'bookings'), where('userId', '==', userId))),
       getCountFromServer(query(collection(db, 'activity_bookings'), where('userId', '==', userId))),
-      getCountFromServer(query(collection(db, 'travel_groups'), where('ownerId', '==', userId))),
     ]);
 
     if (propsRes.status === 'fulfilled') summary.propertiesCount = propsRes.value.data().count;
@@ -530,7 +528,6 @@ export const adminService = {
     if (staysRes.status === 'fulfilled') totalB += staysRes.value.data().count;
     if (actBookingsRes.status === 'fulfilled') totalB += actBookingsRes.value.data().count;
     summary.bookingsCount = totalB;
-    if (groupsRes.status === 'fulfilled') summary.travelGroupsCount = groupsRes.value.data().count;
 
     return summary;
   },

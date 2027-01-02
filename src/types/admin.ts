@@ -42,7 +42,6 @@ export interface UserActivitySummary {
   propertiesCount: number;
   activitiesCount: number;
   bookingsCount: number;
-  travelGroupsCount: number;
 }
 
 export interface AdminHost {

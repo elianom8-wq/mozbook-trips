@@ -10,7 +10,6 @@ import {
   orderBy,
   limit,
   limitToLast,
-  documentId,
 } from 'firebase/firestore';
 import { onAuthStateChanged } from 'firebase/auth';
 import { auth } from '../../src/firebase';
@@ -49,7 +48,6 @@ const mockWhere = vi.mocked(where);
 const mockOrderBy = vi.mocked(orderBy);
 const mockLimit = vi.mocked(limit);
 const mockLimitToLast = vi.mocked(limitToLast);
-const mockDocumentId = vi.mocked(documentId);
 
 const readSrc = (relPath: string) =>
   fs.readFileSync(path.resolve(__dirname, '../..', relPath), 'utf-8');
@@ -226,7 +224,14 @@ describe('Stage 2C: Remaining Firestore Read Optimisations', () => {
   });
 
   describe('3. Travel Companion batching, recipient filtering & caching', () => {
-    it('batches getUserGroups() with documentId() and groupId in-queries instead of N+1 loops', async () => {
+    it('reads each trip on its own, as the privacy rules require, and reuses the cache', async () => {
+      const tripDocs: Record<string, any> = {
+        g1: { id: 'g1', name: 'Tofo Trip', ownerId: 'u1', startDate: '2027-01-10', endDate: '2027-01-15', membersCount: 1 },
+        g2: { id: 'g2', name: 'Vilankulo Trip', ownerId: 'u2', startDate: '2027-01-05', endDate: '2027-01-08', membersCount: 1 },
+      };
+      for (const id of ['g1', 'g2']) {
+        mockGetDoc.mockResolvedValueOnce({ exists: () => true, id, data: () => tripDocs[id] } as any);
+      }
       mockGetDocs
         .mockResolvedValueOnce(
           makeSnap([
@@ -236,36 +241,22 @@ describe('Stage 2C: Remaining Firestore Read Optimisations', () => {
         )
         .mockResolvedValueOnce(
           makeSnap([
-            { id: 'g1', data: { id: 'g1', name: 'Tofo Trip', ownerId: 'u1', startDate: '2027-01-10', endDate: '2027-01-15', membersCount: 1 } },
-            { id: 'g2', data: { id: 'g2', name: 'Vilankulo Trip', ownerId: 'u2', startDate: '2027-01-05', endDate: '2027-01-08', membersCount: 1 } },
-          ])
-        )
-        .mockResolvedValueOnce(
-          makeSnap([
             { id: 'gm1', data: { groupId: 'g1', userId: 'u1', status: 'active' } },
             { id: 'gm2', data: { groupId: 'g1', userId: 'u3', status: 'active' } },
-            { id: 'gm3', data: { groupId: 'g2', userId: 'u1', status: 'active' } },
           ])
-        );
+        )
+        .mockResolvedValueOnce(makeSnap([{ id: 'gm3', data: { groupId: 'g2', userId: 'u1', status: 'active' } }]));
 
       const groups = await travelGroupService.getUserGroups('u1', 'u1@example.com');
 
-      // Exactly 3 queries total (memberships + batched groups + batched members) instead of 1 + 2*N = 5
+      expect(mockGetDoc).toHaveBeenCalledTimes(2);
       expect(mockGetDocs).toHaveBeenCalledTimes(3);
-      expect(mockGetDoc).not.toHaveBeenCalled();
-      expect(mockDocumentId).toHaveBeenCalled();
-      expect(mockWhere).toHaveBeenCalledWith('__name__', 'in', ['g1', 'g2']);
-      expect(mockWhere).toHaveBeenCalledWith('groupId', 'in', ['g1', 'g2']);
-      expect(groups.map((g) => g.id)).toEqual(['g2', 'g1']);
-      expect(groups.find((g) => g.id === 'g1')?.membersCount).toBe(2);
-      expect(groups.find((g) => g.id === 'g2')?.membersCount).toBe(1);
+      expect(groups.map((g) => [g.id, g.membersCount])).toEqual([['g2', 1], ['g1', 2]]);
 
       // Reusing cached group & member data triggers zero extra Firestore reads
-      const cachedGroup = await travelGroupService.getTravelGroup('g1');
-      const cachedMembers = await travelGroupService.getGroupMembers('g1');
-      expect(cachedGroup?.id).toBe('g1');
-      expect(cachedMembers).toHaveLength(2);
-      expect(mockGetDoc).not.toHaveBeenCalled();
+      expect((await travelGroupService.getTravelGroup('g1'))?.id).toBe('g1');
+      expect(await travelGroupService.getGroupMembers('g1')).toHaveLength(2);
+      expect(mockGetDoc).toHaveBeenCalledTimes(2);
       expect(mockGetDocs).toHaveBeenCalledTimes(3);
     });
 
